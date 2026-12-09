@@ -1,0 +1,257 @@
+# Configure local storage
+
+- id: st-partition
+  domain: storage
+  title: Create a partition, format and mount it
+  minutes: 8
+  watch: [partitions, filesystems]
+  text: |
+    On node1 the disk /dev/vdb has spare space. It uses (or should get) a GPT
+    partition table; do not destroy partitions that are already on it.
+
+    1. Create a new partition of 800 MiB on /dev/vdb.
+    2. Format it with XFS.
+    3. Mount it at /mnt/reports, by UUID, so that it is mounted after every
+       reboot.
+  checks:
+    - name: /dev/vdb has a GPT partition table
+      run: |
+        t=$(blkid -o value -s PTTYPE /dev/vdb)
+        [ "$t" = gpt ] || fail "partition table type: '${t:-none}'"
+    - name: /mnt/reports is a mounted XFS file system on a /dev/vdb partition
+      run: |
+        src=$(findmnt -n -o SOURCE /mnt/reports) || fail "/mnt/reports is not mounted"
+        [[ "$src" =~ ^/dev/vdb[0-9]+$ ]] || fail "mounted from $src"
+        [ "$(findmnt -n -o FSTYPE /mnt/reports)" = xfs ] || fail "file system is $(findmnt -n -o FSTYPE /mnt/reports)"
+    - name: the partition is 800 MiB (760 to 840 accepted)
+      run: |
+        src=$(findmnt -n -o SOURCE /mnt/reports) || fail "/mnt/reports is not mounted"
+        s=$(mib "$src"); (( s >= 760 && s <= 840 )) || fail "$src is $s MiB"
+    - name: /etc/fstab mounts it by UUID
+      run: |
+        line=$(grep -E '^[^#]*\s/mnt/reports/?\s' /etc/fstab) || fail "no fstab line for /mnt/reports"
+        [[ "$line" =~ ^UUID= ]] || fail "the fstab line does not start with UUID=: $line"
+  hints:
+    - "fdisk /dev/vdb: g creates a GPT label (only on a blank disk!), n a new partition, +800M as the last sector, w writes. parted and cfdisk work too."
+    - "After mkfs.xfs, `blkid /dev/vdbN` or `lsblk -f` shows the UUID for /etc/fstab."
+    - "fstab fields: UUID=...  /mnt/reports  xfs  defaults  0 0. Then `systemctl daemon-reload` and `mount -a` to test it before you reboot."
+  solve:
+    node1: |
+      [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
+      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{sub("MiB","",s); print int(s)+1}')
+      parted -s /dev/vdb mkpart reports xfs ${start}MiB $((start + 800))MiB
+      udevadm settle
+      part=$(lsblk -nrpo NAME /dev/vdb | tail -1)
+      mkfs.xfs -q "$part"
+      mkdir -p /mnt/reports
+      echo "UUID=$(blkid -o value -s UUID "$part") /mnt/reports xfs defaults 0 0" >> /etc/fstab
+      systemctl daemon-reload
+      mount -a
+  explain: |
+    By hand it is: fdisk /dev/vdb (g if the disk is blank, n, Enter, Enter,
+    +800M, w), mkfs.xfs /dev/vdb1, mkdir /mnt/reports, add the UUID line to
+    /etc/fstab, systemctl daemon-reload, mount -a, then findmnt /mnt/reports.
+    Always test with `mount -a` (and `findmnt --verify`): a wrong fstab line
+    is found now instead of at the reboot, when it would stop the boot.
+    Device names like /dev/vdb1 can change between boots; UUIDs do not.
+
+- id: st-swap
+  domain: storage
+  title: Add swap space
+  minutes: 7
+  watch: [partitions]
+  text: |
+    On node1, add 512 MiB of swap on a new partition of /dev/vdb (GPT; do not
+    destroy partitions that are already on it). The swap must be active after
+    every reboot. Leave any existing swap as it is.
+  checks:
+    - name: a swap area of about 512 MiB on a /dev/vdb partition is active
+      run: |
+        dev=$(swapon --show=NAME --noheadings | grep -E '^/dev/vdb[0-9]+$' | head -1)
+        [ -n "$dev" ] || fail "swapon --show: $(swapon --show=NAME,SIZE --noheadings | tr '\n' ' ')"
+        s=$(mib "$dev"); (( s >= 480 && s <= 545 )) || fail "$dev is $s MiB"
+    - name: /etc/fstab has an entry for it
+      run: |
+        grep -Eq '^[^#]+\s+(none|swap)\s+swap\s' /etc/fstab || fail "no swap line in /etc/fstab"
+  hints:
+    - "Create the partition as usual; in fdisk, t changes the type to Linux swap (not required, but tidy)."
+    - "mkswap formats it, swapon activates it now."
+    - "fstab line: UUID=...  none  swap  defaults  0 0. `swapon -a` activates everything in fstab, the swap equivalent of mount -a."
+  solve:
+    node1: |
+      [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
+      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{sub("MiB","",s); print int(s)+1}')
+      parted -s /dev/vdb mkpart swap linux-swap ${start}MiB $((start + 512))MiB
+      udevadm settle
+      part=$(lsblk -nrpo NAME /dev/vdb | tail -1)
+      mkswap -q "$part"
+      echo "UUID=$(blkid -o value -s UUID "$part") none swap defaults 0 0" >> /etc/fstab
+      swapon -a
+  explain: |
+    By hand: fdisk /dev/vdb (n, +512M, t, swap, w), mkswap /dev/vdbN, add the
+    line to /etc/fstab, swapon -a, then `swapon --show` or `free -m`.
+    Swap on a logical volume is the same from mkswap onwards. The mount point
+    field for swap is the word none (or swap).
+
+- id: st-lvm-create
+  domain: storage
+  title: Create a volume group and a logical volume
+  minutes: 10
+  watch: [lvm]
+  text: |
+    On node1, using the blank disk /dev/vdc:
+
+    1. Create a volume group "vgdata" with a physical extent size of 16 MiB.
+    2. Create a logical volume "lvdata" in it, 50 extents in size.
+    3. Format it with ext4 and mount it at /mnt/lvdata, persistently.
+  checks:
+    - name: volume group vgdata exists with 16 MiB extents
+      run: |
+        e=$(vgs --noheadings --units m -o vg_extent_size vgdata 2>/dev/null | tr -d ' ')
+        [ "$e" = 16.00m ] || fail "extent size: '${e:-no such volume group}'"
+    - name: vgdata is on /dev/vdc
+      run: |
+        pvs --noheadings -o pv_name,vg_name | awk '$2=="vgdata"{print $1}' | grep -q '^/dev/vdc' || fail "physical volumes of vgdata: $(pvs --noheadings -o pv_name,vg_name | awk '$2=="vgdata"{print $1}' | tr '\n' ' ')"
+    - name: logical volume lvdata is 50 extents (800 MiB)
+      run: |
+        s=$(lvs --noheadings --units m -o lv_size vgdata/lvdata 2>/dev/null | tr -d ' ')
+        [ "$s" = 800.00m ] || fail "lv size: '${s:-no such logical volume}'"
+    - name: it is mounted at /mnt/lvdata with ext4
+      run: |
+        src=$(findmnt -n -o SOURCE /mnt/lvdata) || fail "/mnt/lvdata is not mounted"
+        [ "$src" = /dev/mapper/vgdata-lvdata ] || fail "mounted from $src"
+        [ "$(findmnt -n -o FSTYPE /mnt/lvdata)" = ext4 ] || fail "file system is $(findmnt -n -o FSTYPE /mnt/lvdata)"
+    - name: /etc/fstab has the entry
+      run: |
+        grep -Eq '^[^#]+\s+/mnt/lvdata/?\s+ext4\s' /etc/fstab || fail "no ext4 line for /mnt/lvdata in /etc/fstab"
+  hints:
+    - "The order is pvcreate, vgcreate, lvcreate, mkfs, fstab. The extent size is an option of vgcreate (see `man vgcreate`, -s)."
+    - "lvcreate: -n names it, -L gives a size (-L 800M), -l gives a number of extents (-l 50)."
+    - "The device is /dev/vgdata/lvdata (also /dev/mapper/vgdata-lvdata). Either path is fine in fstab: LVM names are stable."
+  solve:
+    node1: |
+      pvcreate -q /dev/vdc
+      vgcreate -q -s 16M vgdata /dev/vdc
+      lvcreate -q -n lvdata -l 50 vgdata
+      mkfs.ext4 -q /dev/vgdata/lvdata
+      mkdir -p /mnt/lvdata
+      echo "/dev/vgdata/lvdata /mnt/lvdata ext4 defaults 0 0" >> /etc/fstab
+      systemctl daemon-reload
+      mount -a
+  explain: |
+    Read the task for the unit: "50 extents" is -l 50, "800 MiB" is -L 800M.
+    When the exam gives a size in extents it usually also sets a non-default
+    extent size, so you need both vgcreate -s and lvcreate -l. LVM sizes are
+    base 2: -L 800M means 800 MiB. Verify with vgs, lvs, vgdisplay (PE Size)
+    and lsblk. A partition can be the physical volume instead of the whole
+    disk; then its type should be Linux LVM.
+
+- id: st-lvm-extend
+  domain: storage
+  title: Grow a logical volume and its file system
+  minutes: 10
+  watch: [lvm]
+  text: |
+    On node1 the logical volume "lvapp" in volume group "vgapp" is mounted at
+    /srv/app and is nearly full. The volume group has no room left, but the
+    disk it lives on, /dev/vdd, has unpartitioned space.
+
+    Grow lvapp and its file system to 1 GiB (1000 to 1050 MiB accepted). The
+    file system stays mounted and the data in /srv/app must survive.
+  setup:
+    node1: |
+      parted -s /dev/vdd mklabel gpt mkpart appdata 1MiB 513MiB set 1 lvm on
+      udevadm settle
+      pvcreate -q -ff -y /dev/vdd1
+      vgcreate -q vgapp /dev/vdd1
+      lvcreate -q -y -n lvapp -l 100%FREE vgapp
+      mkfs.xfs -q -f /dev/vgapp/lvapp
+      mkdir -p /srv/app
+      echo "/dev/vgapp/lvapp /srv/app xfs defaults 0 0" >> /etc/fstab
+      systemctl daemon-reload
+      mount /srv/app
+      echo "application data @NONCE@" > /srv/app/data.txt
+      head -c 300M /dev/zero > /srv/app/filler.bin
+  checks:
+    - name: lvapp is 1 GiB (1000 to 1050 MiB)
+      run: |
+        s=$(lvs --noheadings --units m --nosuffix -o lv_size vgapp/lvapp | tr -d ' '); s=${s%.*}
+        (( s >= 1000 && s <= 1050 )) || fail "lvapp is $s MiB"
+    - name: the file system on /srv/app grew with it
+      run: |
+        s=$(df -BM --output=size /srv/app | tail -1 | tr -dc 0-9)
+        (( s >= 900 )) || fail "df shows $s MiB: the logical volume grew but the file system did not"
+    - name: the data is still there
+      run: |
+        grep -qx 'application data @NONCE@' /srv/app/data.txt 2>/dev/null || fail "/srv/app/data.txt is missing or changed"
+    - name: /srv/app is still mounted from lvapp
+      run: |
+        [ "$(findmnt -n -o SOURCE /srv/app)" = /dev/mapper/vgapp-lvapp ] || fail "mounted from $(findmnt -n -o SOURCE /srv/app)"
+  hints:
+    - "vgs shows the volume group has no free extents. It needs another physical volume first: a new partition on /dev/vdd."
+    - "vgextend VG DEVICE adds a physical volume to a volume group (it runs pvcreate for you)."
+    - "lvextend -L 1G grows the volume. Without -r the file system keeps its old size: use -r, or run xfs_growfs /srv/app afterwards."
+  solve:
+    node1: |
+      parted -s /dev/vdd mkpart more 513MiB 1200MiB set 2 lvm on
+      udevadm settle
+      vgextend -q vgapp /dev/vdd2
+      lvextend -q -r -L 1G vgapp/lvapp
+  explain: |
+    The chain is: new partition, vgextend, lvextend -r. -L 1G sets the size,
+    -L +500M adds to it; mixing those up is the usual mistake. -r resizes the
+    file system in the same step (xfs_growfs for XFS, resize2fs for ext4).
+    XFS can only grow, and only while mounted. Check with `lvs` and `df -h`:
+    lvs showing 1 GiB while df still shows 500 MiB means the file system was
+    not grown.
+
+- id: st-vfat
+  domain: storage
+  title: Create a labelled vfat file system
+  minutes: 7
+  watch: [filesystems]
+  text: |
+    On node1, create a new 256 MiB partition on /dev/vdb (GPT; do not destroy
+    partitions that are already on it).
+
+    Format it as vfat with the label DOCS and mount it at /mnt/docs, by label,
+    persistently.
+  checks:
+    - name: /mnt/docs is a mounted vfat file system on a /dev/vdb partition
+      run: |
+        src=$(findmnt -n -o SOURCE /mnt/docs) || fail "/mnt/docs is not mounted"
+        [[ "$src" =~ ^/dev/vdb[0-9]+$ ]] || fail "mounted from $src"
+        [ "$(findmnt -n -o FSTYPE /mnt/docs)" = vfat ] || fail "file system is $(findmnt -n -o FSTYPE /mnt/docs)"
+    - name: the partition is 256 MiB (240 to 275 accepted)
+      run: |
+        src=$(findmnt -n -o SOURCE /mnt/docs) || fail "/mnt/docs is not mounted"
+        s=$(mib "$src"); (( s >= 240 && s <= 275 )) || fail "$src is $s MiB"
+    - name: the file system label is DOCS
+      run: |
+        src=$(findmnt -n -o SOURCE /mnt/docs) || fail "/mnt/docs is not mounted"
+        [ "$(blkid -o value -s LABEL "$src")" = DOCS ] || fail "label is '$(blkid -o value -s LABEL "$src")'"
+    - name: /etc/fstab mounts it by label
+      run: |
+        line=$(grep -E '^[^#]*\s/mnt/docs/?\s' /etc/fstab) || fail "no fstab line for /mnt/docs"
+        [[ "$line" =~ ^LABEL=DOCS ]] || fail "the fstab line does not start with LABEL=DOCS: $line"
+  hints:
+    - "mkfs.vfat -n LABEL sets the label when formatting. Each file system has its own way: mkfs.xfs -L, mkfs.ext4 -L."
+    - "In fstab the first field can be LABEL=DOCS instead of UUID=..."
+  solve:
+    node1: |
+      [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
+      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{sub("MiB","",s); print int(s)+1}')
+      parted -s /dev/vdb mkpart docs fat32 ${start}MiB $((start + 256))MiB
+      udevadm settle
+      part=$(lsblk -nrpo NAME /dev/vdb | tail -1)
+      mkfs.vfat -n DOCS "$part" >/dev/null
+      mkdir -p /mnt/docs
+      echo "LABEL=DOCS /mnt/docs vfat defaults 0 0" >> /etc/fstab
+      systemctl daemon-reload
+      mount -a
+  explain: |
+    Labels after the fact: fatlabel DEV NAME (vfat), e2label DEV NAME (ext4),
+    xfs_admin -L NAME DEV (xfs, unmounted). `lsblk -f` shows file system type,
+    label and UUID for every device in one view. vfat has no Unix ownership or
+    permissions; who may write is decided by mount options (uid=, gid=,
+    umask=).

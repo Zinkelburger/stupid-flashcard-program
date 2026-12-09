@@ -1,0 +1,208 @@
+# Manage software
+
+- id: sw-repo
+  domain: software
+  title: Add a package repository and install from it
+  minutes: 5
+  watch: [rpmrepo]
+  reboot: false
+  uses: [yum-repos]
+  text: |
+    node2 serves a package repository at
+
+        http://node2.lab.example.com/repo
+
+    On node1, configure it as a repository with the ID "lab-extras". Its
+    packages are not signed, so GPG checking has to be off for it. Then
+    install the package "lab-hello" from it.
+  checks:
+    - name: repository lab-extras is configured and enabled
+      run: |
+        dnf -q repolist --enabled 2>/dev/null | awk '{print $1}' | grep -qx lab-extras || fail "dnf repolist does not show lab-extras"
+    - name: its baseurl is http://node2.lab.example.com/repo and gpgcheck is off
+      run: |
+        url=$(repo_opt lab-extras baseurl)
+        [ "${url%/}" = "http://node2.lab.example.com/repo" ] || [ "${url%/}" = "http://node2/repo" ] || [ "${url%/}" = "http://172.25.250.11/repo" ] || fail "baseurl is '$url'"
+        g=$(repo_opt lab-extras gpgcheck)
+        [ "$g" = 0 ] || [ "$g" = false ] || [ "$g" = no ] || fail "gpgcheck is '$g'"
+    - name: package lab-hello is installed
+      run: |
+        rpm -q lab-hello >/dev/null || fail "lab-hello is not installed"
+  hints:
+    - "A repository is an INI section in a file ending in .repo under /etc/yum.repos.d. The section name is the repository ID."
+    - "The options you need: name, baseurl, enabled, gpgcheck. `man dnf.conf` documents them under REPO OPTIONS."
+    - "`dnf config-manager --add-repo URL` writes a file for you, but with a generated ID, so you would have to edit it."
+  solve:
+    node1: |
+      cat > /etc/yum.repos.d/lab-extras.repo <<'EOF'
+      [lab-extras]
+      name=Lab extras
+      baseurl=http://node2.lab.example.com/repo
+      enabled=1
+      gpgcheck=0
+      EOF
+      dnf -y install lab-hello
+  explain: |
+    Check with `dnf repolist` and `dnf repoinfo lab-extras`. If the exam gives
+    you a repository without a key, gpgcheck=0 is expected; with a key, set
+    gpgcheck=1 and gpgkey=URL-or-file. A typo in baseurl shows up as a
+    "Failed to download metadata" error on the next dnf command.
+
+- id: sw-repo-base
+  domain: software
+  title: Configure the BaseOS and AppStream repositories
+  minutes: 7
+  reboot: false
+  late: true
+  uses: [yum-repos]
+  text: |
+    node1 has no package repositories configured. Set up the two it needs:
+
+        BaseOS     https://repo.almalinux.org/almalinux/10/BaseOS/x86_64/os/
+        AppStream  https://repo.almalinux.org/almalinux/10/AppStream/x86_64/os/
+
+    Use the repository IDs "baseos" and "appstream". GPG checking stays on;
+    the key is on the system at /etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10.
+    Then install the package "zsh".
+  setup:
+    node1: |
+      rm -f /etc/yum.repos.d/*.repo
+      dnf clean metadata >/dev/null 2>&1 || true
+  checks:
+    - name: repositories baseos and appstream are enabled
+      run: |
+        l=$(dnf -q repolist --enabled 2>/dev/null | awk '{print $1}')
+        echo "$l" | grep -qx baseos || fail "no enabled repository 'baseos' (found: $(echo $l))"
+        echo "$l" | grep -qx appstream || fail "no enabled repository 'appstream' (found: $(echo $l))"
+    - name: both point at the given URLs
+      run: |
+        for r in baseos:BaseOS appstream:AppStream; do
+          url=$(repo_opt ${r%%:*} baseurl); url=${url%/}
+          url=${url//\$basearch/x86_64}; url=${url//\$releasever/10}
+          [ "$url" = "https://repo.almalinux.org/almalinux/10/${r##*:}/x86_64/os" ] || fail "${r%%:*} baseurl is '$url'"
+        done
+    - name: GPG checking is on with the AlmaLinux key
+      run: |
+        for r in baseos appstream; do
+          g=$(repo_opt $r gpgcheck)
+          [ "$g" = 1 ] || [ "$g" = true ] || [ "$g" = yes ] || fail "$r: gpgcheck is '$g'"
+          repo_opt $r gpgkey | grep -q 'RPM-GPG-KEY-AlmaLinux-10' || fail "$r: gpgkey is '$(repo_opt $r gpgkey)'"
+        done
+    - name: package zsh is installed
+      run: |
+        rpm -q zsh >/dev/null || fail "zsh is not installed"
+  hints:
+    - "One .repo file can hold several [sections]. Each needs name, baseurl, enabled and gpgcheck."
+    - "A local key file is written as gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10 (three slashes)."
+    - "Test with `dnf repolist` and `dnf makecache` before installing."
+  solve:
+    node1: |
+      cat > /etc/yum.repos.d/base.repo <<'EOF'
+      [baseos]
+      name=BaseOS
+      baseurl=https://repo.almalinux.org/almalinux/10/BaseOS/x86_64/os/
+      enabled=1
+      gpgcheck=1
+      gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10
+
+      [appstream]
+      name=AppStream
+      baseurl=https://repo.almalinux.org/almalinux/10/AppStream/x86_64/os/
+      enabled=1
+      gpgcheck=1
+      gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10
+      EOF
+      dnf -y install zsh
+  explain: |
+    Do this first on the exam: until the repositories work you cannot install
+    anything, and several other tasks need packages. On real RHEL the key is
+    /etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release. `man dnf.conf`, section
+    REPO OPTIONS, has every option if you blank on a name.
+
+- id: sw-packages
+  domain: software
+  title: Find, install and remove packages
+  minutes: 5
+  reboot: false
+  text: |
+    On node1:
+
+    1. The command "mdadm" is not installed. Find the package that provides
+       it and install it.
+    2. Write the name of the package that owns the file /etc/chrony.conf to
+       /root/owner.txt (the name only, no version).
+    3. Remove the package "nano".
+  setup:
+    node1: |
+      rpm -q nano >/dev/null 2>&1 || dnf -y -q install nano
+      rm -f /root/owner.txt
+  checks:
+    - name: the mdadm command is installed
+      run: |
+        command -v mdadm >/dev/null || fail "mdadm: command not found"
+    - name: /root/owner.txt names the package that owns /etc/chrony.conf
+      run: |
+        [ -f /root/owner.txt ] || fail "/root/owner.txt does not exist"
+        [ "$(tr -d '[:space:]' < /root/owner.txt)" = "$(rpm -qf --qf '%{NAME}' /etc/chrony.conf)" ] || fail "found '$(cat /root/owner.txt)'"
+    - name: nano is removed
+      run: |
+        ! rpm -q nano >/dev/null 2>&1 || fail "nano is still installed"
+  hints:
+    - "dnf provides '*/mdadm' searches every repository for a file with that name."
+    - "For a file that is already on disk, rpm -qf FILE says which installed package owns it."
+  solve:
+    node1: |
+      dnf -y install mdadm
+      rpm -qf --qf '%{NAME}\n' /etc/chrony.conf > /root/owner.txt
+      dnf -y remove nano
+  explain: |
+    dnf provides PATH: which package (installed or not) ships this file.
+    rpm -qf FILE: which installed package owns it. rpm -ql PKG lists a
+    package's files, rpm -qc its config files, rpm -qi its description.
+    dnf repoquery -l PKG lists files of a package you have not installed.
+
+- id: sw-flatpak
+  domain: software
+  title: Add a Flatpak remote
+  minutes: 5
+  reboot: false
+  text: |
+    On node1, add the Flathub repository as a system-wide Flatpak remote
+    named "flathub", from
+
+        https://dl.flathub.org/repo/flathub.flatpakrepo
+
+    Then find the application ID that Flathub uses for the VLC media player
+    itself (not one of its plugins) and write it to /root/flatpak-app.txt.
+    Do not install it: the runtime is a large download.
+  setup:
+    node1: |
+      flatpak remote-delete --system --force flathub >/dev/null 2>&1 || true
+      rm -f /root/flatpak-app.txt
+  checks:
+    - name: system-wide remote flathub exists
+      run: |
+        flatpak remotes --system --columns=name 2>/dev/null | grep -qx flathub || fail "flatpak remotes --system: $(flatpak remotes --system --columns=name 2>&1 | tr '\n' ' ')"
+    - name: the remote points at dl.flathub.org
+      run: |
+        flatpak remotes --system --columns=name,url | awk '$1=="flathub"{print $2}' | grep -q 'dl.flathub.org' || fail "url: $(flatpak remotes --system --columns=name,url)"
+    - name: /root/flatpak-app.txt holds the application ID
+      run: |
+        [ "$(tr -d '[:space:]' < /root/flatpak-app.txt 2>/dev/null)" = org.videolan.VLC ] || fail "found '$(cat /root/flatpak-app.txt 2>/dev/null)'"
+  hints:
+    - "flatpak remote-add NAME URL-of-the-.flatpakrepo-file. As root it is system-wide by default; --user would make it per-user."
+    - "flatpak search vlc searches the configured remotes; the Application ID column is what install takes."
+  solve:
+    node1: |
+      flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      flatpak search --columns=application VLC | grep -x org.videolan.VLC > /root/flatpak-app.txt
+  explain: |
+    The rest of the Flatpak objective, for when the download is not a problem:
+      flatpak install flathub org.videolan.VLC    install
+      flatpak list --app                          what is installed
+      flatpak info org.videolan.VLC               details of an installed app
+      flatpak remote-info flathub org.videolan.VLC   details before installing
+      flatpak update                              update everything
+      flatpak uninstall org.videolan.VLC          remove
+      flatpak remote-delete flathub               drop the remote
+    `man flatpak-remote-add` and `man flatpak-install` have the options.

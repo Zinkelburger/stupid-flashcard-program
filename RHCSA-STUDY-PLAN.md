@@ -43,17 +43,23 @@ None of that comes from flashcards. It comes from repeating the tasks in a lab.
 
 ## Lab setup (do this first)
 
-- **Free RHEL 10:** the Red Hat Developer Subscription for Individuals covers up to 16 systems, from developers.redhat.com. Download the **DVD ISO**, not the boot ISO.
-- **Two or three VMs in virt-manager/KVM** (native on Fedora):
-  - **node1:** the practice target. Add **2–3 extra virtual disks** (5–10 GB) for partitions, LVM and swap.
-  - **node2:** a second target. Also runs as the **NFS server** for autofs practice. Export `/home/guests/*` and `/export/data`.
-  - Optional **repo server:** serve the ISO's BaseOS/AppStream over httpd so you can practise http baseurls, and host a local Flatpak repo.
-- **Take a snapshot of the clean state.** Revert it before every practice exam.
-- **Practise without the network:** disconnect the VMs' internet and use the ISO as a local repo, so it feels like the exam.
+The repo has its own lab: `rhcsa-lab` (see `lab/README.md`). It builds two AlmaLinux 10 VMs, hands you exam-style tasks, grades them after a reboot and reschedules each task by how well you did.
+
+```
+go build -o rhcsa-lab ./lab
+./rhcsa-lab setup     # one time
+./rhcsa-lab           # practise
+```
+
+- node1 is where you work; node2 is the NFS, NTP, web and repository server.
+- Every task starts from clean nodes, so there is nothing to snapshot or revert.
+- `rhcsa-lab exam start` runs a timed mock exam.
+
+If you would rather use real RHEL 10: the Red Hat Developer Subscription for Individuals is free (developers.redhat.com). Download the DVD ISO and build two VMs in virt-manager with 2-3 extra disks each.
 
 ## Training plan (about 8 weeks at ~1 h/day; compress if you have more time)
 
-**Every day, the whole way through:** Anki for 10–15 min. Use **20 new cards/day**, which gets through all 505 in about 3.5 weeks, then keep up with reviews.
+**Every day, the whole way through:** Anki for 10–15 min, and `rhcsa-lab` for whatever is due plus two or three new tasks. Use **20 new cards/day**, which gets through all 505 in about 3.5 weeks, then keep up with reviews.
 
 **Weeks 1–4: learn and do every objective once**
 - Work through RH124 → RH134 (or van Vugt chapter by chapter).
@@ -75,7 +81,7 @@ None of that comes from flashcards. It comes from repeating the tasks in a lab.
 
 **Weeks 7–8: full mock exams**
 - Run them under exam conditions: 3 hours, no internet, no notes, two VMs, reboot both at the end, then grade yourself honestly.
-- Sources: van Vugt's 4 exams, Ghori's 4, the RHLS course review labs, then CertForged or chlebik for variety.
+- Sources: `rhcsa-lab exam start`, van Vugt's 4 exams, Ghori's 4, the RHLS course review labs, then CertForged or chlebik for variety.
 - After each mock, add cards for whatever you got wrong.
 - **You're ready when** you pass 2–3 *different* mocks comfortably and finish with about 30 minutes left for checking.
 

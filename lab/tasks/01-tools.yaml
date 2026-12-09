@@ -1,0 +1,301 @@
+# Understand and use essential tools
+
+- id: tools-grep
+  domain: tools
+  title: Pull lines out of a log with grep and redirection
+  minutes: 5
+  reboot: false
+  text: |
+    On node1 there is a log file, /var/log/lab/app.log.
+
+    1. Write every line that contains ERROR or CRITICAL to /root/problems.txt,
+       in the original order.
+    2. Requests that took a second or more end in a duration of four or more
+       digits followed by "ms" (for example "took 1532ms"). Write those lines
+       to /root/slow.txt.
+    3. Write the number of lines that contain neither INFO nor DEBUG to
+       /root/count.txt (just the number).
+  setup:
+    node1: |
+      mkdir -p /var/log/lab
+      : > /var/log/lab/app.log
+      levels=(INFO INFO DEBUG INFO WARNING INFO ERROR INFO DEBUG CRITICAL INFO INFO)
+      for i in $(seq 1 240); do
+        lvl=${levels[$(( (i * 7 + i / 5) % 12 ))]}
+        ms=$(( (i * 137 + 11) % 2600 ))
+        printf '2026-11-%02d %02d:%02d:%02d %s request %d from 10.0.%d.%d took %dms\n' \
+          $(( i % 28 + 1 )) $(( i % 24 )) $(( i * 3 % 60 )) $(( i * 7 % 60 )) "$lvl" "$i" $(( i % 4 )) $(( i % 250 )) "$ms" >> /var/log/lab/app.log
+      done
+      rm -f /root/problems.txt /root/slow.txt /root/count.txt
+  checks:
+    - name: /root/problems.txt holds exactly the ERROR and CRITICAL lines
+      run: |
+        [ -f /root/problems.txt ] || fail "/root/problems.txt does not exist"
+        diff <(grep -E 'ERROR|CRITICAL' /var/log/lab/app.log) /root/problems.txt >/dev/null || fail "content differs: expected $(grep -cE 'ERROR|CRITICAL' /var/log/lab/app.log) lines, found $(wc -l < /root/problems.txt)"
+    - name: /root/slow.txt holds exactly the lines ending in 4+ digits and "ms"
+      run: |
+        [ -f /root/slow.txt ] || fail "/root/slow.txt does not exist"
+        diff <(grep -E '[0-9]{4,}ms$' /var/log/lab/app.log) /root/slow.txt >/dev/null || fail "content differs: expected $(grep -cE '[0-9]{4,}ms$' /var/log/lab/app.log) lines, found $(wc -l < /root/slow.txt)"
+    - name: /root/count.txt holds the count of lines with neither INFO nor DEBUG
+      run: |
+        [ -f /root/count.txt ] || fail "/root/count.txt does not exist"
+        want=$(grep -vcE 'INFO|DEBUG' /var/log/lab/app.log)
+        got=$(tr -d '[:space:]' < /root/count.txt)
+        [ "$got" = "$want" ] || fail "found '$got'"
+  hints:
+    - "grep -E gives you alternation (a|b) and repetition ({4,}). `>` writes the matches to a file."
+    - "Anchor the duration to the end of the line with $, or 'took 153ms' style lines sneak in when a longer number appears elsewhere."
+    - "grep -v inverts the match and -c counts lines instead of printing them."
+  solve:
+    node1: |
+      grep -E 'ERROR|CRITICAL' /var/log/lab/app.log > /root/problems.txt
+      grep -E '[0-9]{4,}ms$' /var/log/lab/app.log > /root/slow.txt
+      grep -Ev 'INFO|DEBUG' /var/log/lab/app.log | wc -l > /root/count.txt
+  explain: |
+    -E switches grep to extended regular expressions, so | and {4,} work
+    without backslashes. $ anchors to the end of the line, ^ to the start.
+    -v inverts, -c counts, -i ignores case. Quote the pattern so the shell
+    leaves it alone. `man grep` has the whole list; search it with /REGULAR.
+
+- id: tools-tar
+  domain: tools
+  title: Archive and compress with tar
+  minutes: 5
+  reboot: false
+  text: |
+    On node1:
+
+    1. Create /root/sysconfig.tar.bz2, a bzip2-compressed tar archive of the
+       directory /etc/sysconfig.
+    2. /opt/lab/release.tar.gz is a gzip-compressed archive. Extract it into
+       the directory /opt/release (create it), so that the file ends up at
+       /opt/release/app/VERSION.
+  setup:
+    node1: |
+      rm -rf /opt/lab/build /opt/release /root/sysconfig.tar.bz2
+      mkdir -p /opt/lab/build/app/bin
+      echo "release @NONCE@" > /opt/lab/build/app/VERSION
+      echo '#!/bin/sh' > /opt/lab/build/app/bin/run
+      tar -czf /opt/lab/release.tar.gz -C /opt/lab/build app
+      rm -rf /opt/lab/build
+  checks:
+    - name: /root/sysconfig.tar.bz2 is bzip2-compressed
+      run: |
+        [ -f /root/sysconfig.tar.bz2 ] || fail "file does not exist"
+        bzip2 -t /root/sysconfig.tar.bz2 2>/dev/null || fail "not bzip2 data (file says: $(file -b /root/sysconfig.tar.bz2))"
+    - name: the archive contains /etc/sysconfig
+      run: |
+        tar -tf /root/sysconfig.tar.bz2 2>/dev/null | grep -Eq '^/?etc/sysconfig/.+' || fail "no etc/sysconfig/... members in the archive"
+    - name: /opt/release/app/VERSION was extracted
+      run: |
+        grep -qx 'release @NONCE@' /opt/release/app/VERSION 2>/dev/null || fail "/opt/release/app/VERSION is missing or has the wrong content"
+  hints:
+    - "tar: c creates, x extracts, t lists, f names the archive. The compression letter: z gzip, j bzip2, J xz."
+    - "-C DIR makes tar change into DIR before extracting. The directory has to exist."
+  solve:
+    node1: |
+      tar -cjf /root/sysconfig.tar.bz2 /etc/sysconfig
+      mkdir -p /opt/release
+      tar -xzf /opt/lab/release.tar.gz -C /opt/release
+  explain: |
+    The f option must be followed directly by the archive name. tar strips the
+    leading / when creating, so members are stored as etc/sysconfig/...
+    When extracting, modern tar detects the compression itself (tar -xf works
+    for all three), but when creating you have to say which one: -z, -j or -J.
+    Check with `tar -tf archive | head` and `file archive`.
+
+- id: tools-find
+  domain: tools
+  title: Find files by owner and copy them
+  minutes: 5
+  reboot: false
+  text: |
+    On node1, copy every regular file owned by the user "ghost", wherever it
+    is on the system, into the directory /root/ghost-files (create it).
+    Keep each copy's owner and timestamps. A flat directory is fine.
+  setup:
+    node1: |
+      id ghost >/dev/null 2>&1 || useradd -u 2100 ghost
+      rm -rf /root/ghost-files
+      mkdir -p /opt/lab/archive/2025 /srv/drop /usr/local/share/misc
+      for f in /var/tmp/ghost-notes.txt /opt/lab/archive/2025/ledger.csv /srv/drop/upload-@NONCE@.dat /usr/local/share/misc/ghost.cfg /etc/ghost.conf; do
+        echo "belongs to ghost: $f" > "$f"
+        chown ghost: "$f"
+        touch -d '2025-03-01 12:00' "$f"
+      done
+      echo decoy > /srv/drop/not-ghost.dat
+  checks:
+    - name: every file owned by ghost has a copy in /root/ghost-files
+      run: |
+        [ -d /root/ghost-files ] || fail "/root/ghost-files does not exist"
+        missing=0
+        while read -r f; do
+          [ -f "/root/ghost-files/$(basename "$f")" ] || { echo "missing: $f"; missing=1; }
+        done < <(find / -xdev -path /root/ghost-files -prune -o -path /proc -prune -o -user ghost -type f -print 2>/dev/null)
+        [ $missing = 0 ]
+    - name: the copies are still owned by ghost and kept their timestamps
+      run: |
+        f=/root/ghost-files/ledger.csv
+        [ -f $f ] || fail "$f does not exist"
+        [ "$(stat -c %U $f)" = ghost ] || fail "ledger.csv is owned by $(stat -c %U $f)"
+        [ "$(date -r $f +%F)" = 2025-03-01 ] || fail "ledger.csv has timestamp $(date -r $f +%F), the original is 2025-03-01"
+    - name: nothing else was copied
+      run: |
+        [ ! -e /root/ghost-files/not-ghost.dat ] || fail "not-ghost.dat is not owned by ghost"
+  hints:
+    - "find / -user NAME -type f lists them. Look at the -exec action in `man find`."
+    - "cp -p preserves owner, mode and timestamps."
+    - "find / -user ghost -type f -exec cp -p {} /root/ghost-files/ \\;"
+  solve:
+    node1: |
+      mkdir /root/ghost-files
+      find / -user ghost -type f -exec cp -p {} /root/ghost-files/ \; 2>/dev/null || true
+  explain: |
+    {} stands for each file found and \; ends the -exec command. Errors about
+    /proc are harmless. Other useful tests: -group, -size +10M, -mtime -7,
+    -perm -4000, -name '*.conf'. `cp -a` would also keep everything.
+
+- id: tools-links
+  domain: tools
+  title: Hard links and symbolic links
+  minutes: 4
+  watch: [links]
+  reboot: false
+  text: |
+    On node1, in /opt/lab/links there is a file original.txt.
+
+    1. Create /opt/lab/links/hard.txt as a hard link to original.txt.
+    2. Create /opt/lab/links/soft.txt as a symbolic link to original.txt.
+    3. Create /root/sysconf as a symbolic link to the directory /etc/sysconfig.
+  setup:
+    node1: |
+      rm -rf /opt/lab/links /root/sysconf
+      mkdir -p /opt/lab/links
+      echo "the original @NONCE@" > /opt/lab/links/original.txt
+  checks:
+    - name: hard.txt is a hard link to original.txt
+      run: |
+        cd /opt/lab/links
+        [ -f hard.txt ] && [ ! -L hard.txt ] || fail "hard.txt is missing or is a symlink"
+        [ "$(stat -c %i hard.txt)" = "$(stat -c %i original.txt)" ] || fail "different inode: it is a copy, not a link"
+    - name: soft.txt is a symbolic link to original.txt
+      run: |
+        cd /opt/lab/links
+        [ -L soft.txt ] || fail "soft.txt is not a symbolic link"
+        [ "$(readlink -f soft.txt)" = /opt/lab/links/original.txt ] || fail "soft.txt points to $(readlink soft.txt)"
+    - name: /root/sysconf is a symbolic link to /etc/sysconfig
+      run: |
+        [ -L /root/sysconf ] || fail "/root/sysconf is not a symbolic link"
+        [ "$(readlink -f /root/sysconf)" = /etc/sysconfig ] || fail "it points to $(readlink /root/sysconf)"
+  hints:
+    - "ln TARGET LINKNAME makes a hard link; ln -s makes a symbolic one."
+    - "ls -li shows the inode number and the link count: hard links share both."
+  solve:
+    node1: |
+      cd /opt/lab/links
+      ln original.txt hard.txt
+      ln -s original.txt soft.txt
+      ln -s /etc/sysconfig /root/sysconf
+  explain: |
+    A hard link is a second name for the same inode: same data, same
+    permissions, and it only works within one file system and not for
+    directories. A symbolic link is a small file holding a path; it can cross
+    file systems and point at directories, and it dangles if the target goes
+    away. A relative symlink target is resolved from the link's own directory.
+
+- id: tools-perms
+  domain: tools
+  title: Ownership and permissions
+  minutes: 5
+  reboot: false
+  text: |
+    On node1 the user "rita" and the group "finance" exist.
+
+    1. Create the directory /srv/reports, owned by rita, group finance.
+       The owner has full access, the group can list and enter it, others have
+       no access at all.
+    2. Create the file /srv/reports/q1.txt, owned by rita, group finance:
+       owner read and write, group read, others nothing.
+    3. Copy /etc/fstab to /var/tmp/fstab. The copy is owned by root, group
+       finance, and nobody may execute it. Others can read it but not write.
+  setup:
+    node1: |
+      getent group finance >/dev/null || groupadd finance
+      id rita >/dev/null 2>&1 || useradd rita
+      rm -rf /srv/reports /var/tmp/fstab
+  checks:
+    - name: /srv/reports is rita:finance with mode 750
+      run: |
+        [ -d /srv/reports ] || fail "/srv/reports does not exist"
+        got=$(stat -c '%U:%G %a' /srv/reports)
+        [ "$got" = "rita:finance 750" ] || fail "found $got"
+    - name: /srv/reports/q1.txt is rita:finance with mode 640
+      run: |
+        [ -f /srv/reports/q1.txt ] || fail "file does not exist"
+        got=$(stat -c '%U:%G %a' /srv/reports/q1.txt)
+        [ "$got" = "rita:finance 640" ] || fail "found $got"
+    - name: /var/tmp/fstab is root:finance, readable by others, not executable or world-writable
+      run: |
+        f=/var/tmp/fstab
+        [ -f $f ] || fail "file does not exist"
+        [ "$(stat -c '%U:%G' $f)" = "root:finance" ] || fail "owner:group is $(stat -c '%U:%G' $f)"
+        m=$(stat -c %a $f)
+        (( (8#$m & 8#111) == 0 )) || fail "mode $m has an execute bit"
+        (( (8#$m & 8#004) != 0 )) || fail "mode $m: others cannot read"
+        (( (8#$m & 8#002) == 0 )) || fail "mode $m: others can write"
+        grep -q '/boot' $f || fail "it does not look like a copy of /etc/fstab"
+  hints:
+    - "chown USER:GROUP path sets both at once. chmod takes octal (750) or symbolic (u=rwx,g=rx,o=)."
+    - "On a directory, x means you may enter it and reach what is inside; r only lets you list names."
+  solve:
+    node1: |
+      mkdir /srv/reports
+      chown rita:finance /srv/reports
+      chmod 750 /srv/reports
+      touch /srv/reports/q1.txt
+      chown rita:finance /srv/reports/q1.txt
+      chmod 640 /srv/reports/q1.txt
+      cp /etc/fstab /var/tmp/fstab
+      chgrp finance /var/tmp/fstab
+      chmod 644 /var/tmp/fstab
+  explain: |
+    r=4, w=2, x=1, in the order owner, group, others. 750 is rwxr-x---.
+    `install -d -o rita -g finance -m 750 /srv/reports` does the first step in
+    one command. Check your work with `ls -ld` and `stat -c '%U:%G %a' path`.
+
+- id: tools-scp
+  domain: tools
+  title: Copy a file from another machine over ssh
+  minutes: 4
+  reboot: false
+  text: |
+    The file /srv/handoff/manifest.txt is on node2 (node2.lab.example.com,
+    root password "redhat").
+
+    Copy it to /root/manifest.txt on node1.
+  setup:
+    node2: |
+      mkdir -p /srv/handoff
+      printf 'manifest @NONCE@\nitems: 42\n' > /srv/handoff/manifest.txt
+    node1: |
+      rm -f /root/manifest.txt
+  checks:
+    - name: /root/manifest.txt on node1 is the file from node2
+      run: |
+        [ -f /root/manifest.txt ] || fail "/root/manifest.txt does not exist"
+        grep -qx 'manifest @NONCE@' /root/manifest.txt || fail "the content is not node2's file"
+  hints:
+    - "scp USER@HOST:/remote/path /local/path. Run it on node1."
+    - "sftp root@node2 and then `get /srv/handoff/manifest.txt` works as well."
+  solve:
+    node1: |
+      # scp root@node2:/srv/handoff/manifest.txt /root/manifest.txt
+      # (below: the same, with the password supplied for the unattended test)
+      printf '#!/bin/sh\necho redhat\n' > /tmp/askpass && chmod 700 /tmp/askpass
+      SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force scp -o StrictHostKeyChecking=no root@node2:/srv/handoff/manifest.txt /root/manifest.txt
+      rm -f /tmp/askpass
+  explain: |
+    scp root@node2:/srv/handoff/manifest.txt /root/manifest.txt
+    The first time you connect, ssh asks you to accept the host key. -r copies
+    directories, -p keeps timestamps and modes. rsync -av does the same job and
+    only sends what changed.

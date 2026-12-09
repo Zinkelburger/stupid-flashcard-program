@@ -1,0 +1,212 @@
+# Create simple shell scripts
+
+- id: script-args
+  domain: scripts
+  title: "Script: arguments, conditions and exit codes"
+  minutes: 10
+  watch: [scripts1]
+  reboot: false
+  text: |
+    On node1, write the script /usr/local/bin/userinfo (executable):
+
+    - Called with a user name that exists, it prints one line
+          NAME uid=UID shell=SHELL
+      for example "root uid=0 shell=/bin/bash", and exits with status 0.
+    - Called with a name that does not exist, it prints
+          no such user: NAME
+      and exits with status 1.
+    - Called without exactly one argument, it prints
+          Usage: userinfo USERNAME
+      to standard error and exits with status 2.
+  setup:
+    node1: |
+      rm -f /usr/local/bin/userinfo
+      id scriptuser >/dev/null 2>&1 || useradd -u 2345 -s /bin/sh scriptuser
+  checks:
+    - name: /usr/local/bin/userinfo exists and is executable
+      run: |
+        [ -x /usr/local/bin/userinfo ] || fail "missing, or not executable"
+    - name: an existing user prints "NAME uid=UID shell=SHELL" and exits 0
+      run: |
+        out=$(/usr/local/bin/userinfo scriptuser 2>/dev/null); rc=$?
+        [ "$out" = "scriptuser uid=2345 shell=/bin/sh" ] || fail "userinfo scriptuser printed: '$out'"
+        [ $rc = 0 ] || fail "exit status $rc"
+        [ "$(/usr/local/bin/userinfo root 2>/dev/null)" = "root uid=0 shell=/bin/bash" ] || fail "userinfo root printed: '$(/usr/local/bin/userinfo root 2>&1)'"
+    - name: 'an unknown user prints "no such user: NAME" and exits 1'
+      run: |
+        out=$(/usr/local/bin/userinfo nobody-here 2>&1); rc=$?
+        [ "$out" = "no such user: nobody-here" ] || fail "printed: '$out'"
+        [ $rc = 1 ] || fail "exit status $rc"
+    - name: wrong argument count prints the usage on stderr and exits 2
+      run: |
+        out=$(/usr/local/bin/userinfo 2>/dev/null); rc=$?
+        [ -z "$out" ] || fail "the usage went to stdout, not stderr"
+        [ $rc = 2 ] || fail "no arguments: exit status $rc"
+        err=$(/usr/local/bin/userinfo a b 2>&1 >/dev/null); rc=$?
+        [ "$err" = "Usage: userinfo USERNAME" ] || fail "two arguments: stderr was '$err'"
+        [ $rc = 2 ] || fail "two arguments: exit status $rc"
+  hints:
+    - "$# is the number of arguments, $1 the first. `exit N` sets the status. `>&2` sends an echo to standard error."
+    - "getent passwd NAME prints the passwd line and fails if the user does not exist, which makes it a good `if` condition."
+    - "The fields of a passwd line are separated by colons: cut -d: -f3 is the UID, -f7 the shell."
+  solve:
+    node1: |
+      cat > /usr/local/bin/userinfo <<'EOF'
+      #!/bin/bash
+      if [ $# -ne 1 ]; then
+          echo "Usage: userinfo USERNAME" >&2
+          exit 2
+      fi
+      if line=$(getent passwd "$1"); then
+          uid=$(echo "$line" | cut -d: -f3)
+          shell=$(echo "$line" | cut -d: -f7)
+          echo "$1 uid=$uid shell=$shell"
+      else
+          echo "no such user: $1"
+          exit 1
+      fi
+      EOF
+      chmod +x /usr/local/bin/userinfo
+  explain: |
+    The pieces the exam wants: a #! line, the execute bit, tests with [ ],
+    $1 $2 $# $@ $?, command substitution $(...), and exit codes. Test your
+    script the way the grader would: run it, then `echo $?`.
+    Quote "$1" so a name with odd characters cannot break the test.
+
+- id: script-loop
+  domain: scripts
+  title: "Script: loop over files"
+  minutes: 10
+  watch: [scripts2]
+  reboot: false
+  text: |
+    On node1, write the script /usr/local/bin/mkbackups (executable). It takes
+    one argument, a directory:
+
+    - For every file in that directory whose name ends in .conf, it creates a
+      copy next to it with .bak added to the name (web.conf -> web.conf.bak).
+      Other files are left alone.
+    - When it is done it prints
+          N files backed up
+      where N is the number of copies it made.
+    - If the argument is missing or is not a directory, it prints an error
+      message to standard error and exits with status 1.
+  setup:
+    node1: |
+      rm -f /usr/local/bin/mkbackups
+  checks:
+    - name: /usr/local/bin/mkbackups exists and is executable
+      run: |
+        [ -x /usr/local/bin/mkbackups ] || fail "missing, or not executable"
+    - name: every .conf file gets a .bak copy, other files do not
+      run: |
+        d=$(mktemp -d)
+        for f in web.conf db.conf cache.conf; do echo "content of $f" > $d/$f; done
+        echo x > $d/readme.txt; echo y > $d/conf
+        out=$(/usr/local/bin/mkbackups $d 2>&1)
+        for f in web.conf db.conf cache.conf; do
+          cmp -s $d/$f $d/$f.bak || { rm -rf $d; fail "$f.bak missing or different. Script printed: $out"; }
+        done
+        n=$(ls $d | wc -l); rm -rf $d
+        [ "$n" = 8 ] || fail "expected 8 files afterwards (5 + 3 copies), found $n"
+    - name: it prints "N files backed up"
+      run: |
+        d=$(mktemp -d); echo a > $d/a.conf; echo b > $d/b.conf
+        out=$(/usr/local/bin/mkbackups $d 2>/dev/null | tail -1); rm -rf $d
+        [ "$out" = "2 files backed up" ] || fail "printed '$out', expected '2 files backed up'"
+        d=$(mktemp -d); out=$(/usr/local/bin/mkbackups $d 2>/dev/null | tail -1); rm -rf $d
+        [ "$out" = "0 files backed up" ] || fail "empty directory: printed '$out', expected '0 files backed up'"
+    - name: a missing or bad argument gives an error on stderr and exit status 1
+      run: |
+        out=$(/usr/local/bin/mkbackups /no/such/dir 2>/dev/null); rc=$?
+        [ $rc = 1 ] || fail "bad directory: exit status $rc"
+        [ -z "$out" ] || fail "the error went to stdout"
+        /usr/local/bin/mkbackups >/dev/null 2>&1; rc=$?
+        [ $rc = 1 ] || fail "no argument: exit status $rc"
+  hints:
+    - "for f in \"$1\"/*.conf; do ... done loops over the matching files. [ -d \"$1\" ] tests for a directory."
+    - "If nothing matches, the pattern stays as the literal text DIR/*.conf. Test [ -f \"$f\" ] inside the loop before copying."
+    - "Count with a variable: n=0 before the loop, n=$((n + 1)) inside it."
+  solve:
+    node1: |
+      cat > /usr/local/bin/mkbackups <<'EOF'
+      #!/bin/bash
+      if [ ! -d "$1" ]; then
+          echo "mkbackups: need a directory" >&2
+          exit 1
+      fi
+      n=0
+      for f in "$1"/*.conf; do
+          [ -f "$f" ] || continue
+          cp "$f" "$f.bak"
+          n=$((n + 1))
+      done
+      echo "$n files backed up"
+      EOF
+      chmod +x /usr/local/bin/mkbackups
+  explain: |
+    for with a glob is the safe way to loop over files; looping over `ls`
+    output breaks on spaces. An unmatched glob stays literal, hence the -f
+    test. Arithmetic is $(( )). `while read -r line; do ...; done < file`
+    is the other loop worth knowing: it walks a file line by line.
+
+- id: script-output
+  domain: scripts
+  title: "Script: process the output of a command"
+  minutes: 10
+  watch: [scripts2]
+  reboot: false
+  text: |
+    On node1, write the script /usr/local/bin/fullmounts (executable). It
+    takes one argument, a number N, and prints the mount point of every
+    mounted file system whose use is N percent or more, one per line, as
+    reported by `df`.
+
+    For example `fullmounts 0` prints every mount point df shows, and
+    `fullmounts 101` prints nothing. The exit status is always 0.
+  setup:
+    node1: |
+      rm -f /usr/local/bin/fullmounts
+  checks:
+    - name: /usr/local/bin/fullmounts exists and is executable
+      run: |
+        [ -x /usr/local/bin/fullmounts ] || fail "missing, or not executable"
+    - name: fullmounts 0 prints every mount point
+      run: |
+        want=$(df --output=target | tail -n +2 | sort)
+        got=$(/usr/local/bin/fullmounts 0 2>&1 | sort)
+        [ "$got" = "$want" ] || fail "expected $(echo "$want" | wc -l) mount points, got: $(echo "$got" | head -5 | tr '\n' ' ')"
+    - name: fullmounts 101 prints nothing and exits 0
+      run: |
+        out=$(/usr/local/bin/fullmounts 101 2>&1); rc=$?
+        [ -z "$out" ] || fail "printed: $out"
+        [ $rc = 0 ] || fail "exit status $rc"
+    - name: a threshold in between selects the right mount points
+      run: |
+        pct=$(df --output=pcent / | tail -1 | tr -dc 0-9)
+        want=$(df --output=pcent,target | tail -n +2 | awk -v n=$pct '{p=$1; sub("%","",p); if (p+0 >= n) print $2}' | sort)
+        got=$(/usr/local/bin/fullmounts $pct 2>&1 | sort)
+        [ "$got" = "$want" ] || fail "with N=$pct expected: $(echo $want) / got: $(echo $got)"
+  hints:
+    - "df --output=pcent,target prints just the two columns you need. tail -n +2 drops the header."
+    - "Pipe the lines into `while read -r pct target; do ... done`. ${pct%\\%} strips the % sign."
+    - "awk can do the whole thing: awk -v n=\"$1\" 'NR>1 { sub(\"%\",\"\",$1); if ($1+0 >= n) print $2 }'"
+  solve:
+    node1: |
+      cat > /usr/local/bin/fullmounts <<'EOF'
+      #!/bin/bash
+      df --output=pcent,target | tail -n +2 | while read -r pct target; do
+          pct=${pct%\%}
+          if [ "$pct" -ge "$1" ]; then
+              echo "$target"
+          fi
+      done
+      exit 0
+      EOF
+      chmod +x /usr/local/bin/fullmounts
+  explain: |
+    The pattern is: command | filter | while read ...; do ...; done.
+    read splits each line on whitespace into the variables you name. Numeric
+    comparison in [ ] uses -eq -ne -lt -le -gt -ge. Without the final
+    `exit 0` the script would exit with the status of the last test, which is
+    1 whenever the last file system is below the threshold.

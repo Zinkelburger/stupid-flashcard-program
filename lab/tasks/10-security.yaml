@@ -1,0 +1,414 @@
+# Manage security
+
+- id: sec-selinux-web
+  domain: security
+  title: Get a web server working under SELinux
+  minutes: 12
+  watch: [selinux2]
+  uses: [httpd]
+  text: |
+    The Apache web server on node1 has been configured to serve the directory
+    /srv/web on port 82, but it does not start.
+
+    Make it work:
+      - http://node1.lab.example.com:82/ returns the page in /srv/web, also
+        when fetched from node2
+      - httpd starts at boot
+      - SELinux stays enforcing
+      - the httpd configuration stays as it is (port 82, /srv/web)
+  setup:
+    node1: |
+      rpm -q httpd >/dev/null 2>&1 || dnf -y -q install httpd
+      mkdir -p /srv/web
+      echo "welcome to the lab web server @NONCE@" > /srv/web/index.html
+      cat > /etc/httpd/conf.d/lab.conf <<'EOF'
+      Listen 82
+      <VirtualHost *:82>
+          DocumentRoot /srv/web
+          <Directory /srv/web>
+              Require all granted
+          </Directory>
+      </VirtualHost>
+      EOF
+      sha256sum /etc/httpd/conf.d/lab.conf > /etc/lab-agent/httpd-lab.sum
+      systemctl disable --now httpd >/dev/null 2>&1 || true
+  checks:
+    - name: SELinux is enforcing
+      run: |
+        [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
+        grep -Eq '^SELINUX=enforcing' /etc/selinux/config || fail "/etc/selinux/config: $(grep ^SELINUX= /etc/selinux/config)"
+    - name: the httpd configuration is unchanged
+      run: |
+        sha256sum -c --status /etc/lab-agent/httpd-lab.sum || fail "/etc/httpd/conf.d/lab.conf was edited"
+    - name: httpd is enabled and running
+      run: |
+        systemctl is-enabled -q httpd || fail "httpd is $(systemctl is-enabled httpd 2>&1)"
+        systemctl is-active -q httpd || fail "httpd is $(systemctl is-active httpd): $(journalctl -u httpd -n 3 --no-pager -o cat | tail -2)"
+    - name: port 82 is labelled for httpd in the SELinux policy
+      run: |
+        semanage port -l | awk '$1=="http_port_t" && $2=="tcp"' | grep -Eq '(\s|,)82(,|$)' || fail "http_port_t tcp: $(semanage port -l | awk '$1=="http_port_t" && $2=="tcp"{$1=$2=""; print}')"
+    - name: /srv/web has a web content label that survives a relabel
+      run: |
+        t=$(stat -c %C /srv/web/index.html | cut -d: -f3)
+        [[ "$t" == httpd_sys_content_t || "$t" == httpd_sys_rw_content_t || "$t" == public_content_t ]] || fail "index.html has type $t"
+        matchpathcon -V /srv/web/index.html >/dev/null || fail "the label was set with chcon only; a relabel would undo it ($(matchpathcon -V /srv/web/index.html | tail -1))"
+    - name: the page is served on port 82 locally
+      run: |
+        curl -s --max-time 5 http://localhost:82/ | grep -q '@NONCE@' || fail "curl http://localhost:82/: $(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://localhost:82/ 2>&1 | tail -1)"
+    - name: node2 can fetch the page (the firewall lets port 82 in)
+      node: node2
+      run: |
+        curl -s --max-time 5 http://node1.lab.example.com:82/ | grep -q '@NONCE@' || fail "curl from node2: $(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://node1.lab.example.com:82/ 2>&1 | tail -1)"
+  hints:
+    - "systemctl start httpd, then read why it failed: journalctl -u httpd -n 20, and for SELinux denials: ausearch -m avc -ts recent, or sealert -a /var/log/audit/audit.log"
+    - "Three separate things block this: SELinux does not let httpd bind port 82, SELinux does not let httpd read files labelled like /srv, and the firewall blocks port 82."
+    - "semanage port -a -t http_port_t -p tcp 82 for the port. semanage fcontext -a -t httpd_sys_content_t '/srv/web(/.*)?' then restorecon -Rv /srv/web for the files."
+    - "firewall-cmd --permanent --add-port=82/tcp; firewall-cmd --reload. And enable --now httpd."
+  solve:
+    node1: |
+      semanage port -a -t http_port_t -p tcp 82
+      semanage fcontext -a -t httpd_sys_content_t '/srv/web(/.*)?'
+      restorecon -R /srv/web
+      firewall-cmd --permanent --add-port=82/tcp
+      firewall-cmd --reload
+      systemctl enable --now httpd
+  explain: |
+    This task is the exam in miniature: one sentence, four things to do, and
+    each one fails silently if you forget it.
+      semanage port -l | grep http        which ports httpd may bind
+      ls -Z /srv/web /var/www/html        compare the labels
+      semanage fcontext -a ...; restorecon -R   set the rule, then apply it
+    chcon -t would also make the page appear, but it does not survive a
+    relabel, and the grader checks the rule. `man semanage-fcontext` and
+    `man semanage-port` end with EXAMPLES you can copy.
+    Verify from the other machine with curl: local curl does not go through
+    the firewall.
+
+- id: sec-selinux-restorecon
+  domain: security
+  title: Fix a wrong SELinux file label
+  minutes: 5
+  watch: [selinux1]
+  uses: [httpd]
+  text: |
+    A web server runs on node1. http://node1.lab.example.com/ works, but
+    http://node1.lab.example.com/report.html returns "403 Forbidden".
+
+    Fix it. SELinux stays enforcing.
+  setup:
+    node1: |
+      rpm -q httpd >/dev/null 2>&1 || dnf -y -q install httpd
+      echo "front page" > /var/www/html/index.html
+      rm -f /var/www/html/report.html
+      echo "quarterly report @NONCE@" > /root/report.html
+      mv /root/report.html /var/www/html/report.html
+      chmod 644 /var/www/html/report.html
+      restorecon /var/www/html/index.html
+      systemctl enable --now httpd >/dev/null 2>&1
+      firewall-cmd -q --permanent --add-service=http; firewall-cmd -q --reload
+  checks:
+    - name: SELinux is enforcing
+      run: |
+        [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
+        grep -Eq '^SELINUX=enforcing' /etc/selinux/config || fail "/etc/selinux/config: $(grep ^SELINUX= /etc/selinux/config)"
+    - name: report.html is served
+      run: |
+        curl -s --max-time 5 http://localhost/report.html | grep -q '@NONCE@' || fail "curl http://localhost/report.html: HTTP $(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://localhost/report.html)"
+    - name: the file has the default label for its location
+      run: |
+        matchpathcon -V /var/www/html/report.html >/dev/null || fail "$(matchpathcon -V /var/www/html/report.html | tail -1)"
+  hints:
+    - "Compare: ls -Z /var/www/html. One file has a different type from its neighbour."
+    - "The file was moved here with mv, which keeps the label it had in /root. restorecon sets the label the policy expects for the path."
+  solve:
+    node1: |
+      restorecon -v /var/www/html/report.html
+  explain: |
+    cp gives the copy the label of the destination directory; mv keeps the
+    old label. That is how files end up with admin_home_t or user_home_t
+    inside /var/www. restorecon -Rv /var/www fixes a whole tree and prints
+    what it changed. To see the denial itself:
+    ausearch -m avc -ts recent, or journalctl -t setroubleshoot.
+
+- id: sec-selinux-mode
+  domain: security
+  title: Set the SELinux mode
+  minutes: 3
+  watch: [selinux1]
+  text: |
+    SELinux on node1 is in permissive mode, now and in its configuration.
+    Make it enforcing, now and after every reboot.
+  setup:
+    node1: |
+      sed -i 's/^SELINUX=.*/SELINUX=permissive/' /etc/selinux/config
+      setenforce 0
+  checks:
+    - name: SELinux is enforcing right now
+      run: |
+        [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
+    - name: /etc/selinux/config says enforcing
+      run: |
+        grep -Eq '^SELINUX=enforcing\s*$' /etc/selinux/config || fail "$(grep ^SELINUX= /etc/selinux/config)"
+  hints:
+    - "setenforce 1 changes the running mode. The mode at boot is SELINUX= in /etc/selinux/config."
+  solve:
+    node1: |
+      setenforce 1
+      sed -i 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config
+  explain: |
+    getenforce and sestatus show the current mode. setenforce 0/1 switches
+    between permissive and enforcing until the next boot. Going to or from
+    `disabled` needs a reboot (and coming back triggers a full relabel).
+    For one boot, the kernel arguments enforcing=0 or selinux=0 override
+    the file.
+
+- id: sec-selinux-boolean
+  domain: security
+  title: Set SELinux booleans
+  minutes: 4
+  watch: [selinux3]
+  text: |
+    On node1, change SELinux policy so that, permanently:
+
+    1. the web server is allowed to make outgoing network connections
+    2. users' home directories may be on NFS
+
+    Both are controlled by SELinux booleans.
+  setup:
+    node1: |
+      setsebool -P httpd_can_network_connect off
+      setsebool -P use_nfs_home_dirs off
+  checks:
+    - name: httpd_can_network_connect is on
+      run: |
+        [ "$(getsebool httpd_can_network_connect | awk '{print $3}')" = on ] || fail "$(getsebool httpd_can_network_connect)"
+    - name: use_nfs_home_dirs is on
+      run: |
+        [ "$(getsebool use_nfs_home_dirs | awk '{print $3}')" = on ] || fail "$(getsebool use_nfs_home_dirs)"
+    - name: both are stored permanently
+      run: |
+        for b in httpd_can_network_connect use_nfs_home_dirs; do
+          semanage boolean -l | awk -v b=$b '$1==b' | grep -Eq '\(\s*on\s*,\s*on\s*\)' || fail "$b: $(semanage boolean -l | awk -v b=$b '$1==b{print $2,$3,$4}') (current, default)"
+        done
+  hints:
+    - "getsebool -a | grep httpd lists the booleans with their state; semanage boolean -l adds a description of each."
+    - "setsebool NAME on lasts until reboot. There is a flag that writes it to the policy store."
+  solve:
+    node1: |
+      setsebool -P httpd_can_network_connect on
+      setsebool -P use_nfs_home_dirs on
+  explain: |
+    Without -P the boolean resets at the next boot, and the exam grades after
+    a reboot. `semanage boolean -l | grep NAME` shows (current, default):
+    both must say on. To find the right boolean, grep the list for the
+    service name, or let `sealert -a /var/log/audit/audit.log` suggest it
+    from a denial.
+
+- id: sec-ssh-keys
+  domain: security
+  title: Set up key-based ssh authentication
+  minutes: 6
+  watch: [openssh]
+  text: |
+    The user devops exists on node1 and on node2 with the password
+    "devops123".
+
+    Set things up so that devops on node1 can run
+        ssh devops@node2.lab.example.com
+    and get a shell without being asked for a password.
+  setup:
+    node1: |
+      id devops >/dev/null 2>&1 || useradd devops
+      echo devops:devops123 | chpasswd
+      rm -rf /home/devops/.ssh
+    node2: |
+      id devops >/dev/null 2>&1 || useradd devops
+      echo devops:devops123 | chpasswd
+      rm -rf /home/devops/.ssh
+  checks:
+    - name: devops on node1 has a key pair
+      run: |
+        ls /home/devops/.ssh/id_*.pub >/dev/null 2>&1 || fail "no public key in /home/devops/.ssh"
+    - name: devops logs in to node2 with the key, no password
+      run: |
+        out=$(runuser -l devops -c 'ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5 devops@node2.lab.example.com "id -un; hostname -s"' 2>&1)
+        [ "$(echo "$out" | tr '\n' ' ')" = "devops node2 " ] || fail "ssh as devops: $(echo "$out" | tail -1)"
+    - name: the key on node2 belongs to devops with safe permissions
+      node: node2
+      run: |
+        f=/home/devops/.ssh/authorized_keys
+        [ -f $f ] || fail "$f does not exist"
+        [ "$(stat -c %U $f)" = devops ] || fail "$f is owned by $(stat -c %U $f)"
+        m=$(stat -c %a $f); (( (8#$m & 8#022) == 0 )) || fail "$f has mode $m (group or others can write)"
+  hints:
+    - "Work as devops (su - devops), not as root: the key has to be devops's key."
+    - "ssh-keygen creates the pair; ssh-copy-id devops@node2.lab.example.com installs the public half on the other side."
+  solve:
+    node1: |
+      # As devops:   ssh-keygen          (Enter three times)
+      #              ssh-copy-id devops@node2.lab.example.com
+      # Below: the same, with the password supplied for the unattended test.
+      runuser -l devops -c 'ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519'
+      printf '#!/bin/sh\necho devops123\n' > /tmp/askpass; chmod 755 /tmp/askpass
+      runuser -l devops -c 'SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force ssh-copy-id -o StrictHostKeyChecking=no devops@node2.lab.example.com' >/dev/null 2>&1
+      rm -f /tmp/askpass
+  explain: |
+    ssh-copy-id appends the public key to ~/.ssh/authorized_keys on the
+    server and sets the permissions sshd insists on: ~/.ssh mode 700,
+    authorized_keys mode 600, both owned by the user. If you copy the key by
+    hand and it still asks for a password, wrong permissions or a wrong
+    SELinux label (restorecon -R ~/.ssh) are the usual reasons.
+    Test with: ssh -o BatchMode=yes devops@node2 true   (fails instead of
+    prompting).
+
+- id: sec-sshd
+  domain: security
+  title: Restrict logins in the sshd configuration
+  minutes: 7
+  watch: [openssh]
+  text: |
+    On node1, configure the OpenSSH server so that:
+
+    1. root can log in over ssh with a key but never with a password
+    2. password authentication is switched off for everybody
+
+    The service must be running with these settings, now and after a reboot.
+    (Your own `ssh` into node1 from the lab uses a key, so it keeps working.)
+  setup:
+    node1: |
+      echo "PasswordAuthentication yes" > /etc/ssh/sshd_config.d/10-site.conf
+      chmod 600 /etc/ssh/sshd_config.d/10-site.conf
+      systemctl reload sshd
+  checks:
+    - name: the sshd configuration is valid and the service runs
+      run: |
+        sshd -t 2>/dev/null || fail "sshd -t: $(sshd -t 2>&1 | tail -1)"
+        systemctl is-active -q sshd || fail "sshd is $(systemctl is-active sshd)"
+        systemctl is-enabled -q sshd || fail "sshd is not enabled"
+    - name: 'effective setting: PermitRootLogin prohibit-password'
+      run: |
+        v=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2}')
+        [ "$v" = without-password ] || [ "$v" = prohibit-password ] || fail "sshd -T says permitrootlogin $v"
+    - name: 'effective setting: PasswordAuthentication no'
+      run: |
+        v=$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication"{print $2}')
+        [ "$v" = no ] || fail "sshd -T says passwordauthentication $v"
+    - name: the running server really refuses passwords
+      run: |
+        out=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=none -o LogLevel=ERROR root@localhost true 2>&1)
+        echo "$out" | grep -q 'Permission denied' || fail "unexpected answer: $out"
+        ! echo "$out" | grep -q 'password' || fail "the server still offers password authentication: $out"
+  hints:
+    - "The options are PermitRootLogin and PasswordAuthentication (`man sshd_config`). After editing: sshd -t to check the syntax, then systemctl reload sshd."
+    - "Edited /etc/ssh/sshd_config and nothing changed? `sshd -T | grep -i -e permitroot -e passwordauth` shows the values in effect."
+    - "/etc/ssh/sshd_config starts by including /etc/ssh/sshd_config.d/*.conf, and for each option the FIRST value read wins. Look at what those files set."
+  solve:
+    node1: |
+      cat > /etc/ssh/sshd_config.d/00-hardening.conf <<'EOF'
+      PermitRootLogin prohibit-password
+      PasswordAuthentication no
+      EOF
+      chmod 600 /etc/ssh/sshd_config.d/00-hardening.conf
+      sshd -t
+      systemctl reload sshd
+  explain: |
+    The trap: sshd uses the first value it reads for each option, and the
+    Include of /etc/ssh/sshd_config.d/*.conf is at the top of sshd_config.
+    Here 01-permitrootlogin.conf says "PermitRootLogin yes" (the RHEL
+    installer creates that file when you allow root logins) and 10-site.conf
+    says "PasswordAuthentication yes". A line at the bottom of sshd_config
+    loses to both. Either edit those files or add a file that sorts before
+    them, as the solution does. `sshd -T` prints the configuration in effect
+    and is the only reliable check.
+
+- id: sec-ssh-port
+  domain: security
+  title: Run sshd on an additional port
+  minutes: 8
+  watch: [openssh]
+  text: |
+    On node1, make the OpenSSH server listen on port 2222 in addition to
+    port 22. node2 must be able to connect to node1 on port 2222.
+    SELinux stays enforcing. It must still work after a reboot.
+  checks:
+    - name: SELinux is enforcing
+      run: |
+        [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
+    - name: sshd is running and listens on 22 and 2222
+      run: |
+        systemctl is-active -q sshd || fail "sshd is $(systemctl is-active sshd): $(journalctl -u sshd -n 2 --no-pager -o cat | tail -1)"
+        p=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | sort -n | tr '\n' ' ')
+        [ "$p" = "22 2222 " ] || fail "sshd -T ports: $p"
+        ss -ltn | grep -q ':2222 ' || fail "nothing listens on 2222"
+    - name: port 2222 is labelled ssh_port_t
+      run: |
+        semanage port -l | awk '$1=="ssh_port_t" && $2=="tcp"' | grep -Eq '(\s|,)2222(,|$)' || fail "ssh_port_t tcp: $(semanage port -l | awk '$1=="ssh_port_t" && $2=="tcp"{$1=$2=""; print}')"
+    - name: node2 reaches node1 on port 2222
+      node: node2
+      run: |
+        timeout 5 bash -c 'exec 3<>/dev/tcp/node1.lab.example.com/2222 && head -c 4 <&3' 2>/dev/null | grep -q SSH || fail "cannot connect to node1 port 2222 from node2 (firewall?)"
+    - name: node2 still reaches node1 on port 22
+      node: node2
+      run: |
+        timeout 5 bash -c 'exec 3<>/dev/tcp/node1.lab.example.com/22 && head -c 4 <&3' 2>/dev/null | grep -q SSH || fail "port 22 no longer answers"
+  hints:
+    - "Port may be given more than once in the sshd configuration. Once you set any Port, the default 22 is no longer implied: list both."
+    - "sshd then fails to start, and journalctl -u sshd says why: SELinux only lets it bind ports labelled ssh_port_t. /etc/ssh/sshd_config has a comment about exactly this, with the command."
+    - "Then the firewall: the ssh service only covers port 22."
+  solve:
+    node1: |
+      semanage port -a -t ssh_port_t -p tcp 2222
+      printf 'Port 22\nPort 2222\n' > /etc/ssh/sshd_config.d/20-ports.conf
+      chmod 600 /etc/ssh/sshd_config.d/20-ports.conf
+      firewall-cmd --permanent --add-port=2222/tcp
+      firewall-cmd --reload
+      systemctl restart sshd
+  explain: |
+    Same shape as the web server on a non-standard port: service config,
+    SELinux port label, firewall. Do the SELinux label before restarting
+    sshd, or the restart fails and takes your ssh access with it (the
+    console still works: `console node1`).
+    semanage port -l | grep ssh shows the labelled ports;
+    semanage port -m changes a port that already has another label.
+
+- id: sec-umask
+  domain: security
+  title: Change a user's default file permissions
+  minutes: 4
+  reboot: false
+  text: |
+    On node1, the user ursula should create files that are, by default,
+    readable and writable by her, readable by her group, and inaccessible to
+    others (rw-r-----), and directories with rwxr-x---.
+
+    This applies to ursula's login shells only. Other users keep the system
+    default.
+  setup:
+    node1: |
+      id ursula >/dev/null 2>&1 || useradd ursula
+      id plainuser >/dev/null 2>&1 || useradd plainuser
+      sed -i '/umask/d' /home/ursula/.bashrc /home/ursula/.bash_profile
+  checks:
+    - name: ursula's login shell has umask 027
+      run: |
+        u=$(su - ursula -c umask)
+        [ "$u" = 0027 ] || fail "umask is $u"
+    - name: a file ursula creates is rw-r-----
+      run: |
+        m=$(su - ursula -c 'rm -f /tmp/.lab-umask; touch /tmp/.lab-umask; stat -c %a /tmp/.lab-umask; rm -f /tmp/.lab-umask')
+        [ "$m" = 640 ] || fail "new file has mode $m"
+    - name: other users keep the default
+      run: |
+        u=$(su - plainuser -c umask)
+        [ "$u" = 0022 ] || fail "plainuser now has umask $u: the change was made system-wide"
+  hints:
+    - "The umask is the set of bits taken away: files start from 666 and directories from 777."
+    - "640 from 666 means taking away 027. Per-user shell settings go in ~/.bashrc or ~/.bash_profile."
+  solve:
+    node1: |
+      echo "umask 027" >> /home/ursula/.bashrc
+  explain: |
+    umask 027: files 666-027 = 640, directories 777-027 = 750. `umask` alone
+    prints the current value, `umask -S` in symbolic form. System-wide
+    defaults come from /etc/login.defs (UMASK) and /etc/bashrc; a file in
+    /etc/profile.d/ is the place for a change that should apply to everyone.

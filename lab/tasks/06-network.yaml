@@ -1,0 +1,239 @@
+# Manage basic networking
+
+- id: net-static
+  domain: network
+  title: Configure static IPv4 and IPv6 addresses
+  minutes: 7
+  watch: [network1]
+  uses: [eth2]
+  text: |
+    On node1 the interface eth2 is not configured. Create a NetworkManager
+    connection for it:
+
+      - connection name: backend
+      - IPv4 address 10.10.10.10/24, static
+      - IPv6 address fd00:10::10/64, static
+      - no gateway on this network
+      - it comes up automatically at boot
+
+    node2 is on the same network as 10.10.10.11 and fd00:10::11, so you can
+    test with ping. Do not change eth0 or eth1.
+  checks:
+    - name: eth2 is up with the connection named backend
+      run: |
+        c=$(nmcli -g GENERAL.CONNECTION device show eth2)
+        [ "$c" = backend ] || fail "eth2 is using connection '${c:-none}'"
+    - name: eth2 has 10.10.10.10/24, configured as static
+      run: |
+        ip -4 -o addr show dev eth2 | grep -q 'inet 10.10.10.10/24' || fail "ip addr: $(ip -4 -o addr show dev eth2 | awk '{print $4}')"
+        [ "$(nmcli -g ipv4.method con show backend)" = manual ] || fail "ipv4.method is $(nmcli -g ipv4.method con show backend)"
+    - name: eth2 has fd00:10::10/64, configured as static
+      run: |
+        ip -6 -o addr show dev eth2 | grep -q 'inet6 fd00:10::10/64' || fail "ip -6 addr: $(ip -6 -o addr show dev eth2 | awk '{print $4}' | tr '\n' ' ')"
+        [ "$(nmcli -g ipv6.method con show backend)" = manual ] || fail "ipv6.method is $(nmcli -g ipv6.method con show backend)"
+    - name: the connection starts at boot
+      run: |
+        [ "$(nmcli -g connection.autoconnect con show backend)" = yes ] || fail "connection.autoconnect is not yes"
+    - name: node2 answers on both addresses
+      run: |
+        ping -c 2 -W 2 10.10.10.11 >/dev/null || fail "no reply from 10.10.10.11"
+        ping -6 -c 2 -W 2 fd00:10::11 >/dev/null || fail "no reply from fd00:10::11"
+    - name: eth0 and eth1 still work
+      run: |
+        ip -4 -o addr show dev eth1 | grep -q '172.25.250.10/24' || fail "eth1 lost 172.25.250.10/24"
+        ip route | grep -q '^default .* dev eth0' || fail "the default route is no longer on eth0"
+  hints:
+    - "nmcli con add type ethernet ifname eth2 con-name backend ... `man nmcli-examples` has complete command lines to copy from."
+    - "ipv4.method manual with ipv4.addresses; the same pair for ipv6. Setting an address without method manual leaves DHCP on."
+    - "After `nmcli con mod`, the change only applies when you run `nmcli con up backend`."
+  solve:
+    node1: |
+      nmcli con add type ethernet ifname eth2 con-name backend \
+        ipv4.method manual ipv4.addresses 10.10.10.10/24 \
+        ipv6.method manual ipv6.addresses fd00:10::10/64 \
+        connection.autoconnect yes
+      nmcli con up backend
+  explain: |
+    Check with `nmcli con show backend | grep -E 'ipv[46]\.(method|addresses|gateway|dns)'`
+    and `ip addr show eth2`. With a gateway and DNS the extra properties are
+    ipv4.gateway and ipv4.dns. Tab completion works on nmcli property names,
+    and nmtui does the same job with menus if you prefer. The profile is saved
+    in /etc/NetworkManager/system-connections/, which is what makes it
+    survive the reboot.
+
+- id: net-addr
+  domain: network
+  title: Add a second address to an existing connection
+  minutes: 4
+  watch: [network1]
+  uses: [lab-conn]
+  text: |
+    On node1, the connection "lab" (interface eth1) has the address
+    172.25.250.10/24.
+
+    Add 172.25.250.110/24 as a second address on the same connection, keeping
+    the first. Both must be there after a reboot.
+  checks:
+    - name: eth1 still has 172.25.250.10/24
+      run: |
+        ip -4 -o addr show dev eth1 | grep -q 'inet 172.25.250.10/24' || fail "addresses on eth1: $(ip -4 -o addr show dev eth1 | awk '{print $4}' | tr '\n' ' ')"
+    - name: eth1 also has 172.25.250.110/24
+      run: |
+        ip -4 -o addr show dev eth1 | grep -q 'inet 172.25.250.110/24' || fail "addresses on eth1: $(ip -4 -o addr show dev eth1 | awk '{print $4}' | tr '\n' ' ')"
+    - name: both addresses are saved in the connection "lab"
+      run: |
+        a=$(nmcli -g ipv4.addresses con show lab)
+        echo "$a" | grep -q '172.25.250.10/24' && echo "$a" | grep -q '172.25.250.110/24' || fail "ipv4.addresses: $a"
+  hints:
+    - "nmcli con mod NAME +property value appends to a list property instead of replacing it."
+    - "`ip addr add` would work until the next reboot only. The change has to be in the NetworkManager profile, and the profile re-activated."
+  solve:
+    node1: |
+      nmcli con mod lab +ipv4.addresses 172.25.250.110/24
+      nmcli con up lab
+  explain: |
+    The + prefix appends, - removes, and no prefix replaces the whole value.
+    The same works for +ipv4.dns and +ipv4.routes. `nmcli con up lab`
+    re-applies the profile; until then `ip addr` still shows the old state.
+
+- id: net-hostname
+  domain: network
+  title: Set the hostname and local name resolution
+  minutes: 4
+  watch: [hostname, network2]
+  uses: [hostname]
+  text: |
+    On node1:
+
+    1. Set the hostname to web01.lab.example.com.
+    2. Make the names backup.lab.example.com and backup resolve to
+       10.10.10.11 on this machine. There is no DNS server for them.
+  checks:
+    - name: the static hostname is web01.lab.example.com
+      run: |
+        [ "$(hostnamectl --static)" = web01.lab.example.com ] || fail "hostnamectl --static says $(hostnamectl --static)"
+    - name: backup.lab.example.com resolves to 10.10.10.11
+      run: |
+        [ "$(getent hosts backup.lab.example.com | awk '{print $1}')" = 10.10.10.11 ] || fail "getent hosts backup.lab.example.com: $(getent hosts backup.lab.example.com || echo nothing)"
+    - name: backup resolves to 10.10.10.11
+      run: |
+        [ "$(getent hosts backup | awk '{print $1}')" = 10.10.10.11 ] || fail "getent hosts backup: $(getent hosts backup || echo nothing)"
+    - name: node2 still resolves
+      run: |
+        [ "$(getent hosts node2 | awk '{print $1}')" = 172.25.250.11 ] || fail "node2 no longer resolves: the existing /etc/hosts lines were damaged"
+  hints:
+    - "hostnamectl set-hostname NAME writes /etc/hostname."
+    - "/etc/hosts: one line per address, the address first, then every name for it."
+  solve:
+    node1: |
+      hostnamectl set-hostname web01.lab.example.com
+      echo "10.10.10.11 backup.lab.example.com backup" >> /etc/hosts
+  explain: |
+    The order of lookups is set by the hosts: line in /etc/nsswitch.conf:
+    `files` (that is /etc/hosts) comes before `dns`, so /etc/hosts wins.
+    Test with `getent hosts NAME`, which uses the same order; `host` and `dig`
+    ask DNS directly and ignore /etc/hosts. DNS servers themselves are set on
+    the connection (nmcli con mod NAME ipv4.dns ...), never by editing
+    /etc/resolv.conf, which NetworkManager rewrites.
+
+- id: net-firewall
+  domain: network
+  title: Open services and ports in the firewall
+  minutes: 5
+  watch: [firewall1]
+  text: |
+    On node1, in the default firewall zone:
+
+    1. Allow the services http and https.
+    2. Allow TCP port 8080.
+    3. Remove the cockpit service.
+
+    The rules must be in effect now and after a reboot.
+  checks:
+    - name: http and https are allowed (running firewall)
+      run: |
+        s=$(firewall-cmd --list-services)
+        echo "$s" | tr ' ' '\n' | grep -qx http || fail "services: $s"
+        echo "$s" | tr ' ' '\n' | grep -qx https || fail "services: $s"
+    - name: 8080/tcp is allowed (running firewall)
+      run: |
+        firewall-cmd --list-ports | tr ' ' '\n' | grep -qx 8080/tcp || fail "ports: $(firewall-cmd --list-ports)"
+    - name: cockpit is removed (running firewall)
+      run: |
+        ! firewall-cmd --list-services | tr ' ' '\n' | grep -qx cockpit || fail "cockpit is still allowed"
+    - name: the same rules are in the permanent configuration
+      run: |
+        s=$(firewall-cmd --permanent --list-services); p=$(firewall-cmd --permanent --list-ports)
+        echo "$s" | tr ' ' '\n' | grep -qx http && echo "$s" | tr ' ' '\n' | grep -qx https || fail "permanent services: $s"
+        echo "$p" | tr ' ' '\n' | grep -qx 8080/tcp || fail "permanent ports: $p"
+        ! echo "$s" | tr ' ' '\n' | grep -qx cockpit || fail "cockpit is still in the permanent configuration"
+    - name: ssh is still allowed
+      run: |
+        firewall-cmd --list-services | tr ' ' '\n' | grep -qx ssh || fail "you removed ssh"
+  hints:
+    - "firewall-cmd --list-all shows the default zone. --add-service, --add-port and --remove-service change it."
+    - "Without --permanent a change is lost at the next reload or reboot. With --permanent it is not active until `firewall-cmd --reload`."
+  solve:
+    node1: |
+      firewall-cmd --permanent --add-service=http --add-service=https
+      firewall-cmd --permanent --add-port=8080/tcp
+      firewall-cmd --permanent --remove-service=cockpit
+      firewall-cmd --reload
+  explain: |
+    Two ways to get both runtime and permanent right: make every change with
+    --permanent and finish with --reload, or make the changes at runtime, test
+    them, and then `firewall-cmd --runtime-to-permanent`. Check both views:
+    `firewall-cmd --list-all` and `firewall-cmd --permanent --list-all`.
+    `firewall-cmd --get-services` lists the service names it knows.
+
+- id: net-firewall-zone
+  domain: network
+  title: Firewall zones and sources
+  minutes: 7
+  watch: [firewall2]
+  exam: false
+  text: |
+    On node1:
+
+    1. Traffic from the network 10.10.10.0/24 must be handled by the
+       "internal" zone.
+    2. The internal zone allows the mysql service, in addition to what it
+       allows now.
+    3. Pings (ICMP echo requests) are blocked in the default zone.
+
+    All of it must survive a reboot.
+  checks:
+    - name: 10.10.10.0/24 is a source of the internal zone
+      run: |
+        firewall-cmd --zone=internal --list-sources | tr ' ' '\n' | grep -qx 10.10.10.0/24 || fail "internal sources: $(firewall-cmd --zone=internal --list-sources)"
+    - name: the internal zone allows mysql
+      run: |
+        firewall-cmd --zone=internal --list-services | tr ' ' '\n' | grep -qx mysql || fail "internal services: $(firewall-cmd --zone=internal --list-services)"
+    - name: echo-request is blocked in the default zone
+      run: |
+        firewall-cmd --list-icmp-blocks | tr ' ' '\n' | grep -qx echo-request || fail "icmp blocks in $(firewall-cmd --get-default-zone): $(firewall-cmd --list-icmp-blocks)"
+    - name: node2 really gets no ping reply on the lab network
+      node: node2
+      run: |
+        ! ping -c 2 -W 2 172.25.250.10 >/dev/null 2>&1 || fail "node1 still answers ping"
+    - name: all three are in the permanent configuration
+      run: |
+        firewall-cmd --permanent --zone=internal --list-sources | tr ' ' '\n' | grep -qx 10.10.10.0/24 || fail "source is not permanent"
+        firewall-cmd --permanent --zone=internal --list-services | tr ' ' '\n' | grep -qx mysql || fail "mysql is not permanent"
+        firewall-cmd --permanent --list-icmp-blocks | tr ' ' '\n' | grep -qx echo-request || fail "icmp block is not permanent"
+  hints:
+    - "A zone applies to traffic by interface or by source address. --zone=NAME --add-source=CIDR binds a source network to a zone."
+    - "If you leave out --zone, the command acts on the default zone."
+    - "firewall-cmd --get-icmptypes lists the names; --add-icmp-block=NAME blocks one."
+  solve:
+    node1: |
+      firewall-cmd --permanent --zone=internal --add-source=10.10.10.0/24
+      firewall-cmd --permanent --zone=internal --add-service=mysql
+      firewall-cmd --permanent --add-icmp-block=echo-request
+      firewall-cmd --reload
+  explain: |
+    firewall-cmd --get-active-zones shows which zone each interface and source
+    lands in; a source binding wins over the interface's zone.
+    --set-default-zone=NAME is permanent on its own and needs no --permanent.
+    To put a NetworkManager interface in a zone so that it sticks:
+    nmcli con mod NAME connection.zone ZONE.

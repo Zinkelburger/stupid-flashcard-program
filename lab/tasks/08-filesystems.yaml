@@ -1,0 +1,259 @@
+# Create and configure file systems
+
+- id: fs-nfs
+  domain: fs
+  title: Mount an NFS share persistently
+  minutes: 5
+  watch: [nfs]
+  text: |
+    node2 exports the directory /exports/data over NFS.
+
+    On node1, mount node2.lab.example.com:/exports/data at /mnt/nfsdata,
+    read-only, so that it is mounted after every reboot.
+  checks:
+    - name: /mnt/nfsdata is an NFS mount of node2:/exports/data
+      run: |
+        t=$(findmnt -n -o FSTYPE /mnt/nfsdata) || fail "/mnt/nfsdata is not mounted"
+        [[ "$t" == nfs* ]] || fail "file system type is $t"
+        findmnt -n -o SOURCE /mnt/nfsdata | grep -Eq '^(node2(\.lab\.example\.com)?|172\.25\.250\.11):/exports/data/?$' || fail "mounted from $(findmnt -n -o SOURCE /mnt/nfsdata)"
+    - name: it is mounted read-only
+      run: |
+        findmnt -n -o OPTIONS /mnt/nfsdata | tr ',' '\n' | grep -qx ro || fail "mount options: $(findmnt -n -o OPTIONS /mnt/nfsdata)"
+    - name: the files from node2 are readable
+      run: |
+        grep -q 'node2' /mnt/nfsdata/README 2>/dev/null || fail "cannot read /mnt/nfsdata/README"
+    - name: /etc/fstab has the entry
+      run: |
+        grep -Eq '^[^#]+:/exports/data/?\s+/mnt/nfsdata/?\s+nfs' /etc/fstab || fail "no nfs line for /mnt/nfsdata in /etc/fstab"
+  hints:
+    - "showmount -e node2 lists what the server exports. Try the mount by hand first: mount -t nfs node2:/exports/data /mnt/nfsdata"
+    - "fstab line: SERVER:/path  /mountpoint  nfs  OPTIONS  0 0. Options go in the fourth field, comma separated."
+  solve:
+    node1: |
+      mkdir -p /mnt/nfsdata
+      echo "node2.lab.example.com:/exports/data /mnt/nfsdata nfs ro,_netdev 0 0" >> /etc/fstab
+      systemctl daemon-reload
+      mount -a
+  explain: |
+    systemd already treats nfs as a network file system and waits for the
+    network, so _netdev is belt and braces. `man 5 nfs` lists the mount
+    options; `man 5 fstab` the field layout. The client needs the nfs-utils
+    package. Test with `mount -a` and `findmnt /mnt/nfsdata` before the
+    reboot.
+
+- id: fs-autofs-home
+  domain: fs
+  title: Automount a remote home directory
+  minutes: 10
+  watch: [autofs, remotehome]
+  uses: [autofs]
+  text: |
+    The user remoteuser1 (password "flectrag") exists on node1 with the home
+    directory /rhome/remoteuser1, but that directory is not on node1: node2
+    exports it as node2.lab.example.com:/exports/home/remoteuser1.
+
+    Configure autofs on node1 so that /rhome/remoteuser1 is mounted
+    automatically, read-write, when it is used. It must work after a reboot.
+  setup:
+    node1: |
+      id remoteuser1 >/dev/null 2>&1 || useradd -u 3001 -M -d /rhome/remoteuser1 remoteuser1
+      echo remoteuser1:flectrag | chpasswd
+    node2: |
+      rm -f /exports/home/remoteuser1/.lab-write-test
+  checks:
+    - name: autofs is enabled and running
+      run: |
+        systemctl is-enabled -q autofs 2>/dev/null || fail "autofs is $(systemctl is-enabled autofs 2>&1)"
+        systemctl is-active -q autofs || fail "autofs is $(systemctl is-active autofs)"
+    - name: /rhome is managed by autofs
+      run: |
+        findmnt -n -t autofs /rhome >/dev/null || fail "no autofs mount on /rhome (findmnt -t autofs: $(findmnt -n -t autofs -o TARGET | tr '\n' ' '))"
+    - name: remoteuser1 lands in the home directory from node2
+      run: |
+        out=$(su - remoteuser1 -c 'pwd; cat README' 2>&1)
+        echo "$out" | grep -qx /rhome/remoteuser1 || fail "su - remoteuser1: $out"
+        echo "$out" | grep -q 'served by node2' || fail "the directory is not the one from node2: $out"
+    - name: remoteuser1 can write there
+      run: |
+        su - remoteuser1 -c 'touch .lab-write-test' 2>/dev/null || fail "cannot create a file in the home directory (mounted read-only?)"
+    - name: it is an NFS mount, not a local copy
+      run: |
+        ls /rhome/remoteuser1 >/dev/null 2>&1
+        [[ "$(findmnt -n -o FSTYPE /rhome/remoteuser1)" == nfs* ]] || fail "/rhome/remoteuser1 is not an NFS mount"
+  hints:
+    - "Install autofs. Two files: a master map entry (in /etc/auto.master.d/NAME.autofs) says which directory autofs manages and which map file describes it."
+    - "Master entry: /rhome /etc/auto.rhome. Map entry: KEY OPTIONS SERVER:/path, where KEY is the directory name under /rhome."
+    - "A wildcard map line covers every user at once:  *  -rw  node2.lab.example.com:/exports/home/&"
+  solve:
+    node1: |
+      dnf -y -q install autofs
+      echo "/rhome /etc/auto.rhome" > /etc/auto.master.d/rhome.autofs
+      echo "* -rw,sync node2.lab.example.com:/exports/home/&" > /etc/auto.rhome
+      systemctl enable --now autofs
+  explain: |
+    This is an indirect map: autofs owns /rhome and creates remoteuser1 under
+    it on demand. * matches any key and & repeats it on the right-hand side.
+    Do not create /rhome/remoteuser1 yourself. Test with
+    `su - remoteuser1` or `ls /rhome/remoteuser1`, then `mount | grep rhome`.
+    After editing a map: systemctl reload autofs. The file name in
+    /etc/auto.master.d must end in .autofs. `man 5 autofs` and
+    `man 5 auto.master` have the formats, and /etc/auto.misc is a sample map.
+
+- id: fs-autofs-shares
+  domain: fs
+  title: Automount shares on demand
+  minutes: 8
+  watch: [autofs]
+  uses: [autofs]
+  text: |
+    node2 exports /exports/shares, which contains the directories docs, tools
+    and media.
+
+    Configure autofs on node1 so that /shares/docs, /shares/tools and
+    /shares/media are mounted automatically, read-write, from the matching
+    directory on node2 when they are used. It must work after a reboot.
+  checks:
+    - name: autofs is enabled and running
+      run: |
+        systemctl is-enabled -q autofs 2>/dev/null || fail "autofs is $(systemctl is-enabled autofs 2>&1)"
+        systemctl is-active -q autofs || fail "autofs is $(systemctl is-active autofs)"
+    - name: /shares is managed by autofs
+      run: |
+        findmnt -n -t autofs /shares >/dev/null || fail "no autofs mount on /shares"
+    - name: each share shows the files from node2
+      run: |
+        for s in docs tools media; do
+          grep -qx "share $s on node2" /shares/$s/README 2>/dev/null || fail "/shares/$s/README is not readable"
+        done
+    - name: the shares are writable
+      run: |
+        touch /shares/docs/.lab-write-test 2>/dev/null || fail "cannot write to /shares/docs"
+        rm -f /shares/docs/.lab-write-test
+  hints:
+    - "Same two files as any indirect map: a line in /etc/auto.master.d/*.autofs naming /shares and a map file, and the map file itself."
+    - "Three explicit lines (docs, tools, media) work. One wildcard line works too: * with & on the server side."
+  solve:
+    node1: |
+      dnf -y -q install autofs
+      echo "/shares /etc/auto.shares" > /etc/auto.master.d/shares.autofs
+      echo "* -rw node2.lab.example.com:/exports/shares/&" > /etc/auto.shares
+      systemctl enable --now autofs
+  explain: |
+    A direct map is the other kind: the master entry is `/- /etc/auto.direct`
+    and each map line gives a full path, for example
+    `/mnt/tools -rw node2:/exports/shares/tools`. Use it when the mount
+    points do not share a parent directory.
+    Mounts appear only on access and vanish after a timeout, so an empty
+    `ls /shares` is normal: `ls /shares/docs` triggers the mount.
+
+- id: fs-autofs-direct
+  domain: fs
+  title: Automount one directory with a direct map
+  minutes: 8
+  watch: [autofs]
+  uses: [autofs]
+  text: |
+    node2 exports /exports/data (read-only reference data).
+
+    Configure autofs on node1 so that the directory /opt/reference is mounted
+    automatically from node2.lab.example.com:/exports/data when it is used,
+    read-only. Use a direct map: /opt itself must stay an ordinary directory.
+    It must work after a reboot.
+  checks:
+    - name: autofs is enabled and running
+      run: |
+        systemctl is-enabled -q autofs 2>/dev/null || fail "autofs is $(systemctl is-enabled autofs 2>&1)"
+        systemctl is-active -q autofs || fail "autofs is $(systemctl is-active autofs)"
+    - name: /opt/reference is an autofs direct mount
+      run: |
+        findmnt -n -t autofs -o OPTIONS /opt/reference | grep -qw direct || fail "autofs mounts: $(findmnt -n -t autofs -o TARGET,OPTIONS | awk '{print $1}' | tr '\n' ' ')"
+    - name: /opt is not taken over by autofs
+      run: |
+        ! findmnt -n -t autofs /opt >/dev/null || fail "/opt itself is an autofs mount point: that is an indirect map"
+    - name: the data from node2 appears on access
+      run: |
+        grep -q 'reference data from node2' /opt/reference/README 2>/dev/null || fail "cannot read /opt/reference/README"
+        [[ "$(findmnt -n -t nfs,nfs4 -o FSTYPE /opt/reference | tail -1)" == nfs* ]] || fail "/opt/reference is not an NFS mount"
+    - name: it is mounted read-only
+      run: |
+        ls /opt/reference >/dev/null 2>&1
+        findmnt -n -t nfs,nfs4 -o OPTIONS /opt/reference | tail -1 | tr ',' '\n' | grep -qx ro || fail "mount options: $(findmnt -n -t nfs,nfs4 -o OPTIONS /opt/reference | tail -1)"
+  hints:
+    - "In the master map a direct map is announced with /- as the mount point:  /-  /etc/auto.direct"
+    - "In a direct map the key is the full path of the mount point:  /opt/reference  -ro  node2.lab.example.com:/exports/data"
+    - "`man 5 auto.master` explains /-; /etc/auto.misc shows the option syntax."
+  solve:
+    node1: |
+      dnf -y -q install autofs
+      echo "/- /etc/auto.direct" > /etc/auto.master.d/direct.autofs
+      echo "/opt/reference -ro node2.lab.example.com:/exports/data" > /etc/auto.direct
+      systemctl enable --now autofs
+  explain: |
+    Direct map: master entry `/- MAPFILE`, and each line of the map names a
+    complete path. Indirect map: master entry `/parent MAPFILE`, and each
+    line names a directory under /parent (autofs then owns /parent). Pick
+    direct when the task names single, unrelated mount points, indirect when
+    it names a parent with several entries under it. Do not create
+    /opt/reference yourself; autofs does. After changing a map file:
+    systemctl reload autofs.
+
+- id: fs-perms-diagnose
+  domain: fs
+  title: Diagnose a permission problem
+  minutes: 6
+  reboot: false
+  text: |
+    On node1, dana is a member of the group "project" and should be able to
+    read /srv/project/plan/notes.txt. She gets "Permission denied".
+
+    Find every cause and fix it. Rules: mallory, who is not in the group, must
+    still be unable to read the file; nothing under /srv/project may become
+    accessible to "others"; and the owner of every file and directory stays
+    root.
+  setup:
+    node1: |
+      getent group project >/dev/null || groupadd project
+      id dana >/dev/null 2>&1 || useradd -G project dana
+      id mallory >/dev/null 2>&1 || useradd mallory
+      rm -rf /srv/project
+      mkdir -p /srv/project/plan
+      echo "the plan @NONCE@" > /srv/project/plan/notes.txt
+      chown root:project /srv/project /srv/project/plan
+      chown root:root /srv/project/plan/notes.txt
+      chmod 750 /srv/project
+      chmod 740 /srv/project/plan
+      chmod 640 /srv/project/plan/notes.txt
+  checks:
+    - name: dana can read the file
+      run: |
+        runuser -u dana -- cat /srv/project/plan/notes.txt 2>&1 | grep -q 'the plan @NONCE@' || fail "dana: $(runuser -u dana -- cat /srv/project/plan/notes.txt 2>&1 | tail -1)"
+    - name: mallory cannot
+      run: |
+        ! runuser -u mallory -- cat /srv/project/plan/notes.txt >/dev/null 2>&1 || fail "mallory can read the file"
+    - name: nothing is open to others
+      run: |
+        for p in /srv/project /srv/project/plan /srv/project/plan/notes.txt; do
+          m=$(stat -c %a $p); (( (8#$m & 8#007) == 0 )) || fail "$p has mode $m"
+        done
+    - name: everything is still owned by root
+      run: |
+        for p in /srv/project /srv/project/plan /srv/project/plan/notes.txt; do
+          [ "$(stat -c %U $p)" = root ] || fail "$p is owned by $(stat -c %U $p)"
+        done
+    - name: dana is still only a member of project (no shortcuts)
+      run: |
+        ! id -nG dana | tr ' ' '\n' | grep -Eqx 'root|wheel' || fail "dana was added to $(id -nG dana)"
+  hints:
+    - "namei -l /srv/project/plan/notes.txt prints owner, group and mode of every component of the path in one go."
+    - "To reach a file you need x on every directory above it. Then the file itself must give you r through owner, group or other."
+    - "There are two problems: one directory lacks a group permission, and the file belongs to the wrong group."
+  solve:
+    node1: |
+      chmod g+x /srv/project/plan
+      chgrp project /srv/project/plan/notes.txt
+  explain: |
+    plan was rwxr----- : the group could list names (r) but not enter (x), so
+    nothing inside was reachable. And notes.txt was root:root, so dana fell
+    under "others", who have no access. Test as the user:
+    `sudo -u dana cat FILE` or `su - dana`. `id dana` shows group
+    membership; a user added to a group must log in again before it counts.

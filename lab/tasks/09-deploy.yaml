@@ -1,0 +1,261 @@
+# Deploy, configure and maintain systems
+
+- id: dep-cron
+  domain: deploy
+  title: Schedule a cron job and restrict cron
+  minutes: 5
+  text: |
+    On node1 the users olga and victor exist.
+
+    1. As olga, schedule this command to run every day at 14:23:
+           /usr/bin/logger "RHCSA practice"
+    2. victor must not be allowed to use crontab at all. Everyone else keeps
+       their access.
+  setup:
+    node1: |
+      for u in olga victor; do id $u >/dev/null 2>&1 || useradd $u; done
+      crontab -r -u olga 2>/dev/null || true
+      rm -f /etc/cron.allow; : > /etc/cron.deny
+  checks:
+    - name: olga has a job at 14:23 every day
+      run: |
+        l=$(crontab -l -u olga 2>/dev/null | grep -v '^\s*#' | grep logger) || fail "olga's crontab: $(crontab -l -u olga 2>&1 | tail -2)"
+        set -f; set -- $l
+        [ "$1 $2 $3 $4 $5" = "23 14 * * *" ] || fail "schedule fields are: $1 $2 $3 $4 $5"
+    - name: the job runs the logger command
+      run: |
+        crontab -l -u olga 2>/dev/null | grep -v '^\s*#' | grep -Eq '/usr/bin/logger\s+["'"'"']?RHCSA practice' || fail "command: $(crontab -l -u olga | grep -v '^#' | tail -1)"
+    - name: victor is refused by crontab
+      run: |
+        runuser -u victor -- crontab -l 2>&1 | grep -qi 'not allowed' || fail "crontab -l as victor: $(runuser -u victor -- crontab -l 2>&1 | tail -1)"
+    - name: olga is still allowed
+      run: |
+        ! runuser -u olga -- crontab -l 2>&1 | grep -qi 'not allowed' || fail "olga is refused too"
+  hints:
+    - "crontab -e -u olga edits her table. Five time fields, then the command: minute hour day-of-month month day-of-week."
+    - "/etc/cron.deny lists users who may not use crontab, one name per line."
+  solve:
+    node1: |
+      echo '23 14 * * * /usr/bin/logger "RHCSA practice"' | crontab -u olga -
+      echo victor >> /etc/cron.deny
+  explain: |
+    The field order is in /etc/crontab as a comment, and in `man 5 crontab`,
+    so you never have to remember it. */5 in the minute field means every 5
+    minutes; 1-5 in the last field means Monday to Friday.
+    If /etc/cron.allow exists, only the users in it may use crontab and
+    cron.deny is ignored. System-wide jobs go in /etc/cron.d/ with an extra
+    user field after the time.
+
+- id: dep-at
+  domain: deploy
+  title: Schedule a one-time job with at
+  minutes: 3
+  reboot: false
+  exam: false
+  text: |
+    On node1, as root, schedule a job with `at` that runs this command once,
+    two hours from now:
+
+        /usr/bin/touch /root/at-was-here
+  setup:
+    node1: |
+      systemctl unmask atd >/dev/null 2>&1; systemctl enable --now atd >/dev/null 2>&1
+      for j in $(atq | awk '{print $1}'); do atrm $j; done
+      rm -f /root/at-was-here
+  checks:
+    - name: root has a pending at job that runs the command
+      run: |
+        found=0
+        for j in $(atq | awk '{print $1}'); do
+          at -c $j | grep -q '^/usr/bin/touch /root/at-was-here' && found=1
+        done
+        [ $found = 1 ] || fail "atq: $(atq | tr '\n' ';') (no job contains the command)"
+    - name: it is due within the next three hours, not right away
+      run: |
+        ok=0
+        for j in $(atq | awk '{print $1}'); do
+          at -c $j | grep -q '^/usr/bin/touch /root/at-was-here' || continue
+          when=$(date -d "$(atq | awk -v j=$j '$1==j{print $2,$3,$4,$5,$6}')" +%s)
+          d=$(( when - $(date +%s) ))
+          (( d > 3600 && d < 10800 )) && ok=1
+        done
+        [ $ok = 1 ] || fail "the job is not scheduled about two hours ahead: $(atq | tr '\n' ';')"
+    - name: the command has not been run by hand
+      run: |
+        [ ! -e /root/at-was-here ] || fail "/root/at-was-here already exists"
+  hints:
+    - "at TIME reads the commands from standard input; end with Ctrl-d. Or pipe: echo 'command' | at TIME."
+    - "Time formats: `now + 2 hours`, `17:30`, `teatime tomorrow`. atq lists jobs, at -c N shows one, atrm N removes it."
+  solve:
+    node1: |
+      echo '/usr/bin/touch /root/at-was-here' | at now + 2 hours
+  explain: |
+    at needs the atd service running. Jobs survive a reboot (they are files
+    in /var/spool/at). /etc/at.allow and /etc/at.deny control who may use it,
+    the same way as cron.allow and cron.deny.
+
+- id: dep-timer
+  domain: deploy
+  title: Create a systemd timer
+  minutes: 10
+  text: |
+    On node1, old files in /var/tmp/scratch should be cleaned up regularly.
+
+    1. Create cleanup-scratch.service. When started, it runs
+           /usr/bin/find /var/tmp/scratch -type f -mmin +60 -delete
+    2. Create cleanup-scratch.timer that starts the service at minutes 0, 15,
+       30 and 45 of every hour.
+    3. The timer is active now and after a reboot.
+  setup:
+    node1: |
+      mkdir -p /var/tmp/scratch
+      rm -f /etc/systemd/system/cleanup-scratch.*
+      systemctl daemon-reload
+  checks:
+    - name: cleanup-scratch.timer is enabled and active
+      run: |
+        systemctl is-enabled -q cleanup-scratch.timer 2>/dev/null || fail "timer is $(systemctl is-enabled cleanup-scratch.timer 2>&1)"
+        systemctl is-active -q cleanup-scratch.timer || fail "timer is $(systemctl is-active cleanup-scratch.timer)"
+    - name: it fires on every quarter of an hour
+      run: |
+        next=$(systemctl show -P NextElapseUSecRealtime cleanup-scratch.timer)
+        [ -n "$next" ] || fail "the timer has no next run time (no OnCalendar=?)"
+        t=$(date -d "$next" +%s); now=$(date +%s)
+        (( t % 900 == 0 )) || fail "next run is $next, not on a quarter hour"
+        (( t - now <= 900 )) || fail "next run is $next, more than 15 minutes away"
+    - name: the service runs the find command
+      run: |
+        systemctl cat cleanup-scratch.service 2>/dev/null | grep -Eq '^ExecStart=/usr/bin/find /var/tmp/scratch -type f -mmin \+60 -delete\s*$' || fail "ExecStart: $(systemctl cat cleanup-scratch.service 2>&1 | grep ExecStart || echo 'no such unit')"
+    - name: starting the service deletes old files and keeps new ones
+      run: |
+        touch -d '3 hours ago' /var/tmp/scratch/old.dat; touch /var/tmp/scratch/new.dat
+        systemctl start cleanup-scratch.service || fail "the service failed: $(systemctl status cleanup-scratch.service 2>&1 | tail -2)"
+        sleep 1
+        [ ! -e /var/tmp/scratch/old.dat ] || fail "old.dat was not deleted"
+        [ -e /var/tmp/scratch/new.dat ] || fail "new.dat was deleted"
+    - name: the service itself is not enabled (the timer starts it)
+      run: |
+        s=$(systemctl is-enabled cleanup-scratch.service 2>/dev/null)
+        [ "$s" = static ] || [ "$s" = disabled ] || fail "service is '$s'"
+  hints:
+    - "Two unit files in /etc/systemd/system with the same base name. Copy the shape from existing ones: systemctl cat dnf-makecache.timer dnf-makecache.service"
+    - "The service needs [Service] with Type=oneshot and ExecStart=. The timer needs [Timer] with OnCalendar= and [Install] with WantedBy=timers.target."
+    - "OnCalendar=*:0/15 means every 15 minutes starting at minute 0. Test an expression with: systemd-analyze calendar '*:0/15'"
+  solve:
+    node1: |
+      cat > /etc/systemd/system/cleanup-scratch.service <<'EOF'
+      [Unit]
+      Description=Delete old files in /var/tmp/scratch
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/find /var/tmp/scratch -type f -mmin +60 -delete
+      EOF
+      cat > /etc/systemd/system/cleanup-scratch.timer <<'EOF'
+      [Unit]
+      Description=Clean /var/tmp/scratch every 15 minutes
+
+      [Timer]
+      OnCalendar=*:0/15
+
+      [Install]
+      WantedBy=timers.target
+      EOF
+      systemctl daemon-reload
+      systemctl enable --now cleanup-scratch.timer
+  explain: |
+    You enable the timer, never the service: the service has no [Install]
+    section and is started by the timer of the same name. Verify with
+    `systemctl list-timers cleanup-scratch.timer` (NEXT column) and by
+    starting the service once by hand. `man systemd.timer` and
+    `man systemd.time` (calendar syntax) are the references; OnBootSec= and
+    OnUnitActiveSec= give "N minutes after boot / after the last run"
+    instead of wall-clock times.
+
+- id: dep-chrony
+  domain: deploy
+  title: Configure the time service client
+  minutes: 5
+  text: |
+    On node1, configure chrony so that it synchronises time from
+    node2.lab.example.com and from no other server.
+  checks:
+    - name: chronyd is enabled and running
+      run: |
+        systemctl is-enabled -q chronyd && systemctl is-active -q chronyd || fail "chronyd: $(systemctl is-enabled chronyd) / $(systemctl is-active chronyd)"
+    - name: node2 is a time source
+      run: |
+        for i in $(seq 1 20); do
+          chronyc -n sources 2>/dev/null | grep -Eq '^\^. 172\.25\.250\.11 ' && exit 0
+          sleep 1
+        done
+        fail "chronyc sources: $(chronyc -n sources 2>&1 | tail -n +3 | tr '\n' ';')"
+    - name: it is the only source
+      run: |
+        n=$(chronyc -n sources 2>/dev/null | grep -c '^\^')
+        [ "$n" = 1 ] || fail "$n sources: $(chronyc -n sources | grep '^\^' | awk '{print $2}' | tr '\n' ' ')"
+    - name: the configuration names only node2
+      run: |
+        c=$(grep -Ehs '^\s*(server|pool|peer)\s' /etc/chrony.conf /etc/chrony.d/*.conf)
+        [ "$(echo "$c" | grep -c .)" = 1 ] || fail "server/pool lines: $(echo "$c" | tr '\n' ';')"
+        echo "$c" | grep -Eq '^\s*server\s+(node2(\.lab\.example\.com)?|172\.25\.250\.11)(\s|$)' || fail "server/pool line: $c"
+  hints:
+    - "The configuration is /etc/chrony.conf. The time sources are the lines starting with pool or server."
+    - "Replace the pool line with: server node2.lab.example.com iburst. Then restart chronyd."
+    - "chronyc sources shows what chronyd is using; ^* marks the source it is synchronised to."
+  solve:
+    node1: |
+      sed -i -E '/^\s*(pool|server)\s/d' /etc/chrony.conf
+      echo "server node2.lab.example.com iburst" >> /etc/chrony.conf
+      systemctl restart chronyd
+  explain: |
+    iburst makes the first synchronisation quick. `chronyc sources -v`
+    explains the columns; `chronyc tracking` shows the current offset;
+    `timedatectl` shows whether NTP synchronisation is on and sets the time
+    zone (timedatectl set-timezone Europe/Madrid).
+
+- id: dep-bootloader
+  domain: deploy
+  title: Change kernel arguments and the boot menu timeout
+  minutes: 7
+  uses: [grub]
+  text: |
+    On node1:
+
+    1. Add the kernel argument panic=60 to every installed kernel, so that it
+       is used on every boot from now on.
+    2. Set the boot menu timeout to 10 seconds.
+  checks:
+    - name: every boot entry has panic=60
+      run: |
+        n=$(grubby --info=ALL | grep -c '^args=')
+        m=$(grubby --info=ALL | grep '^args=' | grep -cw 'panic=60')
+        [ "$n" -gt 0 ] && [ "$n" = "$m" ] || fail "$m of $n boot entries have panic=60"
+    - name: kernels installed later get it too
+      run: |
+        grep -Eq '^GRUB_CMDLINE_LINUX=.*\bpanic=60\b' /etc/default/grub || grep -qw 'panic=60' /etc/kernel/cmdline 2>/dev/null || fail "panic=60 is not in GRUB_CMDLINE_LINUX in /etc/default/grub"
+    - name: the boot menu timeout is 10 seconds
+      run: |
+        grep -Eq '^GRUB_TIMEOUT=10\s*$' /etc/default/grub || fail "GRUB_TIMEOUT in /etc/default/grub: $(grep ^GRUB_TIMEOUT /etc/default/grub)"
+        grep -Eq '^\s*set timeout=10\s*$' /boot/grub2/grub.cfg || fail "/boot/grub2/grub.cfg was not regenerated (it still has: $(grep -E '^\s*set timeout=' /boot/grub2/grub.cfg | sort -u | tr -s ' \n' ' '))"
+    - name: the running kernel was booted with panic=60
+      after_reboot: true
+      run: |
+        grep -qw 'panic=60' /proc/cmdline || fail "/proc/cmdline: $(cat /proc/cmdline)"
+  hints:
+    - "grubby --update-kernel=ALL --args='...' changes the arguments of the existing boot entries. grubby --info=ALL shows them."
+    - "The menu timeout is GRUB_TIMEOUT in /etc/default/grub. That file is only a source: grub2-mkconfig -o /boot/grub2/grub.cfg regenerates the real configuration."
+  solve:
+    node1: |
+      grubby --update-kernel=ALL --args="panic=60"
+      sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=10/' /etc/default/grub
+      grep -q 'panic=60' /etc/default/grub || sed -i 's/^GRUB_CMDLINE_LINUX="\(.*\)"/GRUB_CMDLINE_LINUX="\1 panic=60"/' /etc/default/grub
+      grub2-mkconfig -o /boot/grub2/grub.cfg
+  explain: |
+    Boot entries are separate files in /boot/loader/entries/ and grubby edits
+    them; on RHEL 9 and 10 it also updates GRUB_CMDLINE_LINUX in
+    /etc/default/grub so future kernels inherit the change (check with grep).
+    --remove-args= takes an argument away again. Everything else about the
+    menu (timeout, default entry) comes from /etc/default/grub through
+    grub2-mkconfig. The output path is /boot/grub2/grub.cfg on BIOS and UEFI
+    alike since RHEL 9.

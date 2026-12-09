@@ -1,0 +1,206 @@
+# Manage users and groups
+
+- id: users-create
+  domain: users
+  title: Create users and a group
+  minutes: 6
+  text: |
+    On node1:
+
+    1. Create the group "sysmgrs" with GID 5000.
+    2. Create the user "harry" with UID 2001, with sysmgrs as a supplementary
+       group.
+    3. Create the user "natasha", also with sysmgrs as a supplementary group.
+    4. Create the user "sarah", who has no interactive shell
+       (/sbin/nologin) and is not a member of sysmgrs.
+    5. All three have the password "trootent".
+  checks:
+    - name: group sysmgrs has GID 5000
+      run: |
+        [ "$(getent group sysmgrs | cut -d: -f3)" = 5000 ] || fail "getent group sysmgrs: $(getent group sysmgrs || echo 'no such group')"
+    - name: harry has UID 2001 and sysmgrs as a supplementary group
+      run: |
+        [ "$(id -u harry 2>/dev/null)" = 2001 ] || fail "id harry: $(id harry 2>&1)"
+        id -nG harry | tr ' ' '\n' | grep -qx sysmgrs || fail "harry's groups: $(id -nG harry)"
+        [ "$(id -gn harry)" != sysmgrs ] || fail "sysmgrs is harry's primary group; it should be supplementary"
+    - name: natasha has sysmgrs as a supplementary group
+      run: |
+        id -nG natasha 2>/dev/null | tr ' ' '\n' | grep -qx sysmgrs || fail "id natasha: $(id natasha 2>&1)"
+    - name: sarah has shell /sbin/nologin and is not in sysmgrs
+      run: |
+        sh=$(getent passwd sarah | cut -d: -f7)
+        [ "$sh" = /sbin/nologin ] || [ "$sh" = /usr/sbin/nologin ] || fail "sarah's shell: '${sh:-no such user}'"
+        ! id -nG sarah | tr ' ' '\n' | grep -qx sysmgrs || fail "sarah is in sysmgrs"
+    - name: all three have the password trootent
+      run: |
+        for u in harry natasha sarah; do pw_ok $u trootent || fail "$u does not have that password"; done
+  hints:
+    - "groupadd -g sets the GID. useradd -u sets the UID, -G the supplementary groups, -s the shell."
+    - "passwd USER asks twice. `echo trootent | passwd --stdin USER` or `echo USER:trootent | chpasswd` is quicker."
+  solve:
+    node1: |
+      groupadd -g 5000 sysmgrs
+      useradd -u 2001 -G sysmgrs harry
+      useradd -G sysmgrs natasha
+      useradd -s /sbin/nologin sarah
+      for u in harry natasha sarah; do echo "$u:trootent" | chpasswd; done
+  explain: |
+    -G on useradd sets supplementary groups; -g would set the primary group.
+    Verify with `id harry` and `getent passwd sarah`. A user without a password
+    is locked: `passwd -S harry` shows the state.
+
+- id: users-aging
+  domain: users
+  title: Password ageing and account expiry
+  minutes: 7
+  watch: [chage]
+  text: |
+    On node1 the users bob, carol and dave exist.
+
+    1. Accounts created from now on get a password that expires after 90 days.
+    2. bob must change his password the next time he logs in.
+    3. carol's password: at most 30 days between changes, at least 2 days,
+       with a warning 7 days before it expires.
+    4. dave's account expires on 2027-06-30.
+  setup:
+    node1: |
+      for u in bob carol dave; do id $u >/dev/null 2>&1 || useradd $u; echo "$u:flectrag" | chpasswd; done
+  checks:
+    - name: new accounts get PASS_MAX_DAYS 90
+      run: |
+        got=$(awk '$1=="PASS_MAX_DAYS"{v=$2} END{print v}' /etc/login.defs)
+        [ "$got" = 90 ] || fail "PASS_MAX_DAYS in /etc/login.defs is '$got'"
+    - name: bob must change his password at next login
+      run: |
+        [ "$(getent shadow bob | cut -d: -f3)" = 0 ] || fail "last-change field is '$(getent shadow bob | cut -d: -f3)', expected 0"
+    - name: carol has min 2, max 30, warning 7
+      run: |
+        got=$(getent shadow carol | cut -d: -f4-6)
+        [ "$got" = "2:30:7" ] || fail "min:max:warn is $got"
+    - name: dave's account expires on 2027-06-30
+      run: |
+        want=$(( $(date -u -d 2027-06-30 +%s) / 86400 ))
+        got=$(getent shadow dave | cut -d: -f8)
+        [ "$got" = "$want" ] || fail "expiry field is '$got' ($(chage -l dave | grep 'Account expires'))"
+  hints:
+    - "Defaults for new accounts live in /etc/login.defs. Existing accounts are changed with chage."
+    - "chage -l USER lists everything. -d 0 forces a change at next login; -m, -M, -W set min, max and warning days; -E sets the account expiry date."
+  solve:
+    node1: |
+      sed -i 's/^PASS_MAX_DAYS.*/PASS_MAX_DAYS\t90/' /etc/login.defs
+      chage -d 0 bob
+      chage -m 2 -M 30 -W 7 carol
+      chage -E 2027-06-30 dave
+  explain: |
+    /etc/login.defs only affects accounts created afterwards. chage edits the
+    fields of /etc/shadow: -d last change, -m min, -M max, -W warn,
+    -I inactive, -E account expiry (a date, or -1 for never).
+    `usermod -e 2027-06-30 dave` does the same as chage -E. Running
+    `chage USER` with no options asks for each value in turn. The date fields
+    are stored as days since 1970-01-01, in UTC.
+
+- id: users-sudo
+  domain: users
+  title: Grant sudo access
+  minutes: 6
+  text: |
+    On node1 the group "webadmins" (member: wendy) and the user "opsbot" exist.
+
+    1. Members of webadmins can run any command as any user with sudo,
+       without being asked for a password.
+    2. opsbot can run exactly one command as root with sudo:
+       /usr/bin/systemctl restart httpd
+       and nothing else.
+
+    Put the rules in a file under /etc/sudoers.d.
+  setup:
+    node1: |
+      getent group webadmins >/dev/null || groupadd webadmins
+      id wendy >/dev/null 2>&1 || useradd -G webadmins wendy
+      id opsbot >/dev/null 2>&1 || useradd opsbot
+      echo wendy:flectrag | chpasswd; echo opsbot:flectrag | chpasswd
+  checks:
+    - name: the sudoers configuration is valid
+      run: |
+        visudo -c >/dev/null 2>&1 || fail "$(visudo -c 2>&1 | tail -3)"
+    - name: wendy (webadmins) can run everything without a password
+      run: |
+        sudo -l -U wendy | grep -Eq '^\s*\(ALL( : ALL)?\) NOPASSWD: ALL$' || fail "sudo -l -U wendy: $(sudo -l -U wendy | tail -2)"
+        runuser -u wendy -- sudo -n true 2>/dev/null || fail "sudo -n true fails for wendy"
+    - name: the rule is for the group, not for wendy herself
+      run: |
+        grep -rEqs '^\s*%webadmins\s' /etc/sudoers /etc/sudoers.d || fail "no %webadmins rule found"
+    - name: opsbot may run only systemctl restart httpd
+      run: |
+        out=$(sudo -l -U opsbot)
+        echo "$out" | grep -Eq '^\s*\((root|ALL)( : [A-Za-z]+)?\) (PASSWD: )?/usr/bin/systemctl restart httpd$' || fail "sudo -l -U opsbot: $(echo "$out" | tail -2)"
+        ! echo "$out" | grep -Eq '\) (NOPASSWD: |PASSWD: )?ALL$' || fail "opsbot can run ALL"
+        [ "$(echo "$out" | grep -c '^\s*(')" = 1 ] || fail "opsbot has more than one rule"
+  hints:
+    - "A % in front of a name means a group. The form is: WHO HOST=(RUNAS) [NOPASSWD:] COMMANDS."
+    - "Always edit with visudo (visudo -f /etc/sudoers.d/name): a syntax error in sudoers locks everyone out of sudo."
+    - "Commands must be full paths. Arguments after the path restrict the rule to exactly those arguments."
+  solve:
+    node1: |
+      cat > /etc/sudoers.d/lab <<'EOF'
+      %webadmins ALL=(ALL) NOPASSWD: ALL
+      opsbot ALL=(root) /usr/bin/systemctl restart httpd
+      EOF
+      chmod 440 /etc/sudoers.d/lab
+      visudo -c
+  explain: |
+    Files in /etc/sudoers.d are read if their name has no dot and does not end
+    in ~. `sudo -l -U user` shows what a user may run. The wheel group already
+    has `%wheel ALL=(ALL) ALL` in /etc/sudoers, so adding a user to wheel is
+    the usual way to make someone an administrator.
+
+- id: users-modify
+  domain: users
+  title: Change, lock and delete accounts
+  minutes: 6
+  text: |
+    On node1 the users frank, gina and hank exist.
+
+    1. frank: add him to the group "wheel", keeping the groups he already has,
+       and change his login shell to /bin/sh.
+    2. gina: lock her account so she cannot log in with her password. Do not
+       delete it.
+    3. hank: delete the account together with his home directory.
+  setup:
+    node1: |
+      getent group printers >/dev/null || groupadd printers
+      id frank >/dev/null 2>&1 || useradd -G printers frank
+      id gina >/dev/null 2>&1 || useradd gina
+      id hank >/dev/null 2>&1 || useradd hank
+      for u in frank gina hank; do echo "$u:flectrag" | chpasswd; done
+      echo "hank was here" > /home/hank/notes.txt
+  checks:
+    - name: frank is in wheel and still in printers
+      run: |
+        g=$(id -nG frank)
+        echo "$g" | tr ' ' '\n' | grep -qx wheel || fail "frank's groups: $g"
+        echo "$g" | tr ' ' '\n' | grep -qx printers || fail "frank lost the printers group: $g"
+    - name: frank's shell is /bin/sh
+      run: |
+        [ "$(getent passwd frank | cut -d: -f7)" = /bin/sh ] || fail "shell is $(getent passwd frank | cut -d: -f7)"
+    - name: gina's password is locked, the account still exists
+      run: |
+        id gina >/dev/null 2>&1 || fail "gina was deleted"
+        getent shadow gina | cut -d: -f2 | grep -q '^!' || fail "the password hash is not locked (passwd -S gina: $(passwd -S gina))"
+    - name: hank and /home/hank are gone
+      run: |
+        ! id hank >/dev/null 2>&1 || fail "hank still exists"
+        [ ! -e /home/hank ] || fail "/home/hank still exists"
+  hints:
+    - "usermod -G replaces the whole list of supplementary groups. There is an option that appends instead."
+    - "usermod -L (or passwd -l) locks a password by putting ! in front of the hash. userdel has an option to remove the home directory."
+  solve:
+    node1: |
+      usermod -aG wheel -s /bin/sh frank
+      usermod -L gina
+      userdel -r hank
+  explain: |
+    The classic mistake is `usermod -G wheel frank`: without -a it removes him
+    from every other supplementary group. Check with `id frank` before and
+    after. userdel without -r leaves the home directory and mail spool behind,
+    owned by a UID that no longer has a name.

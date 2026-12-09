@@ -1,0 +1,409 @@
+# Operate running systems
+
+- id: ops-rootpw
+  domain: operate
+  title: Reset a lost root password
+  minutes: 10
+  watch: [rootpw]
+  console: true
+  text: |
+    Nobody knows the root password of node1, and ssh will not let you in.
+
+    Using only the console (`reboot node1` resets the machine and opens it;
+    `console node1` attaches to it), reset the root password to
+    "northstar". Afterwards the system must boot normally with SELinux
+    enforcing.
+  setup:
+    node1: |
+      echo "root:$(head -c 18 /dev/urandom | base64)" | chpasswd
+      rm -f /root/.ssh/authorized_keys
+  checks:
+    - name: the root password is northstar
+      run: |
+        pw_ok root northstar || fail "root does not have that password"
+    - name: SELinux is enforcing
+      run: |
+        [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
+    - name: /etc/shadow has its SELinux label (the relabel was done)
+      run: |
+        ls -Z /etc/shadow | grep -q shadow_t || fail "label is $(ls -Z /etc/shadow | cut -d' ' -f1): you skipped the relabel, logins will fail"
+  hints:
+    - "You cannot log in to reboot it, so press the reset button: type `reboot` at the lab prompt (outside the lab: `rhcsa-lab reboot node1`). It opens the console straight away. The boot menu waits 5 seconds: press e on the first entry."
+    - "On the line that starts with `linux`, go to the end (Ctrl-e) and add rd.break, then Ctrl-x to boot. Press Enter at the maintenance prompt."
+    - "The real root file system is mounted read-only at /sysroot: mount -o remount,rw /sysroot, then chroot /sysroot, then passwd."
+    - "Before you leave: touch /.autorelabel. Without it /etc/shadow ends up with the wrong SELinux label and nobody can log in. Then exit twice."
+  solve:
+    node1: |
+      # Over the console the steps are in the notes below. This is the
+      # shortcut the self-test uses.
+      echo root:northstar | chpasswd
+  explain: |
+    At the console:
+      1. Reset the machine (`reboot` at the lab prompt) and press e on the
+         first boot menu entry.
+      2. On the `linux` line press Ctrl-e and append:  rd.break
+         then Ctrl-x. At "Press Enter for maintenance" press Enter.
+      3. mount -o remount,rw /sysroot
+         chroot /sysroot
+         passwd root          (type northstar twice)
+         touch /.autorelabel
+         exit
+         exit
+      4. The system relabels every file (a minute or so) and reboots itself.
+
+    Why the relabel: passwd inside the initramfs writes a new /etc/shadow
+    without an SELinux context, and an enforcing system then refuses to read
+    it. An alternative that avoids the full relabel: boot with
+    `rd.break enforcing=0`, change the password, exit, and once the system is
+    up run `restorecon /etc/shadow` and `setenforce 1`.
+    The other method, and the one to use if rd.break ever asks for a root
+    password (early RHEL 9 did): append init=/bin/bash instead. Then
+         mount -o remount,rw /
+         passwd root
+         chcon system_u:object_r:shadow_t:s0 /etc/shadow
+         exec /sbin/init
+    The chcon puts the label back by hand, so no relabel and no second
+    reboot. (`ls -Z /etc/shadow` before passwd shows the label to copy.)
+
+    Getting to the boot menu when you cannot log in: `reboot` at the lab
+    prompt presses the VM's reset button and opens the console. On the exam
+    the VM console window has a reboot button for the same purpose.
+
+- id: ops-fstab-rescue
+  domain: operate
+  title: Repair a system that does not boot
+  minutes: 12
+  watch: [debugshell]
+  console: true
+  manual: true
+  exam: false
+  text: |
+    node1 was rebooted after someone edited /etc/fstab, and it has not come
+    back. ssh does not answer.
+
+    Use the console (`console node1`) to find out why and get it booting
+    normally again. The root password is "redhat". The disk that used to be
+    mounted on /mnt/archive is gone for good, so its fstab entry has to go.
+  setup:
+    node1: |
+      mkdir -p /mnt/archive
+      echo 'UUID=0f0f0f0f-1111-2222-3333-444444444444 /mnt/archive xfs defaults 0 0' >> /etc/fstab
+      systemd-run --quiet --on-active=2 systemctl reboot
+  checks:
+    - name: node1 boots to the normal multi-user state
+      run: |
+        systemctl is-active -q multi-user.target || fail "multi-user.target is not active"
+    - name: /etc/fstab no longer mounts /mnt/archive
+      run: |
+        ! grep -Eq '^[^#]*\s/mnt/archive\s' /etc/fstab || fail "the /mnt/archive line is still active in /etc/fstab"
+    - name: /etc/fstab has no errors
+      run: |
+        findmnt --verify >/dev/null 2>&1 || fail "$(findmnt --verify 2>&1 | grep -v '^$' | tail -3)"
+    - name: the other fstab entries are intact
+      run: |
+        findmnt -n / >/dev/null && findmnt -n /boot >/dev/null || fail "/ or /boot is not mounted"
+        grep -Eq '^[^#]*\s/boot\s' /etc/fstab || fail "the /boot line is gone from /etc/fstab"
+  hints:
+    - "Attach the console and wait: systemd waits 90 seconds for the missing device, then drops to emergency mode and asks for the root password."
+    - "In emergency mode the root file system may be read-only: mount -o remount,rw /"
+    - "Comment out or delete the /mnt/archive line in /etc/fstab, then `systemctl daemon-reload` and `systemctl default` (or reboot)."
+  solve:
+    node1: |
+      sed -i '\|/mnt/archive|d' /etc/fstab
+  explain: |
+    At the console:
+      1. Wait for "Give root password for maintenance", type redhat.
+      2. journalctl -xb | grep -i -B2 -A2 'timed out'   shows the device that
+         never appeared. Or just read /etc/fstab.
+      3. mount -o remount,rw /      (only if the edit is refused)
+         vi /etc/fstab              (delete or comment the bad line)
+      4. systemctl daemon-reload; systemctl default     (or: reboot)
+
+    This is the failure that costs people a whole exam node: a bad fstab line
+    and a reboot. Before every reboot run `findmnt --verify` and `mount -a`.
+    For a device that may legitimately be absent, the mount option `nofail`
+    lets the boot continue without it.
+
+- id: ops-target
+  domain: operate
+  title: Change the default boot target
+  minutes: 3
+  watch: [targets]
+  text: |
+    node1 is configured to boot into the graphical target, but it is a server
+    with no desktop. Make it boot into the multi-user (text) target by
+    default.
+  setup:
+    node1: |
+      systemctl set-default graphical.target >/dev/null 2>&1
+  checks:
+    - name: the default target is multi-user.target
+      run: |
+        [ "$(systemctl get-default)" = multi-user.target ] || fail "systemctl get-default says $(systemctl get-default)"
+  hints:
+    - "systemctl get-default shows it, systemctl set-default changes it."
+    - "To switch target right now without rebooting there is `systemctl isolate NAME.target`."
+  solve:
+    node1: |
+      systemctl set-default multi-user.target
+  explain: |
+    set-default just repoints the symlink /etc/systemd/system/default.target.
+    The targets worth knowing: multi-user.target (text, network),
+    graphical.target (adds the display manager), rescue.target (single user,
+    local file systems), emergency.target (root shell, / read-only).
+    For one boot only, append systemd.unit=rescue.target to the kernel line in
+    the boot menu.
+
+- id: ops-tuned
+  domain: operate
+  title: Set the tuning profile
+  minutes: 3
+  text: |
+    On node1, apply the tuned profile that tuned itself recommends for this
+    machine. It must still be the active profile after a reboot.
+  setup:
+    node1: |
+      systemctl enable --now tuned >/dev/null 2>&1
+      tuned-adm profile balanced
+  checks:
+    - name: the active profile is the recommended one
+      run: |
+        want=$(tuned-adm recommend)
+        got=$(tuned-adm active | sed 's/^Current active profile: //')
+        [ "$got" = "$want" ] || fail "active: $got, recommended: $want"
+    - name: tuned is enabled and running
+      run: |
+        systemctl is-enabled -q tuned && systemctl is-active -q tuned || fail "tuned: $(systemctl is-enabled tuned) / $(systemctl is-active tuned)"
+  hints:
+    - "tuned-adm has the subcommands list, active, recommend and profile NAME."
+  solve:
+    node1: |
+      tuned-adm profile "$(tuned-adm recommend)"
+  explain: |
+    tuned-adm recommend picks by hardware: virtual-guest in a VM,
+    throughput-performance on a server, balanced on a laptop. The choice is
+    stored in /etc/tuned/active_profile, so it survives a reboot as long as
+    the tuned service is enabled.
+
+- id: ops-process
+  domain: operate
+  title: Kill a process and change another one's priority
+  minutes: 5
+  reboot: false
+  exam: false
+  text: |
+    Two processes are burning CPU on node1: "crunchd" and "hogd".
+
+    1. Terminate crunchd.
+    2. hogd has to keep running, as the same process, but at nice value 10.
+    3. Write the PID of hogd to /root/hogd.pid.
+  setup:
+    node1: |
+      for p in crunchd hogd; do
+        printf '#!/bin/bash\nwhile :; do :; done\n' > /usr/local/bin/$p
+        chmod 755 /usr/local/bin/$p
+        systemctl stop lab-$p 2>/dev/null || true
+        systemd-run --quiet --unit=lab-$p --collect /usr/local/bin/$p
+      done
+      sleep 1
+      pgrep -x hogd > /run/lab-hogd.pid
+      rm -f /root/hogd.pid
+  checks:
+    - name: crunchd is no longer running
+      run: |
+        ! pgrep -x crunchd >/dev/null || fail "crunchd still runs as PID $(pgrep -x crunchd)"
+    - name: hogd is still the same process
+      run: |
+        [ "$(pgrep -x hogd)" = "$(cat /run/lab-hogd.pid)" ] || fail "hogd was PID $(cat /run/lab-hogd.pid), now: $(pgrep -x hogd || echo 'not running')"
+    - name: hogd runs at nice 10
+      run: |
+        n=$(ps -o ni= -C hogd | tr -d ' ')
+        [ "$n" = 10 ] || fail "nice value is '$n'"
+    - name: /root/hogd.pid holds the PID of hogd
+      run: |
+        [ "$(tr -d '[:space:]' < /root/hogd.pid 2>/dev/null)" = "$(pgrep -x hogd)" ] || fail "found '$(cat /root/hogd.pid 2>/dev/null)'"
+  hints:
+    - "top sorts by CPU; pgrep NAME and ps -C NAME find a process by name."
+    - "kill PID sends SIGTERM. renice -n VALUE -p PID changes the priority of a running process."
+  solve:
+    node1: |
+      pkill -x crunchd
+      renice -n 10 -p "$(pgrep -x hogd)"
+      pgrep -x hogd > /root/hogd.pid
+  explain: |
+    nice runs from -20 (most favoured) to 19 (least). `nice -n 10 command`
+    starts something at a given value; renice changes it later. Only root may
+    lower a value. In top: k kills, r renices. Signals to know: 15 TERM
+    (polite, default), 9 KILL (cannot be caught), 1 HUP (reload).
+    ps -o pid,ni,pcpu,comm -C hogd shows the fields that matter here.
+
+- id: ops-journal
+  domain: operate
+  title: Make the journal persistent
+  minutes: 5
+  watch: [journal]
+  text: |
+    On node1 the systemd journal is kept in memory only, so logs from before
+    a reboot are lost.
+
+    1. Make the journal persistent, so earlier boots can be read with
+       journalctl.
+    2. Limit the disk space the journal may use to 200M.
+  setup:
+    node1: |
+      mkdir -p /etc/systemd/journald.conf.d
+      printf '[Journal]\nStorage=volatile\n' > /etc/systemd/journald.conf.d/00-lab.conf
+      systemctl restart systemd-journald
+      rm -rf /var/log/journal
+  checks:
+    - name: journald is set to store the journal on disk
+      run: |
+        v=$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk -F= '/^Storage=/{v=$2} END{print v}')
+        [ "$v" = persistent ] || { [ "$v" = auto -o -z "$v" ] && [ -d /var/log/journal ]; } || fail "effective Storage= is '${v:-auto}' and /var/log/journal $( [ -d /var/log/journal ] && echo exists || echo 'does not exist')"
+    - name: the journal is being written under /var/log/journal
+      run: |
+        [ -n "$(find /var/log/journal -name '*.journal' 2>/dev/null | head -1)" ] || fail "no journal files under /var/log/journal"
+    - name: SystemMaxUse is 200M
+      run: |
+        v=$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk -F= '/^SystemMaxUse=/{v=$2} END{print v}')
+        [ "$v" = 200M ] || fail "effective SystemMaxUse= is '$v'"
+    - name: journalctl can read the boot before this one
+      after_reboot: true
+      run: |
+        journalctl -b -1 -n 1 >/dev/null 2>&1 || fail "journalctl -b -1: $(journalctl -b -1 -n 1 2>&1 | tail -1)"
+  hints:
+    - "The settings are in /etc/systemd/journald.conf: look at Storage= and SystemMaxUse= in `man journald.conf`."
+    - "Something else may be setting Storage=: files in /etc/systemd/journald.conf.d/ override the main file. `systemd-analyze cat-config systemd/journald.conf` shows everything that is read, in order."
+    - "After changing it: systemctl restart systemd-journald, then check that /var/log/journal has files."
+  solve:
+    node1: |
+      rm -f /etc/systemd/journald.conf.d/00-lab.conf
+      cat > /etc/systemd/journald.conf.d/persistent.conf <<'EOF'
+      [Journal]
+      Storage=persistent
+      SystemMaxUse=200M
+      EOF
+      systemctl restart systemd-journald
+      journalctl --flush
+  explain: |
+    Storage=persistent creates /var/log/journal itself. With the default,
+    Storage=auto, the journal is persistent only if that directory exists,
+    which is why the older recipe is `mkdir /var/log/journal`. Here a drop-in
+    said Storage=volatile, and a drop-in beats the main file: editing
+    /etc/systemd/journald.conf alone would have changed nothing.
+    Reading: journalctl -b -1 (previous boot), -u UNIT, -p err, --since
+    "1 hour ago", -f to follow.
+
+- id: ops-services
+  domain: operate
+  title: Start, enable and mask services
+  minutes: 4
+  text: |
+    On node1:
+
+    1. The rsyslog service is stopped and does not start at boot. Make it run
+       now and at every boot.
+    2. The atd service must be stopped, and it must be impossible to start,
+       even by hand, until someone deliberately undoes that.
+  setup:
+    node1: |
+      systemctl disable --now rsyslog >/dev/null 2>&1
+      systemctl unmask atd >/dev/null 2>&1
+      systemctl enable --now atd >/dev/null 2>&1
+  checks:
+    - name: rsyslog is running
+      run: |
+        systemctl is-active -q rsyslog || fail "rsyslog is $(systemctl is-active rsyslog)"
+    - name: rsyslog is enabled at boot
+      run: |
+        [ "$(systemctl is-enabled rsyslog 2>/dev/null)" = enabled ] || fail "rsyslog is $(systemctl is-enabled rsyslog 2>&1)"
+    - name: atd is stopped
+      run: |
+        ! systemctl is-active -q atd || fail "atd is running"
+    - name: atd is masked
+      run: |
+        [ "$(systemctl is-enabled atd 2>/dev/null)" = masked ] || fail "atd is $(systemctl is-enabled atd 2>&1), not masked"
+  hints:
+    - "enable --now does both halves at once: start it and make it start at boot."
+    - "disable only stops it starting at boot; someone can still `systemctl start` it. There is a stronger verb."
+  solve:
+    node1: |
+      systemctl enable --now rsyslog
+      systemctl disable --now atd
+      systemctl mask atd
+  explain: |
+    start/stop: now. enable/disable: at boot. They are independent, so check
+    both: `systemctl is-active X` and `systemctl is-enabled X`. mask links the
+    unit to /dev/null so nothing can start it; unmask undoes it. On the exam,
+    "starts at boot" is graded after the reboot, so a service you started but
+    did not enable scores nothing.
+
+- id: ops-override
+  domain: operate
+  title: Override a unit's settings with a drop-in
+  minutes: 6
+  watch: [override]
+  extra: true
+  exam: false
+  text: |
+    On node1 there is a service, lab-worker.service. It exits now and then and
+    stays down.
+
+    Without editing /etc/systemd/system/lab-worker.service itself, make
+    systemd restart it whenever it stops, 5 seconds after it stopped. Make
+    sure the service is running and enabled.
+  setup:
+    node1: |
+      printf '#!/bin/bash\nsleep 20\nexit 1\n' > /usr/local/bin/lab-worker
+      chmod 755 /usr/local/bin/lab-worker
+      cat > /etc/systemd/system/lab-worker.service <<'EOF'
+      [Unit]
+      Description=Lab worker that keeps falling over
+
+      [Service]
+      ExecStart=/usr/local/bin/lab-worker
+
+      [Install]
+      WantedBy=multi-user.target
+      EOF
+      sha256sum /etc/systemd/system/lab-worker.service > /run/lab-worker.sum
+      cp /run/lab-worker.sum /etc/lab-agent/lab-worker.sum
+      rm -rf /etc/systemd/system/lab-worker.service.d
+      systemctl daemon-reload
+      systemctl disable --now lab-worker >/dev/null 2>&1 || true
+  checks:
+    - name: the unit file itself is unchanged
+      run: |
+        sha256sum -c --status /etc/lab-agent/lab-worker.sum || fail "/etc/systemd/system/lab-worker.service was edited"
+    - name: Restart=always is in effect
+      run: |
+        [ "$(systemctl show -P Restart lab-worker)" = always ] || fail "Restart=$(systemctl show -P Restart lab-worker)"
+    - name: RestartSec is 5 seconds
+      run: |
+        [ "$(systemctl show -P RestartUSec lab-worker)" = 5s ] || fail "RestartSec=$(systemctl show -P RestartUSec lab-worker)"
+    - name: the service is enabled and running
+      run: |
+        systemctl is-enabled -q lab-worker || fail "not enabled"
+        s=$(systemctl show -P ActiveState lab-worker)
+        [ "$s" = active ] || [ "$s" = activating ] || fail "ActiveState=$s"
+  hints:
+    - "systemctl edit UNIT opens an empty override file and reloads systemd when you save."
+    - "The override needs the section header too: [Service], then Restart= and RestartSec=. `man systemd.service` lists the values."
+  solve:
+    node1: |
+      mkdir -p /etc/systemd/system/lab-worker.service.d
+      cat > /etc/systemd/system/lab-worker.service.d/override.conf <<'EOF'
+      [Service]
+      Restart=always
+      RestartSec=5
+      EOF
+      systemctl daemon-reload
+      systemctl enable --now lab-worker
+  explain: |
+    `systemctl edit lab-worker` creates
+    /etc/systemd/system/lab-worker.service.d/override.conf for you.
+    `systemctl cat lab-worker` shows the unit with its drop-ins, and
+    `systemctl show -p Restart,RestartUSec lab-worker` the values in effect.
+    If you write the file by hand, run `systemctl daemon-reload` afterwards.
+    Drop-ins are the right way to change a packaged unit: an update will not
+    overwrite them.
