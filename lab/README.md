@@ -27,7 +27,7 @@ go build -o rhcsa-lab ./lab
 ./rhcsa-lab            # practise
 ```
 
-A session looks like this:
+A task opens a root shell on its node. It is a real login, so everything works as on any server: arrow keys, tab completion, history, `vim`, `man`. The lab's commands are in that shell too:
 
 ```
 ━━ Local storage · st-lvm-create · about 10 min · new ━━
@@ -35,14 +35,20 @@ Create a volume group and a logical volume
 
 On node1, using the blank disk /dev/vdc: ...
 
-st-lvm-create> ssh              # root shell on node1; exit comes back here
-st-lvm-create> check            # grade now, no reboot, nothing recorded
-st-lvm-create> hint
-st-lvm-create> ask why does my LV show 800M but df shows less
-st-lvm-create> submit           # reboot, grade, schedule the next review
+── root shell on node1 · check · submit · hint · solution · ask · task · `lab` lists the rest · `exit` for the lab prompt ──
+[root@node1 ~]# lsblk
+[root@node1 ~]# vgcreate vgdata /dev/vdc
+[root@node1 ~]# check            # grade now, no reboot, nothing recorded
+[root@node1 ~]# hint
+[root@node1 ~]# ask why does my LV show 800M but df shows less
+[root@node1 ~]# submit           # reboot, grade, schedule the next review
 ```
 
-You can also keep a second terminal open with `./rhcsa-lab ssh node1` and use the prompt only for `check` and `submit`.
+`lab` lists the less common ones (`lab time`, `lab restart`, `lab skip`, `lab console`, `lab ssh node2`, `lab quit`).
+
+`exit` leaves the shell for the lab prompt (`st-lvm-create>`), which takes the same commands plus `ssh`, `console` and `reboot`. That is where you land when the node cannot be logged in to: a task that starts at the console, a reboot, a broken sshd. Anything else typed there runs on the node as a single command.
+
+You can also keep a second terminal open with `./rhcsa-lab ssh node1`; the lab's commands are then `./rhcsa-lab check`, `./rhcsa-lab submit` and so on, run on your own machine.
 
 ## On another machine
 

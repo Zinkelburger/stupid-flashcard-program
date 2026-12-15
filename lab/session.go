@@ -137,7 +137,7 @@ func printTask(t *Task, s *Session) {
 
 func printHelp(t *Task) {
 	node := t.Nodes[0]
-	fmt.Println(dim("  ssh [node]      root shell on " + node + " (or the node you name); `exit` comes back here"))
+	fmt.Println(dim("  ssh [node]      root shell on " + node + " (or the node you name), with check, submit, hint... in it; `exit` comes back here"))
 	fmt.Println(dim("  console [node]  the VM's console: boot menu, emergency mode"))
 	fmt.Println(dim("  reboot [node]   press the VM's reset button and open its console"))
 	fmt.Println(dim("  check           grade now, no reboot, nothing recorded"))
@@ -146,6 +146,50 @@ func printHelp(t *Task) {
 	fmt.Println(dim("  ask <question>  ask the tutor about this task"))
 	fmt.Println(dim("  video           the review video that walks through this topic"))
 	fmt.Println(dim("  task  time  restart  skip  next  quit"))
+	fmt.Println(dim("  anything else   runs on " + node + " as a single command"))
+}
+
+// quickCommand runs the commands that only look at the task or the nodes.
+// They work the same at the lab prompt and inside the lab shell. confirm is
+// asked before the solution is shown for the first time. It returns false
+// when cmd is not one of them.
+func quickCommand(t *Task, s *Session, cmd, arg string, confirm func() bool) bool {
+	switch cmd {
+	case "task", "t":
+		printTask(t, s)
+	case "time":
+		fmt.Printf("%s so far, budget %d min.\n", fmtDuration(time.Since(s.Started)), t.Minutes)
+	case "check":
+		rs := grade(t, s, false)
+		fmt.Println()
+		printResults(rs, len(t.CheckNodes()) > 1)
+		fmt.Println()
+		if t.NeedsReboot() {
+			fmt.Println(dim("Not recorded. `submit` reboots and grades for real."))
+		} else {
+			fmt.Println(dim("Not recorded. `submit` grades for real."))
+		}
+	case "hint":
+		showHint(t, s)
+	case "video", "videos", "watch":
+		if !printVideos(t) {
+			fmt.Println("No review video for this task.")
+		}
+	case "solution", "answer":
+		if !s.Recorded && !s.Solution && !confirm() {
+			return true
+		}
+		showSolution(t, s)
+	case "ask", "why":
+		if !s.Recorded {
+			s.Asked++
+			s.save()
+		}
+		askTutor(t, s, strings.TrimSpace(arg))
+	default:
+		return false
+	}
+	return true
 }
 
 // grade runs the checks. final means "as the exam would": reboot first when
@@ -355,28 +399,51 @@ func cmdPractice() {
 			}
 		}
 		printTask(t, s)
-		fmt.Println(dim("Commands: ssh · console · check · submit · hint · solution · ask · skip · quit   (`help` explains)"))
 		if !taskLoop(t, s, skip) {
 			return
 		}
 	}
 }
 
-// taskLoop handles commands for one task. It returns false to leave the lab.
+// taskLoop is one task: a root shell on its node, with the lab prompt behind
+// it. Commands come from either. It returns false to leave the lab.
 func taskLoop(t *Task, s *Session, skip map[string]bool) bool {
 	self, _ := os.Executable()
+	node := mustNode(t.Nodes[0])
+	// Straight into the shell, unless the task is about getting in at all.
+	inShell := onTerminal() && !t.Console
+	if !inShell {
+		fmt.Println(dim("Commands: ssh · console · check · submit · hint · solution · ask · skip · quit   (`help` explains)"))
+	}
+	ranOnNode := false
 	for {
-		line, ok := prompt(bold(t.ID+"> "))
-		if !ok {
-			fmt.Println()
-			return false
+		var line string
+		fromShell := inShell
+		if inShell {
+			var err error
+			line, err = labShell(node, t, s)
+			if err != nil {
+				fmt.Println(red(err.Error()))
+			}
+			if line == "" {
+				inShell = false
+				fmt.Println(dim("Lab prompt. `ssh` goes back to the shell on " + node.Name + ", `help` lists the rest, `quit` leaves."))
+				continue
+			}
+		} else {
+			var ok bool
+			line, ok = promptCommand(bold(t.ID + "> "))
+			if !ok {
+				fmt.Println()
+				return false
+			}
 		}
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
 			continue
 		}
 		cmd, rest := strings.ToLower(fields[0]), fields[1:]
-		nodeArg := func() Node {
+		nodeArg := func(def Node) Node {
 			if len(rest) > 0 {
 				name := rest[0]
 				if name == "1" || name == "2" {
@@ -385,40 +452,27 @@ func taskLoop(t *Task, s *Session, skip map[string]bool) bool {
 				if n, ok := nodeByName(name); ok {
 					return n
 				}
-				fmt.Printf("no node %q, using %s\n", rest[0], t.Nodes[0])
+				fmt.Printf("no node %q, using %s\n", rest[0], def.Name)
 			}
-			return mustNode(t.Nodes[0])
+			return def
 		}
+		// A command given in the shell goes back to the shell afterwards.
+		inShell = fromShell
 		switch cmd {
 		case "help", "?", "h":
 			printHelp(t)
-		case "task", "t":
-			printTask(t, s)
-		case "time":
-			fmt.Printf("%s so far, budget %d min.\n", fmtDuration(time.Since(s.Started)), t.Minutes)
-		case "ssh", "s":
-			if err := sshInteractive(nodeArg(), nil); err != nil {
-				fmt.Println(red(err.Error()))
-			}
+		case "ssh", "s", "shell":
+			node = nodeArg(node)
+			inShell = true
 		case "console", "c":
 			// A separate process, so its terminal handling cannot leak
 			// into this prompt.
-			if err := interactive(self, "console", nodeArg().Name); err != nil {
+			if err := interactive(self, "console", nodeArg(node).Name); err != nil {
 				fmt.Println(red(err.Error()))
 			}
 		case "reboot":
-			if err := interactive(self, "reboot", nodeArg().Name); err != nil {
+			if err := interactive(self, "reboot", nodeArg(node).Name); err != nil {
 				fmt.Println(red(err.Error()))
-			}
-		case "check":
-			rs := grade(t, s, false)
-			fmt.Println()
-			printResults(rs, len(t.CheckNodes()) > 1)
-			fmt.Println()
-			if t.NeedsReboot() {
-				fmt.Println(dim("Not recorded. `submit` reboots and grades for real."))
-			} else {
-				fmt.Println(dim("Not recorded. `submit` grades for real."))
 			}
 		case "submit", "done", "grade":
 			if submit(t, s) {
@@ -430,30 +484,11 @@ func taskLoop(t *Task, s *Session, skip map[string]bool) bool {
 				}
 				return true
 			}
-		case "hint":
-			showHint(t, s)
-		case "video", "videos", "watch":
-			if !printVideos(t) {
-				fmt.Println("No review video for this task.")
-			}
-		case "solution", "answer":
-			if !s.Recorded && !s.Solution {
-				ans, _ := prompt("Seeing the solution counts this attempt as failed. Show it? [y/N] ")
-				if !strings.HasPrefix(strings.ToLower(ans), "y") {
-					continue
-				}
-			}
-			showSolution(t, s)
-		case "ask", "why":
-			if !s.Recorded {
-				s.Asked++
-				s.save()
-			}
-			askTutor(t, s, strings.TrimSpace(line[len(fields[0]):]))
 		case "restart":
 			ns, err := startTask(t, s.Reason)
 			if err != nil {
 				fmt.Println(red(err.Error()))
+				inShell = false
 				continue
 			}
 			ns.Recorded, ns.Hints, ns.Solution, ns.Asked = s.Recorded, s.Hints, s.Solution, s.Asked
@@ -476,7 +511,20 @@ func taskLoop(t *Task, s *Session, skip map[string]bool) bool {
 			leaving()
 			return false
 		default:
-			fmt.Println("Unknown command. `help` lists them.")
+			confirm := func() bool {
+				ans, _ := prompt("Seeing the solution counts this attempt as failed. Show it? [y/N] ")
+				return strings.HasPrefix(strings.ToLower(ans), "y")
+			}
+			if quickCommand(t, s, cmd, strings.TrimSpace(line[len(fields[0]):]), confirm) {
+				continue
+			}
+			// Not a lab command: it is meant for the node.
+			if err := sshInteractive(mustNode(t.Nodes[0]), []string{line}); err != nil {
+				fmt.Println(red(err.Error()))
+			} else if !ranOnNode {
+				ranOnNode = true
+				fmt.Println(dim("That ran on " + t.Nodes[0] + " as a single command: no `cd` or variables carry over. `ssh` opens the shell."))
+			}
 		}
 	}
 }

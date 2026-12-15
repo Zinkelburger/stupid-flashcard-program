@@ -115,14 +115,103 @@ func fmtDue(t time.Time) string {
 
 var stdin = bufio.NewReader(os.Stdin)
 
-// prompt reads one line; ok is false at end of input.
-func prompt(p string) (line string, ok bool) {
-	fmt.Print(p)
-	s, err := stdin.ReadString('\n')
-	if err != nil && s == "" {
+// history is what the up arrow walks through at the lab prompt.
+type history struct {
+	lines []string
+	off   bool // answers to yes/no questions are not worth recalling
+}
+
+func (h *history) Add(s string) {
+	if h.off || strings.TrimSpace(s) == "" {
+		return
+	}
+	if k := len(h.lines); k > 0 && h.lines[k-1] == s {
+		return
+	}
+	h.lines = append(h.lines, s)
+}
+
+func (h *history) Len() int {
+	if h.off {
+		return 0
+	}
+	return len(h.lines)
+}
+
+func (h *history) At(i int) string { return h.lines[len(h.lines)-1-i] }
+
+// keyboard is the terminal as the line editor sees it. Ctrl-C clears the
+// line (Ctrl-K, Ctrl-U), as in a shell, instead of ending the input.
+type keyboard struct{ pending []byte }
+
+func (k *keyboard) Read(p []byte) (int, error) {
+	if len(k.pending) == 0 {
+		buf := make([]byte, 128)
+		n, err := os.Stdin.Read(buf)
+		if n == 0 {
+			return 0, err
+		}
+		for _, b := range buf[:n] {
+			if b == 0x03 {
+				k.pending = append(k.pending, 0x0b, 0x15)
+			} else {
+				k.pending = append(k.pending, b)
+			}
+		}
+	}
+	n := copy(p, k.pending)
+	k.pending = k.pending[n:]
+	return n, nil
+}
+
+func (k *keyboard) Write(p []byte) (int, error) { return os.Stdout.Write(p) }
+
+var (
+	promptHistory = &history{}
+	promptKeys    = &keyboard{}
+)
+
+// onTerminal reports whether a person is at the keyboard and screen.
+func onTerminal() bool {
+	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+}
+
+// prompt asks a question and reads one line; ok is false at end of input.
+func prompt(p string) (line string, ok bool) { return readLine(p, false) }
+
+// promptCommand reads a command line that the up arrow can bring back.
+func promptCommand(p string) (line string, ok bool) { return readLine(p, true) }
+
+// readLine reads one line with the usual editing keys: arrows, Home and End,
+// Ctrl-A/E/K/U/W, and history. Input that is not a terminal is read plainly.
+func readLine(p string, remember bool) (string, bool) {
+	fd := int(os.Stdin.Fd())
+	var cooked *term.State
+	if onTerminal() {
+		cooked, _ = term.MakeRaw(fd)
+	}
+	if cooked == nil {
+		fmt.Print(p)
+		s, err := stdin.ReadString('\n')
+		if err != nil && s == "" {
+			return "", false
+		}
+		return strings.TrimSpace(s), true
+	}
+	defer term.Restore(fd, cooked)
+	// A new editor each time: one that was interrupted (Ctrl-D) would not
+	// draw its prompt again.
+	editor := term.NewTerminal(promptKeys, p)
+	editor.History = promptHistory
+	if w, h, err := term.GetSize(fd); err == nil {
+		editor.SetSize(w, h)
+	}
+	promptHistory.off = !remember
+	line, err := editor.ReadLine()
+	if err != nil {
 		return "", false
 	}
-	return strings.TrimSpace(s), true
+	return strings.TrimSpace(line), true
 }
 
 func contains(list []string, s string) bool {

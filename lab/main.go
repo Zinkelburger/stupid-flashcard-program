@@ -18,7 +18,9 @@ const usage = `rhcsa-lab: do the RHCSA objectives on real VMs, graded after a re
   rhcsa-lab start <task>     practise one particular task
   rhcsa-lab exam [start|submit|abort]   timed mock exam, about 20 tasks
 
-While a task is open (same words work inside the practice prompt):
+Practising puts you in a root shell on the task's node, where check, submit,
+hint, solution, ask and task are commands (` + "`lab`" + ` lists the rest). From another
+terminal, while a task is open:
   rhcsa-lab ssh [node1|node2]       root shell on a node
   rhcsa-lab console [node1|node2]   the VM console (boot menu, emergency mode)
   rhcsa-lab reboot [node1|node2]    press the VM's reset button and open its console
