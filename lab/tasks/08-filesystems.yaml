@@ -2,44 +2,223 @@
 
 - id: fs-nfs
   domain: fs
-  title: Mount an NFS share persistently
-  minutes: 5
+  title: Set up, repair or remove an NFS mount
+  minutes: 6
   watch: [nfs]
+  vars:
+    share: {pool: dir}
+    dir: {pool: dir}
+    mode: [ro, rw]
+    opt: [none, noexec, nosuid]
+    kind: [plain, find, repair, remove]
+    pre: {pool: word}
+    rest: {pool: word}
+    fault: [path, server]
+    keep: {pool: dir}
+    path: {text: "{{if eq .kind \"find\"}}@pre@-@rest@{{else}}@share@{{end}}"}
   text: |
-    node2 exports the directory /exports/data over NFS.
+    {{if eq .kind "plain" -}}
+    node2 exports the directory /exports/@path@ over NFS.
 
-    On node1, mount node2.lab.example.com:/exports/data at /mnt/nfsdata,
-    read-only, so that it is mounted after every reboot.
+    On node1, mount node2.lab.example.com:/exports/@path@ at /mnt/@dir@,
+    {{if eq .mode "ro"}}read-only{{else}}read-write{{end}}{{if ne .opt "none"}} and with the option @opt@{{end}}, so that it is mounted after every reboot.
+    {{else if eq .kind "find" -}}
+    node2 exports a directory over NFS whose name begins with "@pre@".
+
+    On node1, mount this directory at /mnt/@dir@, {{if eq .mode "ro"}}read-only{{else}}read-write{{end}}{{if ne .opt "none"}} and with the
+    option @opt@{{end}}, so that it is mounted after every reboot.
+    {{else if eq .kind "repair" -}}
+    On node1, the directory /exports/@path@ of node2 should be mounted at
+    /mnt/@dir@ after every boot, {{if eq .mode "ro"}}read-only{{else}}read-write{{end}}{{if ne .opt "none"}} and with the option @opt@{{end}}.
+    /etc/fstab has an entry for it, but nothing is mounted there.
+
+    Find out why and repair it, so that it is mounted now and after every
+    reboot.
+    {{else -}}
+    On node1, two directories of node2 are mounted over NFS: at /mnt/@dir@ and
+    at /mnt/@keep@.
+
+    The one at /mnt/@dir@ is no longer needed. Make sure that it is not mounted
+    any more, neither now nor after a reboot. The one at /mnt/@keep@ stays.
+    {{end -}}
+  setup:
+    node2: |
+      mkdir -p /etc/exports.d
+      {{if eq .kind "find"}}rm -rf /exports/@pre@-* /etc/exports.d/@pre@-*.exports{{end}}
+      for d in @path@{{if eq .kind "remove"}} @keep@{{end}}; do
+        mkdir -p /exports/$d
+        echo "$d from node2 @NONCE@" > /exports/$d/README
+        echo "/exports/$d 172.25.250.0/24(rw,sync,no_root_squash)" > /etc/exports.d/$d.exports
+      done
+      exportfs -ra
+    node1: |
+      {{if eq .kind "repair" -}}
+      mkdir -p /mnt/@dir@
+      echo "{{if eq .fault "server"}}nod2{{else}}node2{{end}}.lab.example.com:/{{if eq .fault "path"}}export{{else}}exports{{end}}/@path@ /mnt/@dir@ nfs @mode@{{if ne .opt "none"}},@opt@{{end}} 0 0" >> /etc/fstab
+      systemctl daemon-reload
+      {{else if eq .kind "remove" -}}
+      mkdir -p /mnt/@dir@ /mnt/@keep@
+      echo "node2.lab.example.com:/exports/@path@ /mnt/@dir@ nfs defaults 0 0" >> /etc/fstab
+      echo "node2.lab.example.com:/exports/@keep@ /mnt/@keep@ nfs defaults 0 0" >> /etc/fstab
+      systemctl daemon-reload
+      mount /mnt/@dir@
+      mount /mnt/@keep@
+      {{end -}}
   checks:
-    - name: /mnt/nfsdata is an NFS mount of node2:/exports/data
+    - name: /mnt/@dir@ is not mounted
+      when: kind=remove
       run: |
-        t=$(findmnt -n -o FSTYPE /mnt/nfsdata) || fail "/mnt/nfsdata is not mounted"
+        s=$(findmnt -n -o SOURCE /mnt/@dir@ | tail -1); [ -z "$s" ] || fail "$s is mounted there"
+        s=$(findmnt -n -t nfs,nfs4 -o SOURCE,TARGET | grep -E ':/exports/@path@/? ' | head -1); [ -z "$s" ] || fail "it is still mounted: $s"
+      why: |
+        Two places decide: what is mounted now (`findmnt -t nfs4`) and what is mounted at
+        the next boot, which is in /etc/fstab. umount changes only the first. If it says
+        "target is busy", somebody is in the directory, often your own shell: `fuser -vm
+        /mnt/@dir@` names the process.
+    - name: /mnt/@keep@ is still mounted
+      when: kind=remove
+      run: |
+        s=$(findmnt -n -t nfs,nfs4 -o SOURCE /mnt/@keep@ | tail -1); [ -n "$s" ] || fail "/mnt/@keep@ is not an NFS mount"
+        grep -q '@keep@ from node2 @NONCE@' /mnt/@keep@/README 2>/dev/null || fail "/mnt/@keep@ does not show the files of node2:/exports/@keep@; it is mounted from $s"
+      why: |
+        Only one of the two was to go. Each has its own line in /etc/fstab, and the
+        second field tells which is which. Compare the lines that are left with
+        `findmnt -t nfs4`.
+    - name: "/mnt/@dir@ is an NFS mount of {{if eq .kind \"find\"}}the directory of node2 that begins with @pre@{{else}}node2:/exports/@path@{{end}}"
+      when: kind!=remove
+      run: |
+        ls /mnt/@dir@ >/dev/null 2>&1
+        t=$(findmnt -n -o FSTYPE /mnt/@dir@ | tail -1); [ -n "$t" ] || fail "/mnt/@dir@ is not mounted"
         [[ "$t" == nfs* ]] || fail "file system type is $t"
-        findmnt -n -o SOURCE /mnt/nfsdata | grep -Eq '^(node2(\.lab\.example\.com)?|172\.25\.250\.11):/exports/data/?$' || fail "mounted from $(findmnt -n -o SOURCE /mnt/nfsdata)"
-    - name: it is mounted read-only
+        s=$(findmnt -n -o SOURCE /mnt/@dir@ | tail -1)
+        echo "$s" | grep -Eq '^(node2(\.lab\.example\.com)?|172\.25\.250\.11):/exports/@path@/?$' || fail "mounted from $s"
+      why: |
+        The source of an NFS mount is SERVER:/PATH, and `showmount -e node2` lists the
+        paths, letter by letter. If it is mounted before the reboot but not after, the line
+        in /etc/fstab is missing or wrong: `mount /mnt/@dir@` uses that line and prints what
+        the server or the resolver answers. The format is in `man 5 nfs`.
+    - name: it is mounted {{if eq .mode "ro"}}read-only{{else}}read-write{{end}}{{if ne .opt "none"}}, with @opt@{{end}}
+      when: kind!=remove
       run: |
-        findmnt -n -o OPTIONS /mnt/nfsdata | tr ',' '\n' | grep -qx ro || fail "mount options: $(findmnt -n -o OPTIONS /mnt/nfsdata)"
-    - name: the files from node2 are readable
+        o=$(findmnt -n -t nfs,nfs4 -o OPTIONS /mnt/@dir@ | tail -1); [ -n "$o" ] || fail "/mnt/@dir@ is not an NFS mount"
+        echo "$o" | tr ',' '\n' | grep -qx @mode@ || fail "mount options: $o"
+        {{if ne .opt "none" -}}
+        echo "$o" | tr ',' '\n' | grep -qx @opt@ || fail "mount options: $o"
+        {{end -}}
+      why: |
+        The server allows reading and writing here, so the client decides, with mount
+        options: the fourth field of the fstab line, separated by commas without
+        spaces. What is in effect is in `findmnt -o OPTIONS /mnt/@dir@`; a changed line
+        only counts after mounting again.
+    - name: the files from node2 are {{if eq .mode "ro"}}readable{{else}}readable, and new ones can be written{{end}}
+      when: kind!=remove
       run: |
-        grep -q 'node2' /mnt/nfsdata/README 2>/dev/null || fail "cannot read /mnt/nfsdata/README"
-    - name: /etc/fstab has the entry
-      run: |
-        grep -Eq '^[^#]+:/exports/data/?\s+/mnt/nfsdata/?\s+nfs' /etc/fstab || fail "no nfs line for /mnt/nfsdata in /etc/fstab"
+        grep -q '@NONCE@' /mnt/@dir@/README 2>/dev/null || fail "cannot read /mnt/@dir@/README"
+        {{if eq .mode "rw" -}}
+        touch /mnt/@dir@/.lab-write 2>/dev/null || fail "cannot create a file in /mnt/@dir@"
+        rm -f /mnt/@dir@/.lab-write
+        {{end -}}
+      why: |
+        This looks at the content. An empty directory means that nothing is mounted
+        there; another content, that the wrong export is. Compare `findmnt
+        /mnt/@dir@` with `showmount -e node2`.
   hints:
-    - "showmount -e node2 lists what the server exports. Try the mount by hand first: mount -t nfs node2:/exports/data /mnt/nfsdata"
-    - "fstab line: SERVER:/path  /mountpoint  nfs  OPTIONS  0 0. Options go in the fourth field, comma separated."
+    - "{{if eq .kind \"remove\"}}Two things have to go: the mount that is there now, and its line in /etc/fstab.{{else if eq .kind \"repair\"}}Run mount /mnt/@dir@ and read the error. Then compare the first field of the line with `showmount -e node2`.{{else}}showmount -e node2 lists what the server exports. Try the mount by hand first: mount -t nfs node2:/PATH /mnt/@dir@{{end}}"
+    - "{{if eq .kind \"remove\"}}umount /mnt/@dir@, delete or comment out its line, systemctl daemon-reload.{{else if eq .kind \"repair\"}}The {{if eq .fault \"path\"}}path{{else}}name of the server{{end}} in the line has a typing error.{{else}}fstab line: SERVER:/path  /mountpoint  nfs  OPTIONS  0 0. Options go in the fourth field, comma separated{{if eq .mode \"ro\"}}; read-only is ro{{end}}.{{end}}"
   solve:
     node1: |
-      mkdir -p /mnt/nfsdata
-      echo "node2.lab.example.com:/exports/data /mnt/nfsdata nfs ro,_netdev 0 0" >> /etc/fstab
+      {{if eq .kind "remove" -}}
+      umount /mnt/@dir@
+      sed -i '\| /mnt/@dir@ |d' /etc/fstab
       systemctl daemon-reload
-      mount -a
+      {{else if eq .kind "repair" -}}
+      sed -i '\| /mnt/@dir@ |s|^[^ ]*|node2.lab.example.com:/exports/@path@|' /etc/fstab
+      systemctl daemon-reload
+      mount /mnt/@dir@
+      {{else -}}
+      {{if eq .kind "find"}}showmount -e node2{{end}}
+      mkdir -p /mnt/@dir@
+      echo "node2.lab.example.com:/exports/@path@ /mnt/@dir@ nfs @mode@{{if ne .opt "none"}},@opt@{{end}},_netdev 0 0" >> /etc/fstab
+      systemctl daemon-reload
+      mount /mnt/@dir@
+      {{end -}}
   explain: |
+    {{if eq .kind "remove" -}}
+    umount for now, the line in /etc/fstab for the next boot. Nothing has to
+    be done on node2: it goes on exporting the directory. If the server is
+    gone for good and umount hangs, `umount -f` or `umount -l` helps.
+    {{else -}}
+    {{if eq .kind "repair" -}}
+    {{if eq .fault "path"}}The line said /export/ instead of /exports/: mount answers "No such file or
+    directory", and means the directory on the server.{{else}}The line said nod2 instead of node2: mount answers "Failed to resolve
+    server".{{end}} The boot goes on without a network file system, so nobody
+    notices until the directory is needed.
+    {{end -}}
+    {{if eq .kind "find" -}}
+    showmount -e SERVER lists the exports. When a server speaks only NFS 4,
+    showmount fails; then mount its root (mount node2:/ /mnt) and look.
+    {{end -}}
     systemd already treats nfs as a network file system and waits for the
     network, so _netdev is belt and braces. `man 5 nfs` lists the mount
     options; `man 5 fstab` the field layout. The client needs the nfs-utils
-    package. Test with `mount -a` and `findmnt /mnt/nfsdata` before the
+    package. Test with `mount -a` and `findmnt /mnt/@dir@` before the
     reboot.
+    {{end -}}
+  also:
+    - name: a systemd mount unit, with the server's address
+      when: kind=plain|find
+      do:
+        node1: |
+          printf '[Unit]\nAfter=network-online.target\nWants=network-online.target\n[Mount]\nWhat=172.25.250.11:/exports/@path@\nWhere=/mnt/@dir@\nType=nfs4\nOptions=@mode@{{if ne .opt "none"}},@opt@{{end}}\n[Install]\nWantedBy=remote-fs.target\n' > /etc/systemd/system/mnt-@dir@.mount
+          systemctl daemon-reload
+          systemctl enable --now mnt-@dir@.mount
+    - name: the line replaced by a new one, with the server's address
+      when: kind=repair
+      do:
+        node1: |
+          sed -i '\| /mnt/@dir@ |d' /etc/fstab
+          printf '172.25.250.11:/exports/@path@/\t/mnt/@dir@/\tnfs4\tdefaults,@mode@{{if ne .opt "none"}},@opt@{{end}}\t0 0\n' >> /etc/fstab
+          mount -a
+    - name: line commented out, directory removed
+      when: kind=remove
+      do:
+        node1: |
+          sed -i 's|^.* /mnt/@dir@ |#&|' /etc/fstab
+          umount node2.lab.example.com:/exports/@path@
+          rmdir /mnt/@dir@
+  mistakes:
+    - name: right options by hand, defaults in fstab
+      when: mode=ro, kind=plain|find
+      do:
+        node1: |
+          mkdir -p /mnt/@dir@; mount -o ro,noexec,nosuid node2:/exports/@path@ /mnt/@dir@
+          echo "node2:/exports/@path@ /mnt/@dir@ nfs defaults 0 0" >> /etc/fstab
+      fails: [it is mounted read-only]
+    - name: mounted by hand only
+      when: kind!=remove
+      do:
+        node1: |
+          mkdir -p /mnt/@dir@; mount -t nfs -o @mode@{{if ne .opt "none"}},@opt@{{end}} node2:/exports/@path@ /mnt/@dir@
+      fails: [is an NFS mount]
+    - name: another export of the same server
+      when: kind=find
+      do:
+        node1: |
+          mkdir -p /mnt/@dir@
+          echo "node2:/exports/data /mnt/@dir@ nfs @mode@{{if ne .opt "none"}},@opt@{{end}} 0 0" >> /etc/fstab; mount -a
+      fails: [is an NFS mount]
+    - name: unmounted, the fstab line left
+      when: kind=remove
+      do:
+        node1: |
+          umount /mnt/@dir@
+      fails: ["/mnt/@dir@ is not mounted"]
+    - name: both mounts removed
+      when: kind=remove
+      do:
+        node1: |
+          umount -a -t nfs,nfs4; sed -i '\| nfs |d' /etc/fstab
+      fails: ["/mnt/@keep@ is still mounted"]
 
 - id: fs-autofs-home
   domain: fs
@@ -47,57 +226,141 @@
   minutes: 10
   watch: [autofs, remotehome]
   uses: [autofs]
+  vars:
+    who: [one, all]
+    n: [1, 2, 3]
+    base: [/rhome, /nethome, /home/remote, /srv/homes]
+    users: {text: "{{if eq .who \"one\"}}remoteuser@n@{{else}}remoteuser1 remoteuser2 remoteuser3{{end}}"}
   text: |
-    The user remoteuser1 (password "flectrag") exists on node1 with the home
-    directory /rhome/remoteuser1, but that directory is not on node1: node2
-    exports it as node2.lab.example.com:/exports/home/remoteuser1.
+    {{if eq .who "one" -}}
+    The user remoteuser@n@ (password "flectrag") exists on node1 with the home
+    directory @base@/remoteuser@n@, but that directory is not on node1: node2
+    exports it as node2.lab.example.com:/exports/home/remoteuser@n@.
 
-    Configure autofs on node1 so that /rhome/remoteuser1 is mounted
+    Configure autofs on node1 so that @base@/remoteuser@n@ is mounted
     automatically, read-write, when it is used. It must work after a reboot.
+    {{else -}}
+    The users remoteuser1, remoteuser2 and remoteuser3 (password "flectrag")
+    exist on node1 with the home directories @base@/remoteuser1 and so on, but
+    these directories are not on node1: node2 exports them as
+    node2.lab.example.com:/exports/home/remoteuser1 and so on.
+
+    Configure autofs on node1 so that each user's home directory is mounted
+    automatically, read-write, when it is used. It must work after a reboot.
+    {{end -}}
   setup:
     node1: |
-      id remoteuser1 >/dev/null 2>&1 || useradd -u 3001 -M -d /rhome/remoteuser1 remoteuser1
-      echo remoteuser1:flectrag | chpasswd
+      for u in @users@; do
+        id $u >/dev/null 2>&1 || useradd -u 300${u#remoteuser} -M -d @base@/$u $u
+        usermod -d @base@/$u $u
+        echo $u:flectrag | chpasswd
+      done
     node2: |
-      rm -f /exports/home/remoteuser1/.lab-write-test
+      rm -f /exports/home/remoteuser?/.lab-write-test
   checks:
     - name: autofs is enabled and running
       run: |
-        systemctl is-enabled -q autofs 2>/dev/null || fail "autofs is $(systemctl is-enabled autofs 2>&1)"
+        systemctl is-enabled -q autofs 2>/dev/null || fail "autofs is $(systemctl is-enabled autofs 2>&1 | tail -1)"
         systemctl is-active -q autofs || fail "autofs is $(systemctl is-active autofs)"
-    - name: /rhome is managed by autofs
+      why: |
+        The automounter is a service like any other: it has to run now, and it has to
+        be enabled so that it starts at boot. `systemctl status autofs` shows both. If
+        there is no such unit, the package is not installed.
+    - name: the home directories are managed by autofs
       run: |
-        findmnt -n -t autofs /rhome >/dev/null || fail "no autofs mount on /rhome (findmnt -t autofs: $(findmnt -n -t autofs -o TARGET | tr '\n' ' '))"
-    - name: remoteuser1 lands in the home directory from node2
+        for u in @users@; do
+          ls @base@/$u >/dev/null 2>&1
+          findmnt -n -t autofs -o TARGET | grep -Eqx '@base@|@base@/'$u || fail "autofs does not manage @base@/$u; its mount points: $(findmnt -n -t autofs -o TARGET | grep -v ^/proc | tr '\n' ' ')"
+        done
+      why: |
+        Two files work together. The master map (/etc/auto.master, or a file in
+        /etc/auto.master.d whose name ends in .autofs) says which directory autofs looks
+        after and which map describes it. `automount -m` prints what autofs has
+        understood. After a change to the master map the service must read it again.
+    - name: each user lands in the home directory from node2
       run: |
-        out=$(su - remoteuser1 -c 'pwd; cat README' 2>&1)
-        echo "$out" | grep -qx /rhome/remoteuser1 || fail "su - remoteuser1: $out"
-        echo "$out" | grep -q 'served by node2' || fail "the directory is not the one from node2: $out"
-    - name: remoteuser1 can write there
+        for u in @users@; do
+          out=$(su - $u -c 'pwd; cat README' 2>&1)
+          echo "$out" | grep -qx @base@/$u || fail "su - $u: $out"
+          echo "$out" | grep -q "home of $u, served by node2" || fail "the directory is not the one from node2: $out"
+        done
+      why: |
+        The map file has one line per directory: key, options, location. The key is the
+        name of the directory under @base@, and the location is SERVER:/PATH on
+        node2. Check the path with `showmount -e node2`, and read what automount says in
+        `journalctl -u autofs`. The format is in `man 5 autofs`.
+    - name: they can write there
       run: |
-        su - remoteuser1 -c 'touch .lab-write-test' 2>/dev/null || fail "cannot create a file in the home directory (mounted read-only?)"
+        for u in @users@; do
+          su - $u -c 'touch .lab-write-test' 2>/dev/null || fail "$u cannot create a file in the home directory"
+          su - $u -c 'rm -f .lab-write-test'
+        done
+      why: |
+        The options in the map line are mount options, as in fstab, with a minus sign in
+        front. `findmnt -t nfs4 -o TARGET,OPTIONS` shows what is in effect. A mount that
+        exists keeps its old options until it is mounted again.
     - name: it is an NFS mount, not a local copy
       run: |
-        ls /rhome/remoteuser1 >/dev/null 2>&1
-        [[ "$(findmnt -n -o FSTYPE /rhome/remoteuser1)" == nfs* ]] || fail "/rhome/remoteuser1 is not an NFS mount"
+        for u in @users@; do
+          ls @base@/$u >/dev/null 2>&1
+          t=$(findmnt -n -o FSTYPE @base@/$u | tail -1); [[ "$t" == nfs* ]] || fail "@base@/$u is not an NFS mount"
+        done
+      why: |
+        A local directory @base@/remoteuserN lets the user log in, but it is empty and
+        not theirs. autofs makes the directory itself, so you do not have to. `findmnt
+        -T @base@/remoteuserN` tells which file system a path is on.
   hints:
     - "Install autofs. Two files: a master map entry (in /etc/auto.master.d/NAME.autofs) says which directory autofs manages and which map file describes it."
-    - "Master entry: /rhome /etc/auto.rhome. Map entry: KEY OPTIONS SERVER:/path, where KEY is the directory name under /rhome."
+    - "Master entry: @base@ /etc/auto.rhome. Map entry: KEY OPTIONS SERVER:/path, where KEY is the directory name under @base@."
     - "A wildcard map line covers every user at once:  *  -rw  node2.lab.example.com:/exports/home/&"
   solve:
     node1: |
       dnf -y -q install autofs
-      echo "/rhome /etc/auto.rhome" > /etc/auto.master.d/rhome.autofs
+      echo "@base@ /etc/auto.rhome" > /etc/auto.master.d/rhome.autofs
       echo "* -rw,sync node2.lab.example.com:/exports/home/&" > /etc/auto.rhome
       systemctl enable --now autofs
   explain: |
-    This is an indirect map: autofs owns /rhome and creates remoteuser1 under
+    This is an indirect map: autofs owns @base@ and creates remoteuser1 under
     it on demand. * matches any key and & repeats it on the right-hand side.
-    Do not create /rhome/remoteuser1 yourself. Test with
-    `su - remoteuser1` or `ls /rhome/remoteuser1`, then `mount | grep rhome`.
+    Do not create the directories yourself. Test with
+    `su - remoteuserN` or `ls @base@/remoteuserN`, then `findmnt -t nfs4`.
     After editing a map: systemctl reload autofs. The file name in
     /etc/auto.master.d must end in .autofs. `man 5 autofs` and
     `man 5 auto.master` have the formats, and /etc/auto.misc is a sample map.
+  also:
+    - name: one line per user, in auto.master itself
+      when: who=all
+      do:
+        node1: |
+          dnf -y install autofs
+          echo "@base@ /etc/auto.homes --timeout=60" >> /etc/auto.master
+          for u in @users@; do echo "$u -fstype=nfs4,rw node2:/exports/home/$u"; done > /etc/auto.homes
+          systemctl enable autofs; systemctl restart autofs
+    - name: a direct map
+      when: who=one
+      do:
+        node1: |
+          dnf -y install autofs
+          echo "/- /etc/auto.home" > /etc/auto.master.d/home.autofs
+          for u in @users@; do echo "@base@/$u -rw 172.25.250.11:/exports/home/$u"; done > /etc/auto.home
+          systemctl enable --now autofs
+  mistakes:
+    - name: the master map file does not end in .autofs, service not enabled
+      do:
+        node1: |
+          dnf -y install autofs
+          echo "@base@ /etc/auto.rhome" > /etc/auto.master.d/rhome.conf
+          echo "* -rw node2.lab.example.com:/exports/home/&" > /etc/auto.rhome
+          systemctl start autofs
+      fails: [autofs is enabled, managed by autofs, lands in the home]
+    - name: the map names the parent directory, without the user
+      do:
+        node1: |
+          dnf -y install autofs
+          echo "@base@ /etc/auto.rhome" > /etc/auto.master.d/rhome.autofs
+          echo "* -rw node2.lab.example.com:/exports/home" > /etc/auto.rhome
+          systemctl enable --now autofs
+      fails: [lands in the home]
 
 - id: fs-autofs-shares
   domain: fs
@@ -105,46 +368,126 @@
   minutes: 8
   watch: [autofs]
   uses: [autofs]
+  vars:
+    base: {pool: dir}
+    src: {pool: dir}
+    k1: {pool: word}
+    k2: {pool: word}
+    k3: {pool: word}
+    w: {pool: word}
+    map: [same, renamed]
+    from3: {text: "{{if eq .map \"same\"}}@k3@{{else}}@w@{{end}}"}
+    mode: [rw, ro]
   text: |
-    node2 exports /exports/shares, which contains the directories docs, tools
-    and media.
+    node2 exports /exports/@src@, which contains the directories @k1@, @k2@
+    and @from3@.
 
-    Configure autofs on node1 so that /shares/docs, /shares/tools and
-    /shares/media are mounted automatically, read-write, from the matching
-    directory on node2 when they are used. It must work after a reboot.
+    Configure autofs on node1 so that these directories are mounted
+    automatically from node2, {{if eq .mode "rw"}}read-write{{else}}read-only{{end}}, when they are used:
+
+      /@base@/@k1@   from /exports/@src@/@k1@
+      /@base@/@k2@   from /exports/@src@/@k2@
+      /@base@/@k3@   from /exports/@src@/@from3@
+
+    It must work after a reboot.
+  setup:
+    node2: |
+      mkdir -p /etc/exports.d
+      for d in @k1@ @k2@ @from3@; do
+        mkdir -p /exports/@src@/$d
+        echo "share $d @NONCE@" > /exports/@src@/$d/README
+        chmod 1777 /exports/@src@/$d
+      done
+      echo "/exports/@src@ 172.25.250.0/24(rw,sync)" > /etc/exports.d/@src@.exports
+      exportfs -ra
   checks:
     - name: autofs is enabled and running
       run: |
-        systemctl is-enabled -q autofs 2>/dev/null || fail "autofs is $(systemctl is-enabled autofs 2>&1)"
+        systemctl is-enabled -q autofs 2>/dev/null || fail "autofs is $(systemctl is-enabled autofs 2>&1 | tail -1)"
         systemctl is-active -q autofs || fail "autofs is $(systemctl is-active autofs)"
-    - name: /shares is managed by autofs
+      why: |
+        Running now and enabled at boot are two things: `systemctl status autofs` shows
+        both. If there is no such unit, the package is missing.
+    - name: the directories in /@base@ are managed by autofs
       run: |
-        findmnt -n -t autofs /shares >/dev/null || fail "no autofs mount on /shares"
-    - name: each share shows the files from node2
-      run: |
-        for s in docs tools media; do
-          grep -qx "share $s on node2" /shares/$s/README 2>/dev/null || fail "/shares/$s/README is not readable"
+        for s in @k1@ @k2@ @k3@; do
+          ls /@base@/$s >/dev/null 2>&1
+          findmnt -n -t autofs -o TARGET | grep -Eqx '/@base@|/@base@/'$s || fail "autofs does not manage /@base@/$s; its mount points: $(findmnt -n -t autofs -o TARGET | grep -v ^/proc | tr '\n' ' ')"
         done
-    - name: the shares are writable
+      why: |
+        The master map tells autofs which directory to look after and which map file
+        describes it. `automount -m` prints both as autofs sees them. Files in
+        /etc/auto.master.d only count when their name ends in .autofs. A line in
+        /etc/fstab would mount the directories at boot, not when they are used.
+    - name: each directory shows the right files from node2
       run: |
-        touch /shares/docs/.lab-write-test 2>/dev/null || fail "cannot write to /shares/docs"
-        rm -f /shares/docs/.lab-write-test
+        for p in @k1@:@k1@ @k2@:@k2@ @k3@:@from3@; do
+          grep -qx "share ${p#*:} @NONCE@" /@base@/${p%:*}/README 2>/dev/null || fail "/@base@/${p%:*} does not show /exports/@src@/${p#*:} ($(ls -d /@base@/${p%:*} 2>&1))"
+        done
+      why: |
+        In the map file each line is: key, options, location. The key is the directory
+        name under /@base@, the location is where it comes from on node2. A wildcard
+        line works only where both names are the same: compare them in the task, one by
+        one. `journalctl -u autofs` shows what a failed mount tried.
+    - name: they are mounted {{if eq .mode "rw"}}read-write{{else}}read-only{{end}}
+      run: |
+        for s in @k1@ @k2@ @k3@; do
+          ls /@base@/$s >/dev/null 2>&1
+          o=$(findmnt -n -t nfs,nfs4 -o OPTIONS /@base@/$s | tail -1); [ -n "$o" ] || fail "/@base@/$s is not an NFS mount"
+          echo "$o" | tr ',' '\n' | grep -qx @mode@ || fail "/@base@/$s has the options $o"
+        done
+      why: |
+        The options stand between key and location in the map, start with a minus sign,
+        and are the same words as in fstab. `findmnt -t nfs4 -o TARGET,OPTIONS` shows
+        those in effect; a directory that is still mounted keeps the old ones.
   hints:
-    - "Same two files as any indirect map: a line in /etc/auto.master.d/*.autofs naming /shares and a map file, and the map file itself."
-    - "Three explicit lines (docs, tools, media) work. One wildcard line works too: * with & on the server side."
+    - "Two files, as for any indirect map: a line in /etc/auto.master.d/NAME.autofs naming /@base@ and a map file, and the map file itself."
+    - "One map line per directory: KEY  -{{if eq .mode \"rw\"}}rw{{else}}ro{{end}}  node2.lab.example.com:/exports/@src@/NAME.{{if eq .map \"same\"}} One wildcard line works too: * with & on the server side.{{else}} * and & only cover the ones with the same name on both sides.{{end}}"
   solve:
     node1: |
       dnf -y -q install autofs
-      echo "/shares /etc/auto.shares" > /etc/auto.master.d/shares.autofs
-      echo "* -rw node2.lab.example.com:/exports/shares/&" > /etc/auto.shares
+      echo "/@base@ /etc/auto.@base@" > /etc/auto.master.d/@base@.autofs
+      {{if eq .map "renamed" -}}
+      echo "@k3@ -@mode@ node2.lab.example.com:/exports/@src@/@from3@" > /etc/auto.@base@
+      {{end -}}
+      echo "* -@mode@ node2.lab.example.com:/exports/@src@/&" >> /etc/auto.@base@
       systemctl enable --now autofs
   explain: |
+    An explicit key wins over the wildcard *, so one map can have both. Three
+    explicit lines are just as good.
     A direct map is the other kind: the master entry is `/- /etc/auto.direct`
     and each map line gives a full path, for example
     `/mnt/tools -rw node2:/exports/shares/tools`. Use it when the mount
     points do not share a parent directory.
     Mounts appear only on access and vanish after a timeout, so an empty
-    `ls /shares` is normal: `ls /shares/docs` triggers the mount.
+    `ls /@base@` is normal: `ls /@base@/@k1@` triggers the mount.
+  also:
+    - name: three explicit lines in auto.master and a map of its own
+      do:
+        node1: |
+          dnf -y install autofs
+          echo "/@base@ /etc/auto.shares --timeout=30" >> /etc/auto.master
+          printf '%s\t-fstype=nfs4,@mode@\tnode2:/exports/@src@/%s\n' @k1@ @k1@ @k2@ @k2@ @k3@ @from3@ > /etc/auto.shares
+          systemctl start autofs; systemctl enable autofs
+  mistakes:
+    - name: only the wildcard, although one name differs
+      when: map=renamed
+      do:
+        node1: |
+          dnf -y install autofs
+          echo "/@base@ /etc/auto.shares" > /etc/auto.master.d/shares.autofs
+          echo "* -@mode@ node2:/exports/@src@/&" > /etc/auto.shares
+          systemctl enable --now autofs
+      fails: [shows the right files]
+    - name: mounted from fstab instead of on demand
+      do:
+        node1: |
+          mkdir -p /@base@/@k1@ /@base@/@k2@ /@base@/@k3@
+          echo "node2:/exports/@src@/@k1@ /@base@/@k1@ nfs @mode@ 0 0
+          node2:/exports/@src@/@k2@ /@base@/@k2@ nfs @mode@ 0 0
+          node2:/exports/@src@/@from3@ /@base@/@k3@ nfs @mode@ 0 0" >> /etc/fstab
+          mount -a
+      fails: [autofs is enabled, managed by autofs]
 
 - id: fs-autofs-direct
   domain: fs
@@ -152,41 +495,73 @@
   minutes: 8
   watch: [autofs]
   uses: [autofs]
+  vars:
+    parent: [/opt, /srv, /usr/local, /var/lib]
+    name: {pool: dir}
+    src: {pool: dir}
+    mode: [ro, rw]
   text: |
-    node2 exports /exports/data (read-only reference data).
+    node2 exports /exports/@src@.
 
-    Configure autofs on node1 so that the directory /opt/reference is mounted
-    automatically from node2.lab.example.com:/exports/data when it is used,
-    read-only. Use a direct map: /opt itself must stay an ordinary directory.
+    Configure autofs on node1 so that the directory @parent@/@name@ is mounted
+    automatically from node2.lab.example.com:/exports/@src@ when it is used,
+    {{if eq .mode "ro"}}read-only{{else}}read-write{{end}}. Use a direct map: @parent@ itself must stay an ordinary directory.
     It must work after a reboot.
+  setup:
+    node2: |
+      mkdir -p /exports/@src@ /etc/exports.d
+      echo "@src@ from node2 @NONCE@" > /exports/@src@/README
+      echo "/exports/@src@ 172.25.250.0/24(rw,sync,no_root_squash)" > /etc/exports.d/@src@.exports
+      exportfs -ra
   checks:
     - name: autofs is enabled and running
       run: |
-        systemctl is-enabled -q autofs 2>/dev/null || fail "autofs is $(systemctl is-enabled autofs 2>&1)"
+        systemctl is-enabled -q autofs 2>/dev/null || fail "autofs is $(systemctl is-enabled autofs 2>&1 | tail -1)"
         systemctl is-active -q autofs || fail "autofs is $(systemctl is-active autofs)"
-    - name: /opt/reference is an autofs direct mount
+      why: |
+        Started and enabled are two different states, and the reboot shows which one you
+        forgot. `systemctl status autofs` prints both in its second and third line.
+    - name: "@parent@/@name@ is an autofs direct mount"
       run: |
-        findmnt -n -t autofs -o OPTIONS /opt/reference | grep -qw direct || fail "autofs mounts: $(findmnt -n -t autofs -o TARGET,OPTIONS | awk '{print $1}' | tr '\n' ' ')"
-    - name: /opt is not taken over by autofs
+        findmnt -n -t autofs -o OPTIONS @parent@/@name@ | grep -qw direct || fail "autofs mount points: $(findmnt -n -t autofs -o TARGET | grep -v ^/proc | tr '\n' ' ')"
+      why: |
+        In a direct map every line names a complete path, and the master map announces it
+        with a special mount point instead of a directory. `man 5 auto.master` explains
+        it under "Mount point", and `automount -m` prints the maps as autofs reads them.
+    - name: "@parent@ is not taken over by autofs"
       run: |
-        ! findmnt -n -t autofs /opt >/dev/null || fail "/opt itself is an autofs mount point: that is an indirect map"
+        ! findmnt -n -t autofs @parent@ >/dev/null || fail "@parent@ itself is an autofs mount point"
+      why: |
+        A master map entry that names @parent@ makes an indirect map: autofs then covers
+        the whole directory and what was in it is hidden. `ls @parent@` and `findmnt -t
+        autofs` show it. The task needs the other kind of map.
     - name: the data from node2 appears on access
       run: |
-        grep -q 'reference data from node2' /opt/reference/README 2>/dev/null || fail "cannot read /opt/reference/README"
-        [[ "$(findmnt -n -t nfs,nfs4 -o FSTYPE /opt/reference | tail -1)" == nfs* ]] || fail "/opt/reference is not an NFS mount"
-    - name: it is mounted read-only
+        grep -q '@NONCE@' @parent@/@name@/README 2>/dev/null || fail "cannot read @parent@/@name@/README: $(ls @parent@/@name@ 2>&1 | head -1)"
+        [[ "$(findmnt -n -t nfs,nfs4 -o FSTYPE @parent@/@name@ | tail -1)" == nfs* ]] || fail "@parent@/@name@ is not an NFS mount"
+      why: |
+        The mount happens when somebody enters the directory. If that fails, look at the
+        location in the map (SERVER:/PATH, compare `showmount -e node2`) and at
+        `journalctl -u autofs`. A direct map that was changed needs a reload of the
+        service.
+    - name: it is mounted {{if eq .mode "ro"}}read-only{{else}}read-write{{end}}
       run: |
-        ls /opt/reference >/dev/null 2>&1
-        findmnt -n -t nfs,nfs4 -o OPTIONS /opt/reference | tail -1 | tr ',' '\n' | grep -qx ro || fail "mount options: $(findmnt -n -t nfs,nfs4 -o OPTIONS /opt/reference | tail -1)"
+        ls @parent@/@name@ >/dev/null 2>&1
+        o=$(findmnt -n -t nfs,nfs4 -o OPTIONS @parent@/@name@ | tail -1); [ -n "$o" ] || fail "@parent@/@name@ is not an NFS mount"
+        echo "$o" | tr ',' '\n' | grep -qx @mode@ || fail "mount options: $o"
+      why: |
+        Mount options are the middle field of the map line, with a minus sign in front.
+        node2 allows writing, so what you get depends on this side only: see
+        `findmnt -t nfs4 -o TARGET,OPTIONS`.
   hints:
     - "In the master map a direct map is announced with /- as the mount point:  /-  /etc/auto.direct"
-    - "In a direct map the key is the full path of the mount point:  /opt/reference  -ro  node2.lab.example.com:/exports/data"
+    - "In a direct map the key is the full path of the mount point:  @parent@/@name@  -@mode@  node2.lab.example.com:/exports/@src@"
     - "`man 5 auto.master` explains /-; /etc/auto.misc shows the option syntax."
   solve:
     node1: |
       dnf -y -q install autofs
       echo "/- /etc/auto.direct" > /etc/auto.master.d/direct.autofs
-      echo "/opt/reference -ro node2.lab.example.com:/exports/data" > /etc/auto.direct
+      echo "@parent@/@name@ -@mode@ node2.lab.example.com:/exports/@src@" > /etc/auto.direct
       systemctl enable --now autofs
   explain: |
     Direct map: master entry `/- MAPFILE`, and each line of the map names a
@@ -194,66 +569,459 @@
     line names a directory under /parent (autofs then owns /parent). Pick
     direct when the task names single, unrelated mount points, indirect when
     it names a parent with several entries under it. Do not create
-    /opt/reference yourself; autofs does. After changing a map file:
+    @parent@/@name@ yourself; autofs does. After changing a map file:
     systemctl reload autofs.
+  also:
+    - name: entry in auto.master, directory made by hand, address instead of name
+      do:
+        node1: |
+          dnf -y install autofs
+          mkdir @parent@/@name@
+          echo "/- /etc/auto.@name@ --timeout=60" >> /etc/auto.master
+          echo "@parent@/@name@ -fstype=nfs4,@mode@,soft 172.25.250.11:/exports/@src@" > /etc/auto.@name@
+          systemctl enable autofs; systemctl restart autofs
+  mistakes:
+    - name: an indirect map on the parent directory
+      when: parent=/opt|/srv
+      do:
+        node1: |
+          dnf -y install autofs
+          echo "@parent@ /etc/auto.x" > /etc/auto.master.d/x.autofs
+          echo "@name@ -@mode@ node2:/exports/@src@" > /etc/auto.x
+          systemctl enable --now autofs
+      fails: [autofs direct mount, "@parent@ is not taken over"]
+    - name: no options in the map
+      when: mode=ro
+      do:
+        node1: |
+          dnf -y install autofs
+          echo "/- /etc/auto.direct" > /etc/auto.master.d/direct.autofs
+          echo "@parent@/@name@ node2:/exports/@src@" > /etc/auto.direct
+          systemctl enable --now autofs
+      fails: [it is mounted read-only]
+
+- id: fs-mount-options
+  domain: fs
+  title: Change how file systems are mounted
+  minutes: 6
+  watch: [filesystems]
+  vars:
+    dir: {pool: dir}
+    off: {pool: dir}
+    fs: [xfs, ext4]
+    ref: [uuid, label]
+    lab: {pool: word}
+    lab2: {pool: word}
+    ask: [named, described]
+    o:
+      rows:
+        - {o1: noexec, o2: nodev, w1: programs on it cannot be executed, w2: device files on it have no effect}
+        - {o1: noexec, o2: nosuid, w1: programs on it cannot be executed, w2: set-user-ID bits on it have no effect}
+        - {o1: nosuid, o2: nodev, w1: set-user-ID bits on it have no effect, w2: device files on it have no effect}
+        - {o1: ro, o2: noexec, w1: nothing on it can be changed, w2: programs on it cannot be executed}
+        - {o1: ro, o2: nosuid, w1: nothing on it can be changed, w2: set-user-ID bits on it have no effect}
+  text: |
+    On node1, two partitions of /dev/vdb are mounted at /srv/@dir@ and
+    /srv/@off@.
+
+    1. {{if eq .ask "named"}}Mount the file system at /srv/@dir@ with the options @o1@ and @o2@.{{else}}Mount the file system at /srv/@dir@ in such a way that
+       - @w1@
+       - @w2@{{end}}
+    2. The file system at /srv/@off@ must not be mounted any more. It stays on
+       the disk with its data.
+
+    Both must still be so after a reboot. No data may be lost.
+  setup:
+    node1: |
+      [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
+      for d in @dir@ @off@; do
+        start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{print int(s)+1}')
+        parted -s /dev/vdb mkpart $d ${start}MiB $((start + 320))MiB
+        udevadm settle
+        part=$(readlink -f /dev/disk/by-partlabel/$d)
+        type=ext4 lab=@lab2@
+        [ $d = @off@ ] || type=@fs@ lab=@lab@
+        mkfs -t $type -L $lab $part >/dev/null 2>&1
+        mkdir -p /srv/$d
+        echo "{{if eq .ref "uuid"}}UUID=$(blkid -p -o value -s UUID $part){{else}}LABEL=$lab{{end}} /srv/$d $type defaults 0 0" >> /etc/fstab
+        mount $part /srv/$d
+        echo "$d @NONCE@" > /srv/$d/data.txt
+      done
+      sync
+      udevadm trigger --settle /dev/vdb
+      systemctl daemon-reload
+  checks:
+    - name: "/srv/@dir@ is mounted{{if eq .ask \"named\"}} with @o1@ and @o2@{{else}}: @w1@, @w2@{{end}}"
+      run: |
+        o=$(findmnt -n -o OPTIONS /srv/@dir@ | tail -1); [ -n "$o" ] || fail "/srv/@dir@ is not mounted"
+        for w in @o1@ @o2@; do
+          echo "$o" | tr ',' '\n' | grep -qx $w || fail "the mount options are $o"
+        done
+      why: |
+        Mount options are the fourth field of the fstab line, separated by commas without
+        spaces. A mounted file system keeps the options it was mounted with until it is
+        mounted again, or remounted; a remount alone is forgotten at the next boot.
+        `findmnt -o OPTIONS /srv/@dir@` shows those in effect; `man 8 mount` lists what
+        each one does under "Filesystem-independent mount options".
+    - name: the data in /srv/@dir@ is still there
+      run: |
+        s=$(findmnt -n -o SOURCE /srv/@dir@ | tail -1); [[ "$s" == /dev/vdb* ]] || fail "/srv/@dir@ is mounted from '$s'"
+        grep -qx '@dir@ @NONCE@' /srv/@dir@/data.txt 2>/dev/null || fail "/srv/@dir@/data.txt is missing"
+        {{if ne .o1 "ro" -}}
+        findmnt -n -o OPTIONS /srv/@dir@ | tail -1 | tr ',' '\n' | grep -qx rw || fail "it is mounted read-only, which was not asked for"
+        {{end -}}
+      why: |
+        Changing options needs no mkfs and no new partition, just the line in /etc/fstab
+        and a remount. If the directory is empty, the file system is not mounted: is the
+        first field of the line still what `lsblk -f` shows?
+    - name: /srv/@off@ is not mounted
+      run: |
+        s=$(findmnt -n -o SOURCE /srv/@off@ | tail -1); [ -z "$s" ] || fail "$s is mounted there"
+        s=$(findmnt -n -o TARGET -S /dev/disk/by-partlabel/@off@ | tail -1); [ -z "$s" ] || fail "it is now mounted at $s"
+      why: |
+        umount works until the next boot, when everything in /etc/fstab is mounted again.
+        So the line must go, or be marked so that it is skipped at boot. If umount says
+        "target is busy", `lsof +D` or `fuser -vm` shows who is in there: often your own
+        shell.
+    - name: the file system that was at /srv/@off@ still has its data
+      run: |
+        dev=$(readlink -e /dev/disk/by-partlabel/@off@) || fail "its partition is gone"
+        debugfs -R 'cat /data.txt' $dev 2>/dev/null | grep -qx '@off@ @NONCE@' || fail "the data on $dev is gone"
+      why: |
+        Not mounted is not the same as deleted: the file system stays on its partition and
+        can be mounted again by hand. `lsblk -f` shows it, without a mount point.
+  hints:
+    - "Both halves are about /etc/fstab: the fourth field of one line, and the existence of the other."
+    - "{{if eq .ask \"described\"}}Read \"Filesystem-independent mount options\" in man 8 mount. The options you need are @o1@ and @o2@. {{end}}After the edit: systemctl daemon-reload, mount -o remount /srv/@dir@, umount /srv/@off@."
+  solve:
+    node1: |
+      sed -i -e '\| /srv/@dir@ |s/defaults/@o1@,@o2@/' -e '\| /srv/@off@ |d' /etc/fstab
+      systemctl daemon-reload
+      mount -o remount /srv/@dir@
+      umount /srv/@off@
+  explain: |
+    The fourth field becomes @o1@,@o2@ (or defaults,@o1@,@o2@), and the line for
+    /srv/@off@ is deleted, commented out or given noauto. `mount -o remount DIR`
+    takes the options from fstab, so it also tests the line. noexec: programs
+    cannot be started from there. nosuid: set-user-ID bits are ignored.
+    nodev: device files are ignored. ro: read-only. They are common on file
+    systems that hold only data.
+  also:
+    - name: options added to defaults, unmounted and mounted again; noauto for the other
+      do:
+        node1: |
+          sed -i -e '\| /srv/@dir@ |s/defaults/defaults,@o2@,@o1@/' -e '\| /srv/@off@ |s/defaults/noauto/' /etc/fstab
+          umount /srv/@dir@ /srv/@off@
+          systemctl daemon-reload; mount -a
+  mistakes:
+    - name: remounted and unmounted by hand, fstab untouched
+      do:
+        node1: |
+          mount -o remount,@o1@,@o2@ /srv/@dir@; umount /srv/@off@
+      fails: ["/srv/@dir@ is mounted", "/srv/@off@ is not mounted"]
+    - name: one of the two options, and the other file system wiped
+      do:
+        node1: |
+          sed -i -e '\| /srv/@dir@ |s/defaults/@o1@/' -e '\| /srv/@off@ |d' /etc/fstab
+          umount /srv/@off@; wipefs -a /dev/disk/by-partlabel/@off@
+          mkfs.ext4 -F /dev/disk/by-partlabel/@off@
+      fails: ["/srv/@dir@ is mounted", still has its data]
+
+- id: fs-fstab-repair
+  domain: fs
+  title: A file system is missing after the reboot
+  minutes: 6
+  watch: [filesystems]
+  vars:
+    dir: {pool: dir}
+    lab: {pool: word}
+    fs: [xfs, ext4]
+    other: {text: "{{if eq .fs \"xfs\"}}ext4{{else}}xfs{{end}}"}
+    fault: [uuid, type, point, option, noauto]
+  text: |
+    node1 was rebooted. It started normally, but /srv/@dir@ is empty. The file
+    system that belongs there is on a partition of /dev/vdb and has the label
+    "@lab@".
+
+    Find out why and repair it, so that it is mounted at /srv/@dir@,
+    read-write, now and after every reboot. The data on it must survive.
+  setup:
+    node1: |
+      [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
+      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{print int(s)+1}')
+      parted -s /dev/vdb mkpart p-@dir@ ${start}MiB $((start + 400))MiB
+      udevadm settle
+      part=$(readlink -f /dev/disk/by-partlabel/p-@dir@)
+      mkfs -t @fs@ -L @lab@ $part >/dev/null 2>&1
+      d=$(mktemp -d); mount $part $d; echo "found again @NONCE@" > $d/data.txt; umount $d; rmdir $d
+      udevadm trigger --settle /dev/vdb
+      uuid=$(blkid -p -o value -s UUID $part)
+      mkdir -p /srv/@dir@
+      {{if eq .fault "uuid" -}}
+      c=${uuid:7:1}; [ $c = 3 ] && n=8 || n=3
+      echo "UUID=${uuid:0:7}$n${uuid:8} /srv/@dir@ @fs@ defaults,nofail 0 0" >> /etc/fstab
+      {{else if eq .fault "type" -}}
+      echo "UUID=$uuid /srv/@dir@ @other@ defaults,nofail 0 0" >> /etc/fstab
+      {{else if eq .fault "point" -}}
+      echo "UUID=$uuid /src/@dir@ @fs@ defaults,nofail 0 0" >> /etc/fstab
+      mkdir -p /src/@dir@; mount $part /src/@dir@
+      {{else if eq .fault "option" -}}
+      echo "UUID=$uuid /srv/@dir@ @fs@ defaults,nofail,noatme 0 0" >> /etc/fstab
+      {{else -}}
+      echo "UUID=$uuid /srv/@dir@ @fs@ noauto,nofail 0 0" >> /etc/fstab
+      {{end -}}
+      systemctl daemon-reload
+      {{if or (eq .fault "type") (eq .fault "option")}}systemctl --no-block start srv-@dir@.mount{{end}}
+  checks:
+    - name: the file system "@lab@" is mounted at /srv/@dir@
+      run: |
+        s=$(findmnt -n -o SOURCE /srv/@dir@ | tail -1); [ -n "$s" ] || fail "nothing is mounted at /srv/@dir@"
+        [ "$(blkid -p -o value -s LABEL "$s")" = @lab@ ] || fail "$s is mounted there"
+      why: |
+        What is mounted at boot comes from /etc/fstab, so compare that line, field by
+        field, with what `lsblk -f` says about the partition: identity, mount point,
+        type, options. Because of nofail the boot goes on without a word; the error is in
+        `systemctl --failed` and `journalctl -b | grep -i mount`. If it is right before
+        the reboot only, you mounted it but the line is still wrong.
+    - name: files can be written there
+      run: |
+        o=$(findmnt -n -o OPTIONS /srv/@dir@ | tail -1); [ -n "$o" ] || fail "nothing is mounted at /srv/@dir@"
+        touch /srv/@dir@/.lab-write 2>/dev/null || fail "/srv/@dir@ cannot be written to; it is mounted with $o"
+        rm -f /srv/@dir@/.lab-write
+      why: |
+        Mounted is not yet usable: with one word in the options the whole file system is
+        read-only, even for root. `findmnt -o OPTIONS /srv/@dir@` shows what is in
+        effect, and it comes from the fourth field of the line in /etc/fstab. What is in
+        defaults, and what each word does, is in `man 8 mount`.
+    - name: its data is still there
+      run: |
+        grep -qx 'found again @NONCE@' /srv/@dir@/data.txt 2>/dev/null || fail "/srv/@dir@/data.txt is not there"
+      why: |
+        A file system that is not mounted is not broken: do not format it. Look at the
+        content first by mounting it by hand on an empty directory. `lsblk -f` shows
+        type, label and UUID without touching anything.
+  hints:
+    - "Two views to compare: the line for this file system in /etc/fstab, and the partition in lsblk -f."
+    - "`findmnt --verify` checks every line of /etc/fstab and names what does not fit. `mount /srv/@dir@` uses the line and prints the error, which mount -a hides for a missing device with nofail."
+    - "{{if eq .fault \"uuid\"}}The UUID in the line is not the one of the partition.{{else if eq .fault \"type\"}}The third field is not the type of the file system.{{else if eq .fault \"point\"}}The second field is not the directory in the task: look at what is mounted where.{{else if eq .fault \"option\"}}One of the mount options does not exist.{{else}}One of the options keeps it from being mounted at boot.{{end}}"
+  solve:
+    node1: |
+      {{if eq .fault "uuid" -}}
+      uuid=$(blkid -o value -s UUID "$(blkid -L @lab@)")
+      sed -i "s|^UUID=[^ ]* /srv/@dir@ |UUID=$uuid /srv/@dir@ |" /etc/fstab
+      {{else if eq .fault "type" -}}
+      sed -i 's| /srv/@dir@ @other@ | /srv/@dir@ @fs@ |' /etc/fstab
+      {{else if eq .fault "point" -}}
+      umount /src/@dir@
+      sed -i 's| /src/@dir@ | /srv/@dir@ |' /etc/fstab
+      {{else if eq .fault "option" -}}
+      sed -i '\| /srv/@dir@ |s/noatme/noatime/' /etc/fstab
+      {{else -}}
+      sed -i '\| /srv/@dir@ |s/noauto,nofail/defaults,nofail/' /etc/fstab
+      {{end -}}
+      systemctl daemon-reload
+      mount /srv/@dir@
+  explain: |
+    {{if eq .fault "uuid" -}}
+    One character of the UUID was wrong. Copy a UUID, never type it:
+    `blkid -o value -s UUID DEVICE >> /etc/fstab`, then edit the line.
+    {{else if eq .fault "type" -}}
+    The third field said @other@, the file system is @fs@. mount then reports a
+    wrong fs type or bad superblock, although nothing is damaged.
+    {{else if eq .fault "point" -}}
+    The line mounted it at /src/@dir@ instead of /srv/@dir@. systemd creates a
+    missing mount point, so nothing complained. `findmnt` shows where a file
+    system really is.
+    {{else if eq .fault "option" -}}
+    "noatme" is not a mount option (noatime is). One unknown option is enough
+    for the mount to be refused; the kernel log names it (`dmesg | tail`).
+    {{else -}}
+    noauto means: do not mount this at boot or with mount -a. It was only
+    mounted when somebody asked for it.
+    {{end -}}
+    With nofail a mount that fails does not stop the boot, which is good for a
+    data disk but also hides the error. After any edit of fstab: systemctl
+    daemon-reload, findmnt --verify, mount -a, findmnt DIR.
+  also:
+    - name: the line replaced by a new one, by label
+      do:
+        node1: |
+          sed -i '\| /sr[vc]/@dir@ |d' /etc/fstab
+          umount /src/@dir@ 2>/dev/null || true
+          printf 'LABEL=@lab@\t/srv/@dir@\t@fs@\tdefaults\t0 0\n' >> /etc/fstab
+          systemctl daemon-reload; mount -a
+  mistakes:
+    - name: mounted by hand, the line left as it is
+      do:
+        node1: |
+          umount /src/@dir@ 2>/dev/null
+          mount -t @fs@ LABEL=@lab@ /srv/@dir@
+      fails: [is mounted at]
+    - name: the entry works, but read-only
+      do:
+        node1: |
+          umount /src/@dir@ 2>/dev/null; sed -i '\| /sr[vc]/@dir@ |d' /etc/fstab
+          echo "LABEL=@lab@ /srv/@dir@ @fs@ ro,nofail 0 0" >> /etc/fstab
+          systemctl daemon-reload; mount -a
+      fails: [files can be written]
+    - name: formatted again
+      do:
+        node1: |
+          part=$(blkid -L @lab@); umount $part
+          mkfs.@fs@ {{if eq .fs "xfs"}}-f{{else}}-F{{end}} -L @lab@ $part
+          sed -i '\| /sr[vc]/@dir@ |d' /etc/fstab
+          echo "LABEL=@lab@ /srv/@dir@ @fs@ defaults 0 0" >> /etc/fstab; mount -a
+      fails: [its data is still there]
 
 - id: fs-perms-diagnose
   domain: fs
   title: Diagnose a permission problem
   minutes: 6
   reboot: false
+  vars:
+    fault: [enter, dirgroup, member, owner]
+    u1: {pool: user}
+    u2: {pool: user}
+    group: {pool: group}
+    dir: {pool: dir}
+    sub: {pool: word}
+    file: {text: "/srv/@dir@/@sub@/notes.txt"}
   text: |
-    On node1, dana is a member of the group "project" and should be able to
-    read /srv/project/plan/notes.txt. She gets "Permission denied".
+    On node1, @u1@ should be able to read @file@
+    as a member of the group "@group@", but gets "Permission denied".
 
-    Find every cause and fix it. Rules: mallory, who is not in the group, must
-    still be unable to read the file; nothing under /srv/project may become
-    accessible to "others"; and the owner of every file and directory stays
-    root.
+    Find every cause and fix it. Rules:
+      - every member of @group@ can read the file; @u2@, who is not in the
+        group, cannot
+      - nothing under /srv/@dir@ is accessible to "others"
+      - root is the owner of /srv/@dir@ and everything in it
+      - no ACLs
   setup:
     node1: |
-      getent group project >/dev/null || groupadd project
-      id dana >/dev/null 2>&1 || useradd -G project dana
-      id mallory >/dev/null 2>&1 || useradd mallory
-      rm -rf /srv/project
-      mkdir -p /srv/project/plan
-      echo "the plan @NONCE@" > /srv/project/plan/notes.txt
-      chown root:project /srv/project /srv/project/plan
-      chown root:root /srv/project/plan/notes.txt
-      chmod 750 /srv/project
-      chmod 740 /srv/project/plan
-      chmod 640 /srv/project/plan/notes.txt
+      getent group @group@ >/dev/null || groupadd @group@
+      id @u1@ >/dev/null 2>&1 || useradd {{if ne .fault "member"}}-G @group@ {{end}}@u1@
+      id @u2@ >/dev/null 2>&1 || useradd @u2@
+      rm -rf /srv/@dir@
+      mkdir -p /srv/@dir@/@sub@
+      echo "the plan @NONCE@" > @file@
+      chown -R root:@group@ /srv/@dir@
+      chmod 750 /srv/@dir@ /srv/@dir@/@sub@
+      chmod 640 @file@
+      {{if eq .fault "enter" -}}
+      chmod 740 /srv/@dir@/@sub@
+      chgrp root @file@
+      {{else if eq .fault "dirgroup" -}}
+      chgrp root /srv/@dir@
+      chmod 600 @file@
+      {{else if eq .fault "member" -}}
+      chmod 700 /srv/@dir@/@sub@
+      {{else -}}
+      chown @u1@ @file@
+      chmod 040 @file@
+      chmod 640 /srv/@dir@
+      {{end -}}
   checks:
-    - name: dana can read the file
+    - name: "@u1@ can read the file"
       run: |
-        runuser -u dana -- cat /srv/project/plan/notes.txt 2>&1 | grep -q 'the plan @NONCE@' || fail "dana: $(runuser -u dana -- cat /srv/project/plan/notes.txt 2>&1 | tail -1)"
-    - name: mallory cannot
+        runuser -u @u1@ -- cat @file@ 2>&1 | grep -q 'the plan @NONCE@' || fail "@u1@: $(runuser -u @u1@ -- cat @file@ 2>&1 | tail -1)"
+      why: |
+        Every directory on the way needs x for this user, and the file itself r. The
+        kernel looks at one class only: the owner's bits if you are the owner, else the
+        group's if you are in the group, else the others'. `namei -l @file@`
+        shows all of it at a glance; `id @u1@` the groups.
+    - name: "@u1@ can do so as a member of @group@, and so can other members"
       run: |
-        ! runuser -u mallory -- cat /srv/project/plan/notes.txt >/dev/null 2>&1 || fail "mallory can read the file"
+        id -nG @u1@ | tr ' ' '\n' | grep -qx @group@ || fail "@u1@'s groups: $(id -nG @u1@)"
+        ! id -nG @u1@ | tr ' ' '\n' | grep -Eqx 'root|wheel' || fail "@u1@ was added to a group with far more rights: $(id -nG @u1@)"
+        setpriv --reuid 65534 --regid 65534 --groups "$(getent group @group@ | cut -d: -f3)" cat @file@ 2>&1 | grep -q 'the plan @NONCE@' || fail "another member of @group@ still cannot read the file"
+      why: |
+        The way in is the group: who should have access is a member, and directories
+        and file belong to that group with the right bits. Making the file the user's own
+        or adding them to a powerful group helps one person and breaks the rule. Compare
+        `getent group @group@` with the group column of `namei -l`.
+    - name: "@u2@ cannot"
+      run: |
+        ! runuser -u @u2@ -- cat @file@ >/dev/null 2>&1 || fail "@u2@ can read the file ($(id @u2@))"
+      why: |
+        If someone outside the group can read it, the bits for "others" are too generous
+        somewhere, or that user is in the group. `namei -l` shows the last three bits
+        of every directory on the path and of the file.
     - name: nothing is open to others
       run: |
-        for p in /srv/project /srv/project/plan /srv/project/plan/notes.txt; do
-          m=$(stat -c %a $p); (( (8#$m & 8#007) == 0 )) || fail "$p has mode $m"
-        done
-    - name: everything is still owned by root
+        find /srv/@dir@ -perm /007 | grep -q . && fail "open to others: $(find /srv/@dir@ -perm /007 -printf '%p (%m) ')"
+        exit 0
+      why: |
+        The last digit of the mode is for everybody else and should be 0 here. chmod 755
+        or a+rx opens it. `find /srv/@dir@ -ls` lists every mode below the directory.
+    - name: everything is owned by root
       run: |
-        for p in /srv/project /srv/project/plan /srv/project/plan/notes.txt; do
-          [ "$(stat -c %U $p)" = root ] || fail "$p is owned by $(stat -c %U $p)"
+        for p in /srv/@dir@ /srv/@dir@/@sub@ @file@; do
+          [ "$(stat -c %U $p 2>/dev/null)" = root ] || fail "$p is owned by $(stat -c %U $p 2>&1)"
         done
-    - name: dana is still only a member of project (no shortcuts)
+      why: |
+        The owner can change the mode at will, so ownership is more than access. And the
+        owner is judged by the owner's bits only, even if the group could do more.
+        `stat -c '%U %G %a %n' FILE` prints owner, group and mode.
+    - name: no ACLs are used
       run: |
-        ! id -nG dana | tr ' ' '\n' | grep -Eqx 'root|wheel' || fail "dana was added to $(id -nG dana)"
+        a=$(ls -ld /srv/@dir@ /srv/@dir@/@sub@ @file@ | awk 'substr($1,11,1)=="+"{print $NF}'); [ -z "$a" ] || fail "with an ACL: "$a
+      why: |
+        A plus sign after the mode in `ls -l` marks an access control list. The usual
+        owner, group and others are enough here, and easier to understand for whoever
+        comes next. `man setfacl` tells how to remove one.
   hints:
-    - "namei -l /srv/project/plan/notes.txt prints owner, group and mode of every component of the path in one go."
-    - "To reach a file you need x on every directory above it. Then the file itself must give you r through owner, group or other."
-    - "There are two problems: one directory lacks a group permission, and the file belongs to the wrong group."
+    - "namei -l @file@ prints owner, group and mode of every component of the path in one go. id @u1@ shows the groups."
+    - "To reach a file you need x on every directory above it. Then the file itself must give you r through owner, group or other: the first of the three that fits you counts."
+    - "{{if eq .fault \"enter\"}}There are two problems: one directory lacks a group permission, and the file belongs to the wrong group.{{else if eq .fault \"dirgroup\"}}There are two problems: one directory belongs to the wrong group, and the file lacks a group permission.{{else if eq .fault \"member\"}}There are two problems: one directory gives the group nothing, and @u1@ is not in the group.{{else}}There are two problems: one directory cannot be entered by the group, and the file has the wrong owner.{{end}}"
   solve:
     node1: |
-      chmod g+x /srv/project/plan
-      chgrp project /srv/project/plan/notes.txt
+      {{if eq .fault "enter" -}}
+      chmod g+x /srv/@dir@/@sub@
+      chgrp @group@ @file@
+      {{else if eq .fault "dirgroup" -}}
+      chgrp @group@ /srv/@dir@
+      chmod g+r @file@
+      {{else if eq .fault "member" -}}
+      usermod -aG @group@ @u1@
+      chmod g+rx /srv/@dir@/@sub@
+      {{else -}}
+      chown root @file@
+      chmod g+x /srv/@dir@
+      {{end -}}
   explain: |
-    plan was rwxr----- : the group could list names (r) but not enter (x), so
-    nothing inside was reachable. And notes.txt was root:root, so dana fell
-    under "others", who have no access. Test as the user:
-    `sudo -u dana cat FILE` or `su - dana`. `id dana` shows group
-    membership; a user added to a group must log in again before it counts.
+    {{if eq .fault "enter" -}}
+    @sub@ was rwxr----- : the group could list names (r) but not enter (x), so
+    nothing inside was reachable. And notes.txt was root:root, so @u1@ fell
+    under "others", who have no access.
+    {{else if eq .fault "dirgroup" -}}
+    /srv/@dir@ was root:root 750, so the members of @group@ were "others" there
+    and stopped at the first directory. And notes.txt was 600: right group, no
+    r for it.
+    {{else if eq .fault "member" -}}
+    @u1@ was not in @group@ at all, and @sub@ was rwx------ , closed even to
+    members. Always check the user (id) as well as the files.
+    {{else -}}
+    /srv/@dir@ was rw-r----- : without x nobody but root gets in. And notes.txt
+    belonged to @u1@ with mode ---r----- : the owner is judged by the owner's
+    bits, which were empty, although the group had r.
+    {{end -}}
+    Test as the user: `sudo -u @u1@ cat FILE` or `su - @u1@`. A user added to a
+    group must log in again before it counts.
+  also:
+    - name: everything set at once, whatever the fault
+      do:
+        node1: |
+          gpasswd -a @u1@ @group@
+          chown -R root:@group@ /srv/@dir@
+          chmod -R u=rwX,g=rX,o= /srv/@dir@
+  mistakes:
+    - name: opened to everybody
+      do:
+        node1: |
+          chmod -R a+rX /srv/@dir@
+      fails: ["@u2@ cannot", nothing is open to others]
+    - name: given to the user instead of the group
+      do:
+        node1: |
+          chown -R @u1@: /srv/@dir@; chmod -R u+rwX,o= /srv/@dir@
+      fails: [and so can other members, owned by root]

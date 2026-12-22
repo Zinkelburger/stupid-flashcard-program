@@ -3,6 +3,8 @@ package main
 import (
 	"embed"
 	"fmt"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -19,29 +21,45 @@ type Check struct {
 	Name        string `yaml:"name"`
 	Run         string `yaml:"run"`
 	AfterReboot bool   `yaml:"after_reboot"` // only meaningful once the node has rebooted
+	When        string `yaml:"when"`         // only graded for these values, e.g. "mode=uuid|label"
+	Why         string `yaml:"why"`          // coaching for whoever fails it: the concept, and where to look
+}
+
+// Attempt is a way of doing the task, for the selftest.
+type Attempt struct {
+	Name  string            `yaml:"name"`
+	When  string            `yaml:"when"`
+	Do    map[string]string `yaml:"do"`    // commands, per node
+	Fails []string          `yaml:"fails"` // for a mistake: checks (part of the name) that must catch it
+	Down  bool              `yaml:"down"`  // for a mistake: the node does not boot after it
 }
 
 // Task is one hands-on exercise.
 type Task struct {
-	ID      string            `yaml:"id"`
-	Domain  string            `yaml:"domain"`
-	Title   string            `yaml:"title"`
-	Minutes int               `yaml:"minutes"`
-	Nodes   []string          `yaml:"nodes"`  // nodes returned to a clean state before the task
-	Reboot  *bool             `yaml:"reboot"` // reboot before grading (default true)
-	Exam    *bool             `yaml:"exam"`   // may appear in a mock exam (default true)
-	Uses    []string          `yaml:"uses"`   // resources; two exam tasks may not share one
-	Console bool              `yaml:"console"`
-	Late    bool              `yaml:"late"` // in an exam, set up after the tasks that install packages
-	Manual  bool              `yaml:"manual"` // selftest cannot solve it over ssh
-	Text    string            `yaml:"text"`
-	Setup   map[string]string `yaml:"setup"`
-	Checks  []Check           `yaml:"checks"`
-	Hints   []string          `yaml:"hints"`
-	Solve   map[string]string `yaml:"solve"`   // working commands, per node
-	Explain string            `yaml:"explain"` // why, gotchas, where to look it up
-	Extra   bool              `yaml:"extra"`   // beyond the published objectives
-	Watch   []string          `yaml:"watch"`   // review videos that cover this (keys of videos)
+	ID       string            `yaml:"id"`
+	Domain   string            `yaml:"domain"`
+	Title    string            `yaml:"title"`
+	Minutes  int               `yaml:"minutes"`
+	Nodes    []string          `yaml:"nodes"`     // nodes returned to a clean state before the task
+	Reboot   *bool             `yaml:"reboot"`    // reboot before grading (default true)
+	Exam     *bool             `yaml:"exam"`      // may appear in a mock exam (default true)
+	ExamWhen string            `yaml:"exam_when"` // only these values may appear in a mock exam
+	Uses     []string          `yaml:"uses"`      // resources; two exam tasks may not share one
+	Console  bool              `yaml:"console"`
+	Late     bool              `yaml:"late"`   // in an exam, set up after the tasks that install packages
+	Manual   bool              `yaml:"manual"` // selftest cannot solve it over ssh
+	Vars     VarList           `yaml:"vars"`   // values that change with every attempt
+	Text     string            `yaml:"text"`
+	Setup    map[string]string `yaml:"setup"`
+	Checks   []Check           `yaml:"checks"`
+	Hints    []string          `yaml:"hints"`
+	Solve    map[string]string `yaml:"solve"`   // working commands, per node
+	Explain  string            `yaml:"explain"` // why, gotchas, where to look it up
+	Extra    bool              `yaml:"extra"`   // beyond the published objectives
+	Watch    []string          `yaml:"watch"`   // review videos that cover this (keys of videos)
+
+	Also     []Attempt `yaml:"also"`     // other correct ways: the selftest proves the checks accept them
+	Mistakes []Attempt `yaml:"mistakes"` // common mistakes: the selftest proves the checks catch them
 }
 
 func (t *Task) NeedsReboot() bool { return t.Reboot == nil || *t.Reboot }
@@ -128,6 +146,9 @@ func loadTasks() []*Task {
 		names = append(names, e.Name())
 	}
 	sort.Strings(names)
+	if len(pools) == 0 { // also tells Go to initialise pools before the tasks
+		die("no name pools")
+	}
 	seen := map[string]bool{}
 	var out []*Task
 	for _, name := range names {
@@ -154,6 +175,9 @@ func (t *Task) validate() error {
 	if t.ID == "" || t.Title == "" || strings.TrimSpace(t.Text) == "" {
 		return fmt.Errorf("task %q needs id, title and text", t.ID)
 	}
+	if strings.Contains(t.Title, "@") || strings.Contains(t.Title, "{{") {
+		return fmt.Errorf("task %s: the title must not depend on vars", t.ID)
+	}
 	if _, ok := domainNames[t.Domain]; !ok {
 		return fmt.Errorf("task %s: unknown domain %q", t.ID, t.Domain)
 	}
@@ -166,7 +190,10 @@ func (t *Task) validate() error {
 	if len(t.Checks) == 0 {
 		return fmt.Errorf("task %s has no checks", t.ID)
 	}
-	okNode := func(n string) bool { _, ok := nodeByName(n); return ok }
+	okNode := func(n string) bool { // or a variable that holds one
+		_, ok := nodeByName(n)
+		return ok || placeholder.MatchString(n)
+	}
 	for i := range t.Checks {
 		c := &t.Checks[i]
 		if c.Node == "" {
@@ -176,7 +203,19 @@ func (t *Task) validate() error {
 			return fmt.Errorf("task %s: check %d is incomplete", t.ID, i+1)
 		}
 	}
-	for _, m := range []map[string]string{t.Setup, t.Solve} {
+	scripts := []map[string]string{t.Setup, t.Solve}
+	for _, a := range append(append([]Attempt{}, t.Also...), t.Mistakes...) {
+		if a.Name == "" || len(a.Do) == 0 {
+			return fmt.Errorf("task %s: every entry of also and mistakes needs name and do", t.ID)
+		}
+		scripts = append(scripts, a.Do)
+	}
+	for _, a := range t.Mistakes {
+		if len(a.Fails) == 0 {
+			return fmt.Errorf("task %s: mistake %q does not say which checks it fails", t.ID, a.Name)
+		}
+	}
+	for _, m := range scripts {
 		for n := range m {
 			if !okNode(n) {
 				return fmt.Errorf("task %s: unknown node %q", t.ID, n)
@@ -215,11 +254,6 @@ func taskByID(id string) *Task {
 	return match
 }
 
-// fill replaces the per-attempt placeholders in a script or text.
-func fill(s, nonce string) string {
-	return strings.ReplaceAll(s, "@NONCE@", nonce)
-}
-
 // CheckResult is the outcome of one check.
 type CheckResult struct {
 	Node    string `json:"node"`
@@ -227,35 +261,65 @@ type CheckResult struct {
 	Pass    bool   `json:"pass"`
 	Skipped bool   `json:"skipped,omitempty"`
 	Detail  string `json:"detail,omitempty"`
+	Why     string `json:"why,omitempty"`
+	Lost    bool   `json:"lost,omitempty"` // it passed before the reboot
+	Down    bool   `json:"down,omitempty"` // the node did not come back
 }
 
 // runChecks grades the task. With final false the node has not rebooted, so
 // checks that only make sense after a reboot are skipped. down lists nodes
 // that failed to come back: everything on them fails.
-func runChecks(t *Task, nonce string, final bool, down map[string]string) []CheckResult {
-	var out []CheckResult
-	for _, c := range t.Checks {
-		r := CheckResult{Node: c.Node, Name: c.Name}
-		switch {
-		case down[c.Node] != "":
-			r.Detail = down[c.Node]
-		case c.AfterReboot && !final:
-			r.Skipped = true
-		default:
-			res, code, err := runOn(mustNode(c.Node), fill(c.Run, nonce), 90*time.Second)
+func runChecks(t *Task, final bool, down map[string]string) []CheckResult {
+	out := make([]CheckResult, len(t.Checks))
+	for i := 0; i < len(t.Checks); {
+		// Neighbouring checks on the same node share one connection.
+		node := t.Checks[i].Node
+		var batch []int
+		for ; i < len(t.Checks) && t.Checks[i].Node == node; i++ {
+			c := t.Checks[i]
+			out[i] = CheckResult{Node: c.Node, Name: c.Name, Why: strings.TrimSpace(c.Why)}
 			switch {
-			case err != nil:
-				r.Detail = err.Error()
-			case code == 0:
-				r.Pass = true
+			case down[node] != "":
+				out[i].Detail, out[i].Down = down[node], true
+			case c.AfterReboot && !final:
+				out[i].Skipped = true
 			default:
-				r.Detail = lastLines(res, 6)
+				batch = append(batch, i)
 			}
 		}
-		out = append(out, r)
+		if len(batch) == 0 {
+			continue
+		}
+		var scripts []string
+		for _, k := range batch {
+			scripts = append(scripts, t.Checks[k].Run)
+		}
+		results, err := runBatch(mustNode(node), scripts, checkTimeout)
+		for n, k := range batch {
+			r := &out[k]
+			switch {
+			case n >= len(results):
+				r.Detail = "could not be checked"
+				if err != nil {
+					r.Detail = err.Error()
+				}
+			case results[n].code == 0:
+				r.Pass = true
+			case results[n].code == 124 && results[n].out == "":
+				r.Detail = fmt.Sprintf("no answer within %s", checkTimeout)
+			default:
+				r.Detail = lastLines(shellPrefix.ReplaceAllString(results[n].out, ""), 6)
+			}
+		}
 	}
 	return out
 }
+
+// shellPrefix is noise from the check's own shell in front of a message that
+// is useful ("bash: line 27: /root/x: No such file or directory").
+var shellPrefix = regexp.MustCompile(`(?m)^bash: line \d+: `)
+
+const checkTimeout = 90 * time.Second
 
 func lastLines(s string, n int) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
@@ -275,7 +339,7 @@ func allPass(rs []CheckResult) bool {
 }
 
 func printResults(rs []CheckResult, showNode bool) {
-	for _, r := range rs {
+	for _, r := range printDown(rs) {
 		label := r.Name
 		if showNode {
 			label = r.Node + ": " + r.Name
@@ -290,6 +354,94 @@ func printResults(rs []CheckResult, showNode bool) {
 			if r.Detail != "" {
 				fmt.Println(dim(indent(r.Detail, "      ")))
 			}
+			if r.Lost {
+				fmt.Println(yellow("      It was right before the reboot: you changed the running system, not what it reads at boot."))
+			}
 		}
+	}
+}
+
+// markLost notes which checks passed before the reboot and fail after it:
+// the change was made, but not permanently.
+func markLost(before, after []CheckResult) {
+	for i := range after {
+		if i < len(before) && before[i].Pass && !after[i].Pass {
+			after[i].Lost = true
+		}
+	}
+}
+
+func failures(rs []CheckResult) (out []CheckResult) {
+	for _, r := range rs {
+		if !r.Pass && !r.Skipped {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// printDown says once, not under every check, that a node did not come back.
+// It returns the results that are still worth printing.
+func printDown(rs []CheckResult) []CheckResult {
+	var rest []CheckResult
+	names := map[string][]string{}
+	detail := map[string]string{}
+	for _, r := range rs {
+		if !r.Down {
+			rest = append(rest, r)
+			continue
+		}
+		names[r.Node] = append(names[r.Node], r.Name)
+		detail[r.Node] = r.Detail
+	}
+	for _, n := range allNodes {
+		if len(names[n.Name]) == 0 {
+			continue
+		}
+		fmt.Printf("%s %s\n", red("✗"), bold(detail[n.Name]))
+		if !strings.Contains(detail[n.Name], "powered off") {
+			fmt.Println("  Something it needs in order to start is wrong. Its console says what it waited for,")
+			fmt.Println("  and repairing it there is part of the exam.")
+		}
+		fmt.Println(dim("  Not checked because of that: " + strings.Join(names[n.Name], "; ")))
+		fmt.Println()
+	}
+	return rest
+}
+
+func anyDown(rs []CheckResult) bool {
+	return slices.ContainsFunc(rs, func(r CheckResult) bool { return r.Down })
+}
+
+// printReport lists what is right and explains what is not.
+func printReport(rs []CheckResult, showNode bool) {
+	var right []CheckResult
+	for _, r := range rs {
+		if r.Pass {
+			right = append(right, r)
+		}
+	}
+	if len(right) > 0 {
+		printResults(right, showNode)
+		fmt.Println()
+	}
+	printWhy(rs)
+}
+
+// printWhy coaches on the failed checks: what each one is about and where to
+// look, without the commands that fix it.
+func printWhy(rs []CheckResult) {
+	for _, r := range printDown(failures(rs)) {
+		fmt.Printf("%s %s\n", red("✗"), bold(r.Name))
+		if r.Detail != "" {
+			fmt.Println(dim(indent(r.Detail, "    ")))
+		}
+		if r.Lost {
+			fmt.Println(yellow("    It was right before the reboot: you changed the running system, not what it reads at boot."))
+		}
+		if r.Why != "" {
+			fmt.Println(indent(r.Why, "  "))
+		}
+		fmt.Println()
 	}
 }

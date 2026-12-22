@@ -6,72 +6,234 @@
   minutes: 10
   watch: [scripts1]
   reboot: false
+  vars:
+    kind: [user, group, swap]
+    verb: [show, lookup, about]
+    wa: {pool: word}
+    wb: {pool: word}
+    name: {text: '{{if eq .kind "swap"}}other-@wa@{{else}}@verb@@kind@{{end}}'}
+    u: {pool: user}
+    m: {pool: user}
+    uid: {int: [2000, 2900], unique: id}
+    g: {pool: group}
+    gid: {int: [5000, 5900], unique: id}
+    uf:
+      rows:
+        - {ushow: "NAME uid=UID shell=SHELL", uprint: "$1 uid=$uid shell=$shell", uex: "root uid=0 shell=/bin/bash"}
+        - {ushow: "UID NAME HOME", uprint: "$uid $1 $home", uex: "0 root /root"}
+        - {ushow: "NAME: SHELL (UID)", uprint: "$1: $shell ($uid)", uex: "root: /bin/bash (0)"}
+    gf:
+      rows:
+        - {gshow: "NAME gid=GID members=MEMBERS", gprint: "$1 gid=$gid members=$members"}
+        - {gshow: "GID NAME MEMBERS", gprint: "$gid $1 $members"}
+        - {gshow: "NAME (GID): MEMBERS", gprint: "$1 ($gid): $members"}
+    nf:
+      rows:
+        - {nshow: "no such @kind@: NAME", nprint: "no such @kind@: $1"}
+        - {nshow: "NAME: not found", nprint: "$1: not found"}
+        - {nshow: "NAME does not exist", nprint: "$1 does not exist"}
+    nto: [output, error]
+    nrc: [1, 3, 4, 6]
+    urc: [2, 5, 7, 64]
   text: |
-    On node1, write the script /usr/local/bin/userinfo (executable):
+    On node1, write the script /usr/local/bin/@name@ (executable):
 
-    - Called with a user name that exists, it prints one line
-          NAME uid=UID shell=SHELL
-      for example "root uid=0 shell=/bin/bash", and exits with status 0.
-    - Called with a name that does not exist, it prints
-          no such user: NAME
-      and exits with status 1.
+    {{if eq .kind "swap"}}- Called with the argument @wa@, it prints @wb@ and exits with status 0.
+    - Called with the argument @wb@, it prints @wa@ and exits with status 0.
+    - Called with anything else, without an argument or with more than one, it
+      prints
+          Usage: @name@ @wa@|@wb@
+      to standard error and exits with status @urc@.
+    {{else}}- Called with the name of a @kind@ that exists, it prints one line
+          {{if eq .kind "user"}}@ushow@
+      for example "@uex@", and exits with status 0.
+    {{else}}@gshow@
+      and exits with status 0. MEMBERS are the members listed for the group,
+      separated by commas.
+    {{end}}- Called with a name that does not exist, it prints
+          @nshow@
+      to standard @nto@ and exits with status @nrc@.
     - Called without exactly one argument, it prints
-          Usage: userinfo USERNAME
-      to standard error and exits with status 2.
+          Usage: @name@ NAME
+      to standard error and exits with status @urc@.{{end}}
   setup:
     node1: |
-      rm -f /usr/local/bin/userinfo
-      id scriptuser >/dev/null 2>&1 || useradd -u 2345 -s /bin/sh scriptuser
+      rm -f /usr/local/bin/@name@
+      {{if ne .kind "swap"}}id @u@son >/dev/null 2>&1 || useradd -u 60123 -s /bin/bash @u@son
+      id @u@ >/dev/null 2>&1 || useradd -u @uid@ -s /bin/sh @u@
+      id @m@ >/dev/null 2>&1 || useradd @m@
+      getent group @g@2 >/dev/null || groupadd -g 60124 @g@2
+      getent group @g@ >/dev/null || groupadd -g @gid@ @g@
+      gpasswd -M @u@,@m@ @g@ >/dev/null{{end}}
   checks:
-    - name: /usr/local/bin/userinfo exists and is executable
+    - name: /usr/local/bin/@name@ exists and is executable
       run: |
-        [ -x /usr/local/bin/userinfo ] || fail "missing, or not executable"
-    - name: an existing user prints "NAME uid=UID shell=SHELL" and exits 0
+        [ -f /usr/local/bin/@name@ ] || fail "the file does not exist"
+        [ -x /usr/local/bin/@name@ ] || fail "not executable: mode $(stat -c %a /usr/local/bin/@name@)"
+        /usr/local/bin/@name@ >/dev/null 2>&1; rc=$?
+        [ $rc != 126 ] && [ $rc != 127 ] || fail "it cannot be started (status $rc): $(/usr/local/bin/@name@ 2>&1 | head -2)"
+      why: |
+        Two things make a text file a command: the execute bit (`ls -l`), and a first
+        line that names the interpreter, with no space or empty line before the #!.
+        Run it by its name, as the grader does, not with `bash FILE`: that works
+        without either.
+    - name: an existing @kind@ is printed in the right format, exit status 0
+      when: kind=user|group
       run: |
-        out=$(/usr/local/bin/userinfo scriptuser 2>/dev/null); rc=$?
-        [ "$out" = "scriptuser uid=2345 shell=/bin/sh" ] || fail "userinfo scriptuser printed: '$out'"
-        [ $rc = 0 ] || fail "exit status $rc"
-        [ "$(/usr/local/bin/userinfo root 2>/dev/null)" = "root uid=0 shell=/bin/bash" ] || fail "userinfo root printed: '$(/usr/local/bin/userinfo root 2>&1)'"
-    - name: 'an unknown user prints "no such user: NAME" and exits 1'
+        s=/usr/local/bin/@name@
+        try() {
+          {{if eq .kind "user"}}IFS=: read -r _ _ uid _ _ home shell < <(getent passwd "$1")
+          want="@uprint@"{{else}}IFS=: read -r _ _ gid members < <(getent group "$1")
+          want="@gprint@"{{end}}
+          out=$($s "$1" 2>/dev/null </dev/null); rc=$?
+          [ "$(echo "$out" | sed 's/ *$//')" = "$(echo "$want" | sed 's/ *$//')" ] || fail "@name@ $1 printed '$out', expected '$want'"
+          [ $rc = 0 ] || fail "@name@ $1: exit status $rc"
+        }
+        {{if eq .kind "user"}}try root; try @u@; try @u@son{{else}}try root; try @g@; try @g@2{{end}}
+      why: |
+        Compare your line with the format in the task character by character. More
+        than one line, or the wrong @kind@? A search for the name also finds longer
+        names that contain it. getent asks for exactly one entry, and its fields are
+        separated by colons: see {{if eq .kind "user"}}`man 5 passwd`{{else}}`man 5 group`{{end}} for what they are.
+    - name: 'an unknown @kind@ prints "@nshow@" to standard @nto@, exit status @nrc@'
+      when: kind=user|group
       run: |
-        out=$(/usr/local/bin/userinfo nobody-here 2>&1); rc=$?
-        [ "$out" = "no such user: nobody-here" ] || fail "printed: '$out'"
-        [ $rc = 1 ] || fail "exit status $rc"
-    - name: wrong argument count prints the usage on stderr and exits 2
+        s=/usr/local/bin/@name@; [ -x $s ] || fail "there is no script yet"
+        for n in nobody-here {{if eq .kind "user"}}roo{{else}}whee{{end}}; do
+          set -- $n
+          out=$($s $n 2>/dev/null </dev/null); rc=$?
+          err=$($s $n 2>&1 >/dev/null </dev/null)
+          {{if eq .nto "output"}}[ "$out" = "@nprint@" ] || fail "@name@ $n: standard output was '$out', standard error '$err'"
+          {{else}}[ "$err" = "@nprint@" ] || fail "@name@ $n: standard error was '$err', standard output '$out'"
+          [ -z "$out" ] || fail "@name@ $n: this also went to standard output: '$out'"
+          {{end}}[ $rc = @nrc@ ] || fail "@name@ $n: exit status $rc"
+        done
+      why: |
+        A command in an `if` decides by its exit status, and getent fails when there
+        is no such entry. The status of your script is the argument of `exit`, or that
+        of the last command when there is none. Look at both streams apart:
+        `@name@ x 2>/dev/null` and `@name@ x >/dev/null`, then `echo $?`.
+    - name: '@wa@ prints @wb@ and @wb@ prints @wa@, exit status 0'
+      when: kind=swap
       run: |
-        out=$(/usr/local/bin/userinfo 2>/dev/null); rc=$?
-        [ -z "$out" ] || fail "the usage went to stdout, not stderr"
-        [ $rc = 2 ] || fail "no arguments: exit status $rc"
-        err=$(/usr/local/bin/userinfo a b 2>&1 >/dev/null); rc=$?
-        [ "$err" = "Usage: userinfo USERNAME" ] || fail "two arguments: stderr was '$err'"
-        [ $rc = 2 ] || fail "two arguments: exit status $rc"
+        s=/usr/local/bin/@name@
+        out=$($s @wa@ 2>/dev/null </dev/null); rc=$?
+        [ "$out" = "@wb@" ] && [ $rc = 0 ] || fail "@name@ @wa@ printed '$out', exit status $rc"
+        out=$($s @wb@ 2>/dev/null </dev/null); rc=$?
+        [ "$out" = "@wa@" ] && [ $rc = 0 ] || fail "@name@ @wb@ printed '$out', exit status $rc"
+      why: |
+        The first argument is $1. Compare strings with = inside [ ], with a space
+        around every part, or use case, which is made for this. `bash -x SCRIPT ARG`
+        shows each test as it is run. See "Compound Commands" in `man bash`.
+    - name: 'wrong use prints the usage on standard error, exit status @urc@'
+      run: |
+        s=/usr/local/bin/@name@; [ -x $s ] || fail "there is no script yet"
+        try() {
+          out=$($s "$@" 2>/dev/null </dev/null); rc=$?
+          err=$($s "$@" 2>&1 >/dev/null </dev/null)
+          [ -z "$out" ] || fail "called with $# arguments ($*): this went to standard output: '$out'"
+          [ "$err" = "Usage: @name@ {{if eq .kind "swap"}}@wa@|@wb@{{else}}NAME{{end}}" ] || fail "called with $# arguments ($*): standard error was '$err'"
+          [ $rc = @urc@ ] || fail "called with $# arguments ($*): exit status $rc"
+        }
+        try
+        {{if eq .kind "swap"}}try @wa@ @wb@; try something{{else}}try root root{{end}}
+      why: |
+        $# is the number of arguments. Test it first, before anything uses $1.
+        echo writes to standard output; an error message has to be redirected to
+        standard error. `@name@ 2>/dev/null` must print nothing. And `exit` with the
+        number that was asked, read it once more in the task.
   hints:
     - "$# is the number of arguments, $1 the first. `exit N` sets the status. `>&2` sends an echo to standard error."
-    - "getent passwd NAME prints the passwd line and fails if the user does not exist, which makes it a good `if` condition."
-    - "The fields of a passwd line are separated by colons: cut -d: -f3 is the UID, -f7 the shell."
+    - '{{if eq .kind "swap"}}case "$1" in @wa@) echo ... ;; @wb@) echo ... ;; *) ... ;; esac{{else}}getent {{if eq .kind "user"}}passwd{{else}}group{{end}} NAME prints the line and fails if there is none, which makes it a good `if` condition.{{end}}'
+    - '{{if eq .kind "user"}}The fields of a passwd line are separated by colons: cut -d: -f3 is the UID, -f6 the home directory, -f7 the shell.{{else if eq .kind "group"}}The fields of a group line are separated by colons: cut -d: -f3 is the GID, -f4 the members.{{end}}'
   solve:
     node1: |
-      cat > /usr/local/bin/userinfo <<'EOF'
+      cat > /usr/local/bin/@name@ <<'EOF'
       #!/bin/bash
       if [ $# -ne 1 ]; then
-          echo "Usage: userinfo USERNAME" >&2
-          exit 2
+          echo "Usage: @name@ {{if eq .kind "swap"}}@wa@|@wb@{{else}}NAME{{end}}" >&2
+          exit @urc@
       fi
-      if line=$(getent passwd "$1"); then
+      {{if eq .kind "swap"}}case "$1" in
+          @wa@) echo @wb@ ;;
+          @wb@) echo @wa@ ;;
+          *)  echo "Usage: @name@ @wa@|@wb@" >&2
+              exit @urc@ ;;
+      esac
+      {{else if eq .kind "user"}}if line=$(getent passwd "$1"); then
           uid=$(echo "$line" | cut -d: -f3)
+          home=$(echo "$line" | cut -d: -f6)
           shell=$(echo "$line" | cut -d: -f7)
-          echo "$1 uid=$uid shell=$shell"
+          echo "@uprint@"
       else
-          echo "no such user: $1"
-          exit 1
+          echo "@nprint@"{{if eq .nto "error"}} >&2{{end}}
+          exit @nrc@
       fi
-      EOF
-      chmod +x /usr/local/bin/userinfo
+      {{else}}if line=$(getent group "$1"); then
+          gid=$(echo "$line" | cut -d: -f3)
+          members=$(echo "$line" | cut -d: -f4)
+          echo "@gprint@"
+      else
+          echo "@nprint@"{{if eq .nto "error"}} >&2{{end}}
+          exit @nrc@
+      fi
+      {{end}}EOF
+      chmod +x /usr/local/bin/@name@
   explain: |
     The pieces the exam wants: a #! line, the execute bit, tests with [ ],
     $1 $2 $# $@ $?, command substitution $(...), and exit codes. Test your
     script the way the grader would: run it, then `echo $?`.
     Quote "$1" so a name with odd characters cannot break the test.
+    `case` compares one value with several patterns; *) catches the rest.
+  also:
+    - name: awk on the file, [[ ]] and if/elif, plain sh
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/usr/bin/bash
+          usage() { echo "Usage: @name@ {{if eq .kind "swap"}}@wa@|@wb@{{else}}NAME{{end}}" 1>&2; exit @urc@; }
+          [[ $# == 1 ]] || usage
+          {{if eq .kind "swap"}}if [ "$1" = "@wa@" ]; then echo "@wb@"; elif [ "$1" = "@wb@" ]; then echo "@wa@"; else usage; fi
+          {{else}}if ! grep -q "^$1:" /etc/{{if eq .kind "user"}}passwd{{else}}group{{end}}; then
+            printf '%s\n' "@nprint@" >&{{if eq .nto "error"}}2{{else}}1{{end}}
+            exit @nrc@
+          fi
+          {{if eq .kind "user"}}uid=$(id -u "$1")
+          home=$(awk -F: -v n="$1" '$1==n {print $6}' /etc/passwd)
+          shell=$(awk -F: -v n="$1" '$1==n {print $7}' /etc/passwd)
+          printf '%s\n' "@uprint@"
+          {{else}}gid=$(awk -F: -v n="$1" '$1==n {print $3}' /etc/group)
+          members=$(awk -F: -v n="$1" '$1==n {print $4}' /etc/group)
+          printf '%s\n' "@gprint@"
+          {{end}}{{end}}EOF
+          chmod 755 /usr/local/bin/@name@
+  mistakes:
+    - name: a search that also finds longer names, and the usage on standard output
+      when: kind=user|group
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          if [ $# -ne 1 ]; then echo "Usage: @name@ NAME"; exit @urc@; fi
+          line=$(grep "$1" /etc/{{if eq .kind "user"}}passwd{{else}}group{{end}})
+          if [ -n "$line" ]; then
+            uid=$(echo "$line" | cut -d: -f3); gid=$uid; members=$(echo "$line" | cut -d: -f4)
+            home=$(echo "$line" | cut -d: -f6); shell=$(echo "$line" | cut -d: -f7)
+            echo "{{if eq .kind "user"}}@uprint@{{else}}@gprint@{{end}}"
+          else
+            echo "@nprint@"{{if eq .nto "error"}} >&2{{end}}; exit @nrc@
+          fi
+          EOF
+          chmod +x /usr/local/bin/@name@
+      fails: [is printed in the right format, wrong use prints the usage]
+    - name: no exit status set, and the script is not executable
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          echo "Usage: @name@ {{if eq .kind "swap"}}@wa@|@wb@{{else}}NAME{{end}}" >&2
+          EOF
+      fails: [exists and is executable, wrong use prints the usage]
 
 - id: script-loop
   domain: scripts
@@ -79,76 +241,193 @@
   minutes: 10
   watch: [scripts2]
   reboot: false
+  vars:
+    name: [mkbackups, dofiles, tidyfiles, keepfiles]
+    act: [copy, move, gzip]
+    ext: [conf, log, txt, csv]
+    suf: [bak, orig, save]
+    sub: {pool: word}
+    msg:
+      rows:
+        - {mshow: "N files done", mprint: "$n files done"}
+        - {mshow: "files processed: N", mprint: "files processed: $n"}
+        - {mshow: "Total N", mprint: "Total $n"}
+    rc: [1, 2, 3, 4]
   text: |
-    On node1, write the script /usr/local/bin/mkbackups (executable). It takes
+    On node1, write the script /usr/local/bin/@name@ (executable). It takes
     one argument, a directory:
 
-    - For every file in that directory whose name ends in .conf, it creates a
-      copy next to it with .bak added to the name (web.conf -> web.conf.bak).
-      Other files are left alone.
+    {{if eq .act "copy"}}- For every file in that directory whose name ends in .@ext@, it creates a
+      copy next to it with .@suf@ added to the name
+      (web.@ext@ -> web.@ext@.@suf@).
+    {{else if eq .act "move"}}- It moves every file in that directory whose name ends in .@ext@ to the
+      subdirectory @sub@ of that directory. The script creates @sub@ if it is
+      not there.
+    {{else}}- It compresses every file in that directory whose name ends in .@ext@ with
+      gzip (web.@ext@ -> web.@ext@.gz, and web.@ext@ is gone).
+    {{end}}  Other files are left alone. File names may contain spaces.
     - When it is done it prints
-          N files backed up
-      where N is the number of copies it made.
+          @mshow@
+      where N is the number of files it handled.
     - If the argument is missing or is not a directory, it prints an error
-      message to standard error and exits with status 1.
+      message to standard error and exits with status @rc@.
   setup:
     node1: |
-      rm -f /usr/local/bin/mkbackups
+      rm -f /usr/local/bin/@name@
   checks:
-    - name: /usr/local/bin/mkbackups exists and is executable
+    - name: /usr/local/bin/@name@ exists and is executable
       run: |
-        [ -x /usr/local/bin/mkbackups ] || fail "missing, or not executable"
-    - name: every .conf file gets a .bak copy, other files do not
+        [ -f /usr/local/bin/@name@ ] || fail "the file does not exist"
+        [ -x /usr/local/bin/@name@ ] || fail "not executable: mode $(stat -c %a /usr/local/bin/@name@)"
+        /usr/local/bin/@name@ /no/such/dir >/dev/null 2>&1; rc=$?
+        [ $rc != 126 ] && [ $rc != 127 ] || fail "it cannot be started (status $rc): $(/usr/local/bin/@name@ /no/such/dir 2>&1 | head -2)"
+      why: |
+        Two things make a text file a command: the execute bit (`ls -l`), and a first
+        line that names the interpreter, with nothing before the #!. Run it by its
+        name, as the grader does, not with `bash FILE`: that works without either.
+    - name: 'every .@ext@ file is {{if eq .act "copy"}}copied{{else if eq .act "move"}}moved{{else}}compressed{{end}}, also with a space in its name'
       run: |
-        d=$(mktemp -d)
-        for f in web.conf db.conf cache.conf; do echo "content of $f" > $d/$f; done
-        echo x > $d/readme.txt; echo y > $d/conf
-        out=$(/usr/local/bin/mkbackups $d 2>&1)
-        for f in web.conf db.conf cache.conf; do
-          cmp -s $d/$f $d/$f.bak || { rm -rf $d; fail "$f.bak missing or different. Script printed: $out"; }
+        d=$(mktemp -d); trap 'rm -rf $d' EXIT; cd /
+        for f in web.@ext@ db.@ext@ "my site.@ext@"; do echo "content of $f" > "$d/$f"; done
+        out=$(/usr/local/bin/@name@ $d 2>&1 </dev/null)
+        for f in web.@ext@ db.@ext@ "my site.@ext@"; do
+          {{if eq .act "copy"}}[ "$(cat "$d/$f.@suf@" 2>/dev/null)" = "content of $f" ] || fail "no good copy '$f.@suf@'. The script printed: $out"
+          [ "$(cat "$d/$f" 2>/dev/null)" = "content of $f" ] || fail "the original '$f' is gone or changed"
+          {{else if eq .act "move"}}[ "$(cat "$d/@sub@/$f" 2>/dev/null)" = "content of $f" ] || fail "'$f' is not in @sub@. The script printed: $out"
+          [ ! -e "$d/$f" ] || fail "'$f' is still in the directory as well"
+          {{else}}[ "$(zcat "$d/$f.gz" 2>/dev/null)" = "content of $f" ] || fail "no good '$f.gz'. The script printed: $out"
+          [ ! -e "$d/$f" ] || fail "'$f' is still there"
+          {{end}}
         done
-        n=$(ls $d | wc -l); rm -rf $d
-        [ "$n" = 8 ] || fail "expected 8 files afterwards (5 + 3 copies), found $n"
-    - name: it prints "N files backed up"
+      why: |
+        A pattern after `in` gives one word per file, whatever the name looks like. The
+        output of ls does not: it is split at every space. The same happens to a
+        variable without quotes around it. The pattern needs the directory in front,
+        because the script can be started from anywhere. `bash -x SCRIPT DIR` shows
+        each command as it runs.
+    - name: other files are left alone
       run: |
-        d=$(mktemp -d); echo a > $d/a.conf; echo b > $d/b.conf
-        out=$(/usr/local/bin/mkbackups $d 2>/dev/null | tail -1); rm -rf $d
-        [ "$out" = "2 files backed up" ] || fail "printed '$out', expected '2 files backed up'"
-        d=$(mktemp -d); out=$(/usr/local/bin/mkbackups $d 2>/dev/null | tail -1); rm -rf $d
-        [ "$out" = "0 files backed up" ] || fail "empty directory: printed '$out', expected '0 files backed up'"
-    - name: a missing or bad argument gives an error on stderr and exit status 1
+        [ -x /usr/local/bin/@name@ ] || fail "there is no script yet"
+        d=$(mktemp -d); trap 'rm -rf $d' EXIT; cd /
+        mkdir $d/deep
+        for f in web.@ext@ readme.md @ext@ a.@ext@x deep/in.@ext@; do echo "content of $f" > "$d/$f"; done
+        /usr/local/bin/@name@ $d >/dev/null 2>&1 </dev/null
+        for f in readme.md @ext@ a.@ext@x deep/in.@ext@; do
+          [ "$(cat "$d/$f" 2>/dev/null)" = "content of $f" ] || fail "$f was changed or removed"
+        done
+        n=$(find $d -type f | wc -l)
+        [ "$n" = {{if eq .act "copy"}}6{{else}}5{{end}} ] || fail "unexpected files afterwards: $(cd $d; find . -type f | tr '\n' ' ')"
+      why: |
+        "Ends in .@ext@" means a dot, those letters, and then nothing more. "In that
+        directory" does not include its subdirectories. See Pattern Matching in
+        `man bash`, and try the pattern with `ls -d` first.
+    - name: 'it prints "@mshow@" with the right number, also 0'
       run: |
-        out=$(/usr/local/bin/mkbackups /no/such/dir 2>/dev/null); rc=$?
-        [ $rc = 1 ] || fail "bad directory: exit status $rc"
-        [ -z "$out" ] || fail "the error went to stdout"
-        /usr/local/bin/mkbackups >/dev/null 2>&1; rc=$?
-        [ $rc = 1 ] || fail "no argument: exit status $rc"
+        [ -x /usr/local/bin/@name@ ] || fail "there is no script yet"
+        d=$(mktemp -d); e=$(mktemp -d); trap 'rm -rf $d $e' EXIT; cd /
+        echo a > $d/a.@ext@; echo b > $d/b.@ext@; echo c > $d/c.md
+        n=2; out=$(/usr/local/bin/@name@ $d 2>/dev/null </dev/null | tail -1)
+        [ "$out" = "@mprint@" ] || fail "2 matching files: the last line was '$out'"
+        n=0; out=$(/usr/local/bin/@name@ $e 2>/dev/null </dev/null | tail -1)
+        [ "$out" = "@mprint@" ] || fail "no matching file: the last line was '$out'"
+      why: |
+        Count in the loop, once per file handled. When a pattern matches nothing, the
+        shell leaves it as it is, so the loop runs once with the literal text
+        DIR/*.@ext@: test that the file exists before you touch and count it.
+        A counter changed inside a pipe (... | while) is lost after the loop.
+    - name: 'a missing or bad argument: error on standard error, exit status @rc@'
+      run: |
+        s=/usr/local/bin/@name@; [ -x $s ] || fail "there is no script yet"
+        out=$($s /no/such/dir 2>/dev/null </dev/null); rc=$?
+        [ $rc = @rc@ ] || fail "not a directory: exit status $rc"
+        [ -z "$out" ] || fail "not a directory: this went to standard output: $out"
+        [ -n "$($s /no/such/dir 2>&1 >/dev/null </dev/null)" ] || fail "not a directory: nothing on standard error"
+        cd /tmp; out=$($s 2>/dev/null </dev/null); rc=$?
+        [ $rc = @rc@ ] || fail "no argument: exit status $rc"
+        [ -z "$out" ] || fail "no argument: this went to standard output: $out"
+        $s /etc/passwd >/dev/null 2>&1 </dev/null; rc=$?
+        [ $rc = @rc@ ] || fail "argument is a file, not a directory: exit status $rc"
+      why: |
+        Check the argument before the loop. [ ] has a test that is true only for a
+        directory; with quotes around "$1" it also handles the missing argument, and
+        without them it does not. See CONDITIONAL EXPRESSIONS in `man bash`, and
+        send the message to standard error.
   hints:
-    - "for f in \"$1\"/*.conf; do ... done loops over the matching files. [ -d \"$1\" ] tests for a directory."
-    - "If nothing matches, the pattern stays as the literal text DIR/*.conf. Test [ -f \"$f\" ] inside the loop before copying."
+    - "for f in \"$1\"/*.@ext@; do ... done loops over the matching files. [ -d \"$1\" ] tests for a directory."
+    - "If nothing matches, the pattern stays as the literal text DIR/*.@ext@. Test [ -f \"$f\" ] inside the loop first."
     - "Count with a variable: n=0 before the loop, n=$((n + 1)) inside it."
   solve:
     node1: |
-      cat > /usr/local/bin/mkbackups <<'EOF'
+      cat > /usr/local/bin/@name@ <<'EOF'
       #!/bin/bash
       if [ ! -d "$1" ]; then
-          echo "mkbackups: need a directory" >&2
-          exit 1
+          echo "@name@: need a directory" >&2
+          exit @rc@
       fi
       n=0
-      for f in "$1"/*.conf; do
+      {{if eq .act "move"}}mkdir -p "$1/@sub@"
+      {{end}}for f in "$1"/*.@ext@; do
           [ -f "$f" ] || continue
-          cp "$f" "$f.bak"
-          n=$((n + 1))
+          {{if eq .act "copy"}}cp "$f" "$f.@suf@"
+          {{else if eq .act "move"}}mv "$f" "$1/@sub@/"
+          {{else}}gzip "$f"
+          {{end}}n=$((n + 1))
       done
-      echo "$n files backed up"
+      echo "@mprint@"
       EOF
-      chmod +x /usr/local/bin/mkbackups
+      chmod +x /usr/local/bin/@name@
   explain: |
     for with a glob is the safe way to loop over files; looping over `ls`
     output breaks on spaces. An unmatched glob stays literal, hence the -f
     test. Arithmetic is $(( )). `while read -r line; do ...; done < file`
     is the other loop worth knowing: it walks a file line by line.
+  also:
+    - name: find with a while loop, working inside the directory
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          [ $# -ge 1 ] && cd "$1" 2>/dev/null || { echo "usage: @name@ DIR" >&2; exit @rc@; }
+          let n=0
+          while IFS= read -r f; do
+            {{if eq .act "copy"}}cp -p "$f" "$f".@suf@{{else if eq .act "move"}}[ -d @sub@ ] || mkdir @sub@; mv "$f" @sub@{{else}}gzip -c "$f" > "$f.gz" && rm -f "$f"{{end}}
+            let n++
+          done < <(find . -maxdepth 1 -type f -name '*.@ext@')
+          printf '%s\n' "@mprint@"
+          EOF
+          chmod 755 /usr/local/bin/@name@
+  mistakes:
+    - name: looping over the output of ls, without a test for the argument
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          n=0
+          {{if eq .act "move"}}mkdir -p $1/@sub@
+          {{end}}for f in $(ls $1/*.@ext@); do
+            {{if eq .act "copy"}}cp $f $f.@suf@{{else if eq .act "move"}}mv $f $1/@sub@/{{else}}gzip $f{{end}}
+            n=$((n + 1))
+          done
+          echo "@mprint@"
+          EOF
+          chmod +x /usr/local/bin/@name@
+      fails: [also with a space, a missing or bad argument]
+    - name: the unmatched pattern is counted, and *@ext@ without the dot
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          [ -d "$1" ] || { echo "need a directory" >&2; exit @rc@; }
+          n=0
+          {{if eq .act "move"}}mkdir -p "$1/@sub@"
+          {{end}}for f in "$1"/*@ext@; do
+            {{if eq .act "copy"}}cp "$f" "$f.@suf@"{{else if eq .act "move"}}mv "$f" "$1/@sub@/"{{else}}gzip "$f"{{end}}
+            n=$((n + 1))
+          done
+          echo "@mprint@"
+          EOF
+          chmod +x /usr/local/bin/@name@
+      fails: [other files are left alone, with the right number]
 
 - id: script-output
   domain: scripts
@@ -156,57 +435,849 @@
   minutes: 10
   watch: [scripts2]
   reboot: false
+  vars:
+    kind: [mounts, users, units]
+    pre: [list, print, pick]
+    name: {text: "@pre@@kind@"}
+    cmp: {rows: [{op: ge, uop: "or more", ushow: "N or higher", aop: ">="}, {op: gt, uop: "over", ushow: "higher than N", aop: ">"}]}
+    rc: [3, 4, 5]
   text: |
-    On node1, write the script /usr/local/bin/fullmounts (executable). It
-    takes one argument, a number N, and prints the mount point of every
-    mounted file system whose use is N percent or more, one per line, as
-    reported by `df`.
+    On node1, write the script /usr/local/bin/@name@ (executable). It takes
+    one argument.
 
-    For example `fullmounts 0` prints every mount point df shows, and
-    `fullmounts 101` prints nothing. The exit status is always 0.
+    {{if eq .kind "mounts"}}- The argument is a number N. The script prints the mount point of every
+      mounted file system whose use is {{if eq .op "ge"}}N percent or more{{else}}more than N percent{{end}}, one per line,
+      as reported by `df`.
+      {{if eq .op "ge"}}For example `@name@ 0` prints every mount point df shows, and
+      `@name@ 101` prints nothing.{{else}}For example `@name@ 100` prints nothing.{{end}}
+    {{else if eq .kind "users"}}- The argument is a number N. The script prints the names of all users in
+      `getent passwd` whose UID is @ushow@, one per line and nothing
+      else.
+    {{else}}- The argument is a state as `systemctl list-unit-files` shows it, for
+      example enabled, disabled, static or masked. The script prints the names
+      of all service units (NAME.service) whose unit file is in that state, one
+      per line and nothing else.
+    {{end}}- The exit status is 0, also when it prints nothing.
+    - Without an argument it prints an error message to standard error and
+      exits with status @rc@.
   setup:
     node1: |
-      rm -f /usr/local/bin/fullmounts
+      rm -f /usr/local/bin/@name@
   checks:
-    - name: /usr/local/bin/fullmounts exists and is executable
+    - name: /usr/local/bin/@name@ exists and is executable
       run: |
-        [ -x /usr/local/bin/fullmounts ] || fail "missing, or not executable"
-    - name: fullmounts 0 prints every mount point
+        [ -f /usr/local/bin/@name@ ] || fail "the file does not exist"
+        [ -x /usr/local/bin/@name@ ] || fail "not executable: mode $(stat -c %a /usr/local/bin/@name@)"
+        /usr/local/bin/@name@ 0 >/dev/null 2>&1 </dev/null; rc=$?
+        [ $rc != 126 ] && [ $rc != 127 ] || fail "it cannot be started (status $rc): $(/usr/local/bin/@name@ 0 2>&1 </dev/null | head -2)"
+      why: |
+        Two things make a text file a command: the execute bit (`ls -l`), and a first
+        line that names the interpreter, with nothing before the #!. Run it by its
+        name, as the grader does, not with `bash FILE`: that works without either.
+    - name: 'it prints the right {{if eq .kind "mounts"}}mount points{{else if eq .kind "users"}}users{{else}}units{{end}} for different arguments'
       run: |
-        want=$(df --output=target | tail -n +2 | sort)
-        got=$(/usr/local/bin/fullmounts 0 2>&1 | sort)
-        [ "$got" = "$want" ] || fail "expected $(echo "$want" | wc -l) mount points, got: $(echo "$got" | head -5 | tr '\n' ' ')"
-    - name: fullmounts 101 prints nothing and exits 0
+        s=/usr/local/bin/@name@
+        try() {
+          {{if eq .kind "mounts"}}want=$(df --output=pcent,target | awk -v n=$1 'NR>1 {p=$1; sub("%","",p); if (p+0 @aop@ n) print $2}' | sort)
+          {{else if eq .kind "users"}}want=$(getent passwd | awk -F: -v n=$1 '$3+0 @aop@ n {print $1}' | sort)
+          {{else}}want=$(systemctl list-unit-files --type=service --no-legend --no-pager | awk -v s=$1 '$2==s {print $1}' | sort)
+          {{end}}got=$($s $1 2>/dev/null </dev/null | sed 's/[[:space:]]*$//' | sort)
+          [ "$got" = "$want" ] || fail "@name@ $1: expected $(echo -n "$want" | grep -c '') lines, found $(echo -n "$got" | grep -c '')
+        missing <, too many >: $(diff <(echo "$want") <(echo "$got") | grep '^[<>] ' | head -4 | tr '\n' ' ')"
+        }
+        {{if eq .kind "mounts"}}try 0; try 100; try 3; try $(df --output=pcent / | tail -1 | tr -dc 0-9); try $(df --output=pcent /boot | tail -1 | tr -dc 0-9)
+        {{else if eq .kind "users"}}try 0; try 1000; try 5; try 65533; try 65534
+        {{else}}try enabled; try disabled; try static; try masked
+        {{end}}
+      why: |
+        Look at the raw output first: {{if eq .kind "mounts"}}`df` has a header and a % sign, and you need
+        only two of its columns.{{else if eq .kind "users"}}`getent passwd` has seven fields separated by colons,
+        and you compare the third.{{else}}`systemctl list-unit-files` has a header and a last
+        line, more kinds of units than services, and a third column that can hold the
+        same words as the second.{{end}}
+        {{if ne .kind "units"}}Numbers are compared with -gt and -ge, not with > (that is a redirection inside
+        [ ]) or as text, where 9 comes after 10. Is N itself included?
+        {{else}}"enabled-runtime" is another state than "enabled". The name is the first column.
+        {{end}}
+    - name: the exit status is 0, also when nothing is printed
       run: |
-        out=$(/usr/local/bin/fullmounts 101 2>&1); rc=$?
-        [ -z "$out" ] || fail "printed: $out"
-        [ $rc = 0 ] || fail "exit status $rc"
-    - name: a threshold in between selects the right mount points
+        s=/usr/local/bin/@name@; [ -x $s ] || fail "there is no script yet"
+        for a in {{if eq .kind "mounts"}}101 0 8{{else if eq .kind "users"}}99999 0 1000{{else}}nosuchstate enabled{{end}}; do
+          out=$($s $a 2>&1 </dev/null); rc=$?
+          [ $rc = 0 ] || fail "@name@ $a: exit status $rc"
+        done
+        a={{if eq .kind "mounts"}}101{{else if eq .kind "users"}}99999{{else}}nosuchstate{{end}}
+        out=$($s $a 2>&1 </dev/null); [ -z "$out" ] || fail "@name@ $a printed: $(echo "$out" | head -3)"
+      why: |
+        A script ends with the status of its last command. If that is a test, or a
+        grep, that did not match, the status is 1 although nothing went wrong.
+        Say explicitly how the script ends. `@name@ N; echo $?` shows the status.
+    - name: without an argument it complains on standard error, exit status @rc@
       run: |
-        pct=$(df --output=pcent / | tail -1 | tr -dc 0-9)
-        want=$(df --output=pcent,target | tail -n +2 | awk -v n=$pct '{p=$1; sub("%","",p); if (p+0 >= n) print $2}' | sort)
-        got=$(/usr/local/bin/fullmounts $pct 2>&1 | sort)
-        [ "$got" = "$want" ] || fail "with N=$pct expected: $(echo $want) / got: $(echo $got)"
+        s=/usr/local/bin/@name@; [ -x $s ] || fail "there is no script yet"
+        out=$($s 2>/dev/null </dev/null); rc=$?
+        [ $rc = @rc@ ] || fail "exit status $rc"
+        [ -z "$out" ] || fail "this went to standard output: $(echo "$out" | head -2)"
+        [ -n "$($s 2>&1 >/dev/null </dev/null)" ] || fail "nothing on standard error"
+      why: |
+        $# is the number of arguments. Test it before the real work starts, send the
+        message to standard error and leave with the status the task names.
   hints:
-    - "df --output=pcent,target prints just the two columns you need. tail -n +2 drops the header."
-    - "Pipe the lines into `while read -r pct target; do ... done`. ${pct%\\%} strips the % sign."
-    - "awk can do the whole thing: awk -v n=\"$1\" 'NR>1 { sub(\"%\",\"\",$1); if ($1+0 >= n) print $2 }'"
+    - '{{if eq .kind "mounts"}}df --output=pcent,target prints just the two columns you need. tail -n +2 drops the header.{{else if eq .kind "users"}}IFS=: read -r name pw uid rest splits a passwd line at the colons.{{else}}systemctl list-unit-files --type=service --no-legend leaves out the header and the last line.{{end}}'
+    - '{{if eq .kind "mounts"}}Pipe the lines into `while read -r pct target; do ... done`. ${pct%\%} strips the % sign.{{else}}Pipe the lines into a `while read -r ...; do ... done` loop and compare inside it.{{end}}'
+    - '{{if eq .kind "mounts"}}awk can do the whole thing: awk -v n="$1" ''NR>1 { sub("%","",$1); if ($1+0 @aop@ n) print $2 }''{{else if eq .kind "users"}}awk can do the whole thing: awk -F: -v n="$1" ''$3 @aop@ n+0 { print $1 }''{{else}}awk can do the whole thing: awk -v s="$1" ''$2 == s { print $1 }''{{end}}'
   solve:
     node1: |
-      cat > /usr/local/bin/fullmounts <<'EOF'
+      cat > /usr/local/bin/@name@ <<'EOF'
       #!/bin/bash
-      df --output=pcent,target | tail -n +2 | while read -r pct target; do
+      if [ $# -eq 0 ]; then
+          echo "@name@: need an argument" >&2
+          exit @rc@
+      fi
+      {{if eq .kind "mounts"}}df --output=pcent,target | tail -n +2 | while read -r pct target; do
           pct=${pct%\%}
-          if [ "$pct" -ge "$1" ]; then
+          if [ "$pct" -@op@ "$1" ]; then
               echo "$target"
           fi
       done
-      exit 0
+      {{else if eq .kind "users"}}getent passwd | while IFS=: read -r name pw uid rest; do
+          if [ "$uid" -@op@ "$1" ]; then
+              echo "$name"
+          fi
+      done
+      {{else}}systemctl list-unit-files --type=service --no-legend | while read -r unit state rest; do
+          if [ "$state" = "$1" ]; then
+              echo "$unit"
+          fi
+      done
+      {{end}}exit 0
       EOF
-      chmod +x /usr/local/bin/fullmounts
+      chmod +x /usr/local/bin/@name@
   explain: |
     The pattern is: command | filter | while read ...; do ...; done.
-    read splits each line on whitespace into the variables you name. Numeric
-    comparison in [ ] uses -eq -ne -lt -le -gt -ge. Without the final
-    `exit 0` the script would exit with the status of the last test, which is
-    1 whenever the last file system is below the threshold.
+    read splits each line on whitespace (or on what IFS holds) into the
+    variables you name. Numeric comparison in [ ] uses -eq -ne -lt -le -gt
+    -ge. Without the final `exit 0` the script would exit with the status of
+    the last command in the loop, which can be 1.
+  also:
+    - name: awk, and other options of the same command
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          [ -n "$1" ] || { echo "usage: @name@ ARG" >&2; exit @rc@; }
+          {{if eq .kind "mounts"}}df -P | sed 1d | tr -d % | awk -v n="$1" '$5+0 @aop@ n+0 {print $6}'
+          {{else if eq .kind "users"}}for l in $(getent passwd | cut -d: -f1,3); do (( ${l#*:} @aop@ $1 )) && echo "${l%:*}"; done; true
+          {{else}}systemctl list-unit-files --no-pager --plain | grep '\.service ' | awk -v s="$1" '$2 == s {print $1}'
+          {{end}}EOF
+          chmod +x /usr/local/bin/@name@
+  mistakes:
+    - name: the header is not removed and the other comparison is used
+      when: kind=mounts|users
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          {{if eq .kind "mounts"}}df --output=pcent,target | tr -d % | while read -r v name; do
+          {{else}}getent passwd | while IFS=: read -r name pw v rest; do
+          {{end}}[ "$v" -{{if eq .op "ge"}}gt{{else}}ge{{end}} "$1" ] && echo "$name"
+          done
+          EOF
+          chmod +x /usr/local/bin/@name@
+      fails: [for different arguments, without an argument]
+    - name: the word is looked for anywhere in the line
+      when: kind=units
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          [ $# -gt 0 ] || { echo "need a state" >&2; exit @rc@; }
+          systemctl list-unit-files | grep service | grep "$1" | awk '{print $1}'
+          EOF
+          chmod +x /usr/local/bin/@name@
+      fails: [for different arguments]
+    - name: the script ends with the status of the last test
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          [ $# -gt 0 ] || { echo "need an argument" >&2; exit @rc@; }
+          {{if eq .kind "mounts"}}df --output=pcent,target | tail -n +2 | tr -d % | while read -r v name; do
+          [ "$v" -@op@ "$1" ] && echo "$name"
+          {{else if eq .kind "users"}}getent passwd | while IFS=: read -r name pw v rest; do
+          [ "$v" -@op@ "$1" ] && echo "$name"
+          {{else}}systemctl list-unit-files --type=service --no-legend | while read -r unit state rest; do
+          [ "$state" = "$1" ] && echo "$unit"
+          {{end}}done
+          EOF
+          chmod +x /usr/local/bin/@name@
+      fails: [the exit status is 0]
+
+- id: script-args-loop
+  domain: scripts
+  title: "Script: handle any number of arguments"
+  minutes: 8
+  watch: [scripts1]
+  reboot: false
+  vars:
+    kind: [file, user, unit]
+    pre: [check, test, verify]
+    name: {text: "@pre@-@kind@s"}
+    say:
+      rows: # pad keeps the two lines in the text aligned
+        - {good: ok, bad: missing, gpad: "     ", bpad: ""}
+        - {good: present, bad: absent, gpad: "", bpad: " "}
+        - {good: "yes", bad: "no", gpad: "", bpad: " "}
+        - {good: PASS, bad: FAIL, gpad: "", bpad: ""}
+    rcmode: [fixed, count]
+    frc: [1, 3, 4, 9]
+    urc: [2, 64, 99]
+    cond: {text: '{{if eq .kind "file"}}[ -f "$a" ]{{else if eq .kind "user"}}getent passwd "$a" >/dev/null{{else}}systemctl is-active --quiet "$a"{{end}}'}
+  text: |
+    On node1, write the script /usr/local/bin/@name@ (executable). It takes
+    one or more arguments: {{if eq .kind "file"}}paths, which may contain spaces{{else if eq .kind "user"}}user names{{else}}names of systemd services{{end}}.
+
+    - For each argument, in the order given, it prints one line
+          ARGUMENT: @good@@gpad@    if {{if eq .kind "file"}}it is a regular file, empty or not{{else if eq .kind "user"}}there is a user with that name{{else}}the service is active{{end}}
+          ARGUMENT: @bad@@bpad@    if not
+    - When every line said "@good@", the exit status is 0.
+    {{if eq .rcmode "fixed"}}- When at least one line said "@bad@", the exit status is @frc@. The other
+      arguments are handled all the same.
+    {{else}}- Otherwise the exit status is the number of lines that said "@bad@".
+    {{end}}- Without any argument it prints an error message to standard error and
+      exits with status @urc@.
+  setup:
+    node1: |
+      rm -f /usr/local/bin/@name@
+  checks:
+    - name: /usr/local/bin/@name@ exists and is executable
+      run: |
+        [ -f /usr/local/bin/@name@ ] || fail "the file does not exist"
+        [ -x /usr/local/bin/@name@ ] || fail "not executable: mode $(stat -c %a /usr/local/bin/@name@)"
+        /usr/local/bin/@name@ x >/dev/null 2>&1 </dev/null; rc=$?
+        [ $rc != 126 ] && [ $rc != 127 ] || fail "it cannot be started (status $rc): $(/usr/local/bin/@name@ x 2>&1 </dev/null | head -2)"
+      why: |
+        Two things make a text file a command: the execute bit (`ls -l`), and a first
+        line that names the interpreter, with nothing before the #!. Run it by its
+        name, as the grader does, not with `bash FILE`: that works without either.
+    - name: every argument gets its line, in order
+      run: &loop |
+        s=/usr/local/bin/@name@; [ -x $s ] || fail "there is no script yet"
+        t=$(mktemp -d); trap 'rm -rf $t' EXIT; cd /
+        echo x > "$t/one"; echo x > "$t/two words"; : > "$t/empty"
+        {{if eq .kind "file"}}good=("$t/one" "$t/two words" "$t/empty") bad=("$t" /no/such/file)
+        {{else if eq .kind "user"}}good=(root daemon bin) bad=(nosuchuser roo)
+        {{else}}good=(systemd-journald systemd-udevd dbus-broker) bad=(nosuch-lab emergency)
+        {{end}}
+        try() { # sets want, out and rc
+          want=; nbad=0
+          for a in "$@"; do
+            if @cond@; then want+="$a: @good@"$'\n'; else want+="$a: @bad@"$'\n'; nbad=$((nbad + 1)); fi
+          done
+          out=$($s "$@" 2>/dev/null </dev/null; echo "rc=$?"); rc=${out##*rc=}; out=${out%rc=*}
+          {{if eq .rcmode "fixed"}}wantrc=$(( nbad ? @frc@ : 0 )){{else}}wantrc=$nbad{{end}}
+        }
+        for set in 1 2 3; do
+          case $set in
+            1) try "${good[@]}" ;;
+            2) try "${bad[0]}" "${good[@]}" "${bad[1]}" "${good[0]}" ;;
+            3) try "${bad[@]}" ;;
+          esac
+          [ "$out" = "$want" ] && continue
+          case $set in 2) set -- "${bad[0]}" "${good[@]}" "${bad[1]}" "${good[0]}" ;; 1) set -- "${good[@]}" ;; 3) set -- "${bad[@]}" ;; esac
+          n=1; while [ "$(sed -n ${n}p <<< "$out")" = "$(sed -n ${n}p <<< "$want")" ] && [ $n -lt 20 ]; do n=$((n + 1)); done
+          fail "called with: $(printf "'%s' " "$@")
+        line $n, expected: $(sed -n ${n}p <<< "$want" | grep . || echo '(nothing more)')
+        line $n, printed:  $(sed -n ${n}p <<< "$out" | grep . || echo '(nothing)')"
+        done
+      why: |
+        "$@" stands for all arguments, each one still a single word. $* or $@ without
+        quotes splits them at spaces, and $1 is only the first. If the output stops
+        early, the script leaves the loop as soon as one test fails: note that in a
+        variable and go on.{{if eq .kind "file"}} [ -f ] is true for every regular file; `stat -c %F` has
+        another word for an empty one.{{end}} See Special Parameters in `man bash`.
+    - name: 'the exit status is 0 when every line says "@good@", else {{if eq .rcmode "fixed"}}@frc@{{else}}the number of the others{{end}}'
+      run: |
+        s=/usr/local/bin/@name@; [ -x $s ] || fail "there is no script yet"
+        {{if eq .kind "file"}}g=/etc/passwd h=/etc/group b=/no/such/file c=/no/other
+        {{else if eq .kind "user"}}g=root h=bin b=nosuchuser c=roo
+        {{else}}g=systemd-journald h=dbus-broker b=nosuch-lab c=emergency
+        {{end}}
+        try() { local want=$1; shift; $s "$@" >/dev/null 2>&1 </dev/null; rc=$?; [ $rc = $want ] || fail "@name@ $*: exit status $rc, expected $want"; }
+        try 0 $g $h
+        {{if eq .rcmode "fixed"}}try @frc@ $b $g; try @frc@ $g $b; try @frc@ $b $c $h
+        {{else}}try 1 $b $g; try 1 $g $b; try 2 $b $c $h; try 3 $b $g $c $b
+        {{end}}
+      why: |
+        The status has to remember what happened in the whole loop, not only in its
+        last round. Set a variable before the loop, change it inside when a test
+        fails, and use it with `exit` after the loop. `echo $?` right after the
+        script shows the status.
+    - name: without arguments it complains on standard error, exit status @urc@
+      run: |
+        s=/usr/local/bin/@name@; [ -x $s ] || fail "there is no script yet"
+        out=$($s 2>/dev/null </dev/null); rc=$?
+        [ $rc = @urc@ ] || fail "exit status $rc"
+        [ -z "$out" ] || fail "this went to standard output: $out"
+        [ -n "$($s 2>&1 >/dev/null </dev/null)" ] || fail "nothing on standard error"
+      why: |
+        A loop over no arguments simply does nothing and ends with status 0. Test the
+        number of arguments, $#, before the loop.
+  hints:
+    - 'for a in "$@"; do ... done runs once per argument. The quotes matter.'
+    - '{{if eq .kind "file"}}[ -f "$a" ] is true for an existing regular file.{{else if eq .kind "user"}}id NAME and getent passwd NAME fail when there is no such user; send their output to /dev/null.{{else}}systemctl is-active --quiet NAME says it with its exit status only.{{end}}'
+    - 'bad=0 before the loop, {{if eq .rcmode "fixed"}}bad=@frc@{{else}}bad=$((bad + 1)){{end}} inside when a test fails, exit $bad at the end.'
+  solve:
+    node1: |
+      cat > /usr/local/bin/@name@ <<'EOF'
+      #!/bin/bash
+      if [ $# -eq 0 ]; then
+          echo "@name@: need at least one argument" >&2
+          exit @urc@
+      fi
+      bad=0
+      for a in "$@"; do
+          if @cond@; then
+              echo "$a: @good@"
+          else
+              echo "$a: @bad@"
+              {{if eq .rcmode "fixed"}}bad=@frc@{{else}}bad=$((bad + 1)){{end}}
+          fi
+      done
+      exit $bad
+      EOF
+      chmod +x /usr/local/bin/@name@
+  explain: |
+    "$@" is the list of arguments with each one kept whole. `for a; do` is
+    short for `for a in "$@"; do`. An `if` runs any command and looks at its
+    exit status; [ ] is just one of them. Exit statuses go from 0 to 255.
+  also:
+    - name: while with shift, and another test
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          (( $# )) || { echo "Usage: @name@ ARG..." >&2; exit @urc@; }
+          declare -i n=0
+          while [ $# -gt 0 ]; do
+            r=@good@
+            {{if eq .kind "file"}}test -f "$1"{{else if eq .kind "user"}}id "$1" &>/dev/null{{else}}[ "$(systemctl is-active "$1")" = active ]{{end}} || { r=@bad@; n+=1; }
+            printf '%s: %s\n' "$1" "$r"
+            shift
+          done
+          {{if eq .rcmode "fixed"}}[ $n = 0 ] || exit @frc@
+          exit 0{{else}}exit $n{{end}}
+          EOF
+          chmod 755 /usr/local/bin/@name@
+  mistakes:
+    - name: leaving at the first bad argument
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          [ $# -gt 0 ] || { echo "need arguments" >&2; exit @urc@; }
+          for a in "$@"; do
+            if @cond@; then echo "$a: @good@"; else echo "$a: @bad@"; exit {{if eq .rcmode "fixed"}}@frc@{{else}}1{{end}}; fi
+          done
+          EOF
+          chmod +x /usr/local/bin/@name@
+      fails: [every argument gets its line]
+    - name: comparing the file type with "regular file"
+      when: kind=file
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          [ $# -gt 0 ] || { echo "need arguments" >&2; exit @urc@; }
+          bad=0
+          for a in "$@"; do
+            if [ "$(stat -c %F "$a" 2>/dev/null)" = "regular file" ]; then echo "$a: @good@"
+            else echo "$a: @bad@"; {{if eq .rcmode "fixed"}}bad=@frc@{{else}}bad=$((bad + 1)){{end}}; fi
+          done
+          exit $bad
+          EOF
+          chmod +x /usr/local/bin/@name@
+      fails: [every argument gets its line]
+    - name: $* without quotes, and the status of the last round only
+      when: kind=file
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          for a in $*; do
+            if [ -f $a ]; then echo "$a: @good@"; rc=0; else echo "$a: @bad@"; rc={{if eq .rcmode "fixed"}}@frc@{{else}}1{{end}}; fi
+          done
+          exit $rc
+          EOF
+          chmod +x /usr/local/bin/@name@
+      fails: [every argument gets its line, the exit status is 0 when, without arguments]
+
+- id: script-find
+  domain: scripts
+  title: "Script: find files and act on them"
+  minutes: 10
+  watch: [scripts2]
+  reboot: false
+  vars:
+    crit: [size, age, owner]
+    act: [list, copy, delete]
+    name: {text: '@act@-{{if eq .crit "size"}}large{{else if eq .crit "age"}}old{{else}}owned{{end}}'}
+    w: {pool: word}
+    arg: {text: '{{if eq .crit "size"}}KIB{{else if eq .crit "age"}}DAYS{{else}}USER{{end}}'}
+    test: {text: '{{if eq .crit "size"}}-size +"$2"k{{else if eq .crit "age"}}-mtime +"$2"{{else}}-user "$2"{{end}}'}
+    msg:
+      rows:
+        - {mshow: "N files", mprint: "$n files"}
+        - {mshow: "found: N", mprint: "found: $n"}
+        - {mshow: "matches=N", mprint: "matches=$n"}
+    rc: [1, 2, 3, 5]
+  text: |
+    On node1, write the script /usr/local/bin/@name@ (executable). It is
+    called with two arguments:
+          @name@ DIR @arg@
+
+    - It finds all regular files in DIR and its subdirectories that {{if eq .crit "size"}}are larger
+      than KIB kibibytes (1024 bytes){{else if eq .crit "age"}}were
+      last modified more than DAYS days ago{{else}}are owned
+      by the user USER{{end}}.
+    {{if eq .act "list"}}- It prints the path of each of them, one per line, starting with DIR or
+      relative to it.
+    {{else if eq .act "copy"}}- It copies them into the directory /var/tmp/@w@, which it creates if
+      necessary. The copies keep their owner and modification time.
+    {{else}}- It deletes them. Everything else stays, directories too.
+    {{end}}- The last line it prints is
+          @mshow@
+      where N is the number of files it found.
+    - If there are not exactly two arguments, or DIR is not a directory, it
+      prints an error message to standard error and exits with status @rc@.
+    File names may contain spaces.
+  setup:
+    node1: |
+      rm -rf /usr/local/bin/@name@ /var/tmp/@w@
+  checks:
+    - name: /usr/local/bin/@name@ exists and is executable
+      run: |
+        [ -f /usr/local/bin/@name@ ] || fail "the file does not exist"
+        [ -x /usr/local/bin/@name@ ] || fail "not executable: mode $(stat -c %a /usr/local/bin/@name@)"
+        /usr/local/bin/@name@ >/dev/null 2>&1 </dev/null; rc=$?
+        [ $rc != 126 ] && [ $rc != 127 ] || fail "it cannot be started (status $rc): $(/usr/local/bin/@name@ 2>&1 </dev/null | head -2)"
+      why: |
+        Two things make a text file a command: the execute bit (`ls -l`), and a first
+        line that names the interpreter, with nothing before the #!. Run it by its
+        name, as the grader does, not with `bash FILE`: that works without either.
+    - name: 'it {{if eq .act "list"}}lists{{else if eq .act "copy"}}copies{{else}}deletes{{end}} the right files, for different values of @arg@'
+      run: |
+        s=/usr/local/bin/@name@; [ -x $s ] || fail "there is no script yet"
+        t=$(mktemp -d); trap 'rm -rf $t' EXIT; cd /
+        try() { # VALUE NAMES-THAT-MATCH...
+          v=$1; shift
+          rm -rf $t/d; mkdir -p "$t/d/sub/deep dir"
+          {{if eq .crit "size"}}for x in "a.dat 5" "sub/b.dat 40" "sub/deep dir/c d.dat 300" "e.dat 1200" ".f 700"; do
+            head -c $(( ${x##* } * 1024 + 10 )) /dev/zero > "$t/d/${x% *}"; done
+          {{else if eq .crit "age"}}for x in "a.dat 0" "sub/b.dat 5" "sub/deep dir/c d.dat 20" "e.dat 50" ".f 400"; do
+            echo "$x" > "$t/d/${x% *}"; touch -d "${x##* } days ago 1 hour ago" "$t/d/${x% *}"; done
+          {{else}}for x in "a.dat root" "sub/b.dat games" "sub/deep dir/c d.dat games" "e.dat mail" ".f mail"; do
+            echo "$x" > "$t/d/${x% *}"; chown ${x##* } "$t/d/${x% *}"; done
+          chown games $t/d/sub
+          {{end}}all=$(cd $t/d; find . -type f | sort)
+          stats=$(cd $t/d; for f in "$@"; do stat -c '%U %Y' "$f"; done)
+          {{if eq .act "copy"}}[ ! -e /var/tmp/@w@ ] || mv /var/tmp/@w@ $t/kept
+          {{end}}out=$($s $t/d $v 2>$t/err </dev/null)
+          want=$(printf './%s\n' "$@" | sort)
+          {{if eq .act "list"}}got=$(echo "$out" | sed '$d' | sed -E "s#^$t/d/+##; s#^\./##; s#^#./#" | sort)
+          {{else if eq .act "copy"}}got=$(for f in "$@"; do c=$(find /var/tmp/@w@ -type f -name "$(basename "$f")" 2>/dev/null | head -1); [ -z "$c" ] || echo "./$f"; done | sort)
+          n=$(find /var/tmp/@w@ -type f 2>/dev/null | wc -l)
+          cstats=$(for f in "$@"; do c=$(find /var/tmp/@w@ -type f -name "$(basename "$f")" 2>/dev/null | head -1); [ -z "$c" ] || stat -c '%U %Y' "$c"; done)
+          rm -rf /var/tmp/@w@; [ ! -e $t/kept ] || mv $t/kept /var/tmp/@w@
+          [ "$n" -le $# ] || fail "@name@ DIR $v copied $n files, expected $#"
+          {{else}}got=$(comm -23 <(echo "$all") <(cd $t/d; find . -type f | sort))
+          [ -d "$t/d/sub/deep dir" ] || fail "@name@ DIR $v also removed a directory"
+          {{end}}[ "$got" = "$want" ] || fail "@name@ DIR $v: expected $(echo $want) / found $(echo $got)$(echo; cat $t/err - <<< "$out" | head -3)"
+          {{if eq .act "copy"}}[ "$cstats" = "$stats" ] || fail "@name@ DIR $v: the copies did not keep owner and modification time"{{end}}
+        }
+        {{if eq .crit "size"}}try 100 "sub/deep dir/c d.dat" e.dat .f; try 1000 e.dat; try 20 sub/b.dat "sub/deep dir/c d.dat" e.dat .f
+        {{else if eq .crit "age"}}try 30 e.dat .f; try 10 "sub/deep dir/c d.dat" e.dat .f; try 200 .f
+        {{else}}try games sub/b.dat "sub/deep dir/c d.dat"; try mail e.dat .f; try root a.dat
+        {{end}}
+      why: |
+        Try your find command by hand first, with values you can check. {{if ne .crit "owner"}}A number
+        without a sign means "exactly that many" to find; "more than" is written
+        differently.{{else}}Directories
+        have owners too: test for the type.{{end}} {{if eq .crit "size"}}Sizes also need the right unit letter. {{end}}The values come
+        from "$1" and "$2". Looping over $(find ...) breaks names at spaces.
+        {{if eq .act "copy"}}A plain cp makes new files, owned by root and dated now. {{end}}See TESTS and ACTIONS in `man find`.
+    - name: 'the last line is "@mshow@" with the right number, also 0'
+      run: |
+        s=/usr/local/bin/@name@; [ -x $s ] || fail "there is no script yet"
+        t=$(mktemp -d); trap 'rm -rf $t' EXIT; cd /
+        {{if eq .act "copy"}}[ ! -e /var/tmp/@w@ ] || mv /var/tmp/@w@ $t/kept
+        {{end}}mkdir -p $t/d/sub
+        for f in one "two words" sub/three; do {{if eq .crit "size"}}head -c 50000 /dev/zero > "$t/d/$f"{{else if eq .crit "age"}}touch -d '40 days ago' "$t/d/$f"{{else}}echo x > "$t/d/$f"; chown games "$t/d/$f"{{end}}; done
+        z=$($s $t/d {{if eq .crit "size"}}90{{else if eq .crit "age"}}90{{else}}mail{{end}} 2>/dev/null </dev/null | tail -1)
+        o=$($s $t/d {{if eq .crit "size"}}10{{else if eq .crit "age"}}10{{else}}games{{end}} 2>/dev/null </dev/null | tail -1)
+        {{if eq .act "copy"}}rm -rf /var/tmp/@w@; [ ! -e $t/kept ] || mv $t/kept /var/tmp/@w@
+        {{end}}n=3; [ "$o" = "@mprint@" ] || fail "3 matching files: the last line was '$o'"
+        n=0; [ "$z" = "@mprint@" ] || fail "no matching file: the last line was '$z'"
+      why: |
+        Count what find printed, one line per file: `wc -l` reads lines, and a variable
+        in a loop works too, but not when the loop is behind a pipe (it runs in a
+        shell of its own and the count is lost). {{if eq .act "delete"}}Count before the files are gone.{{else}}Zero files is a normal result.{{end}}
+    - name: 'wrong arguments: error on standard error, exit status @rc@'
+      run: |
+        s=/usr/local/bin/@name@; [ -x $s ] || fail "there is no script yet"
+        try() {
+          out=$(cd /mnt; $s "$@" 2>/dev/null </dev/null); rc=$?
+          [ $rc = @rc@ ] || fail "called with '$*': exit status $rc"
+          [ -z "$out" ] || fail "called with '$*': this went to standard output: $(echo "$out" | head -2)"
+          [ -n "$(cd /mnt; $s "$@" 2>&1 >/dev/null </dev/null)" ] || fail "called with '$*': nothing on standard error"
+        }
+        v={{if eq .crit "owner"}}games{{else}}100000{{end}}
+        try; try /mnt; try /no/such/dir $v; try /mnt $v extra; try /etc/passwd $v
+      why: |
+        Two conditions, checked before find runs: the number of arguments ($#) and
+        whether "$1" is a directory. || between two commands means "or". See
+        CONDITIONAL EXPRESSIONS and Lists in `man bash`.
+  hints:
+    - "if [ $# -ne 2 ] || [ ! -d \"$1\" ]; then ... exit @rc@; fi"
+    - 'find "$1" -type f @test@ finds them.{{if eq .crit "size"}} The unit k is 1024 bytes.{{end}}'
+    - '{{if eq .act "copy"}}-exec cp -p {} /var/tmp/@w@/ \; copies each one, whatever its name.{{else if eq .act "delete"}}Add -print -delete at the end: it prints what it deletes, so you can count.{{else}}Print the list, then the same find again into wc -l.{{end}} n=$(find ... | wc -l) counts.'
+  solve:
+    node1: |
+      cat > /usr/local/bin/@name@ <<'EOF'
+      #!/bin/bash
+      if [ $# -ne 2 ] || [ ! -d "$1" ]; then
+          echo "Usage: @name@ DIR @arg@" >&2
+          exit @rc@
+      fi
+      n=$(find "$1" -type f @test@ | wc -l)
+      {{if eq .act "list"}}find "$1" -type f @test@
+      {{else if eq .act "copy"}}mkdir -p /var/tmp/@w@
+      find "$1" -type f @test@ -exec cp -p {} /var/tmp/@w@/ \;
+      {{else}}find "$1" -type f @test@ -delete
+      {{end}}echo "@mprint@"
+      EOF
+      chmod +x /usr/local/bin/@name@
+  explain: |
+    find does the searching and the acting; the script only checks its
+    arguments and passes them on. Quote "$1" and "$2". -exec CMD {} \; hands
+    over each name whole, so spaces do no harm. When you do need a loop:
+    find ... -print0 | while IFS= read -r -d '' f; do ...; done
+  also:
+    - name: a while loop over find -print0
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          [[ $# -eq 2 && -d $1 ]] || { echo "wrong arguments" >&2; exit @rc@; }
+          n=0
+          {{if eq .act "copy"}}[ -d /var/tmp/@w@ ] || mkdir /var/tmp/@w@
+          {{end}}while IFS= read -r -d '' f; do
+            {{if eq .act "list"}}echo "${f#"$1"/}"{{else if eq .act "copy"}}cp -a "$f" /var/tmp/@w@{{else}}rm -f "$f"{{end}}
+            ((n++))
+          done < <(find "$1" {{if eq .crit "size"}}-size +$(( $2 * 1024 ))c{{else}}@test@{{end}} -type f -print0)
+          echo "@mprint@"
+          EOF
+          chmod 755 /usr/local/bin/@name@
+  mistakes:
+    - name: the value is fixed in the script, and the arguments are not tested
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          set -- "$1" {{if eq .crit "size"}}100{{else if eq .crit "age"}}30{{else}}games{{end}}
+          n=$(find "$1" -type f @test@ | wc -l)
+          {{if eq .act "list"}}find "$1" -type f @test@
+          {{else if eq .act "copy"}}mkdir -p /var/tmp/@w@; find "$1" -type f @test@ -exec cp -p {} /var/tmp/@w@/ \;
+          {{else}}find "$1" -type f @test@ -delete
+          {{end}}echo "@mprint@"
+          EOF
+          chmod +x /usr/local/bin/@name@
+      fails: [the right files, 'wrong arguments']
+    - name: a for loop over the output of find, counted in a pipe
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/bash
+          [ $# = 2 ] && [ -d "$1" ] || { echo "wrong arguments" >&2; exit @rc@; }
+          {{if eq .act "copy"}}mkdir -p /var/tmp/@w@
+          {{end}}n=0
+          find "$1" -type f @test@ | while read -r f; do n=$((n + 1)); done
+          for f in $(find "$1" -type f @test@); do
+            {{if eq .act "list"}}echo "$f"{{else if eq .act "copy"}}cp -p "$f" /var/tmp/@w@{{else}}rm -f "$f"{{end}}
+          done 2>/dev/null
+          echo "@mprint@"
+          EOF
+          chmod +x /usr/local/bin/@name@
+      fails: [the right files, the last line is]
+
+- id: script-users
+  domain: scripts
+  title: "Script: act on every line of a file"
+  minutes: 12
+  watch: [scripts2]
+  reboot: false
+  vars:
+    act: [create, member]
+    name: {text: '{{if eq .act "create"}}addstaff{{else}}joingroups{{end}}'}
+    w: {pool: word}
+    s: {rows: [{sepname: colons, sep: ":"}, {sepname: commas, sep: ","}, {sepname: single spaces, sep: " "}]}
+    o:
+      rows:
+        - {o1: name, o2: shell, o3: group, m1: name, m2: group}
+        - {o1: name, o2: group, o3: shell, m1: name, m2: group}
+        - {o1: group, o2: name, o3: shell, m1: group, m2: name}
+    fields: {text: '{{if eq .act "create"}}@o1@@sep@@o2@@sep@@o3@{{else}}@m1@@sep@@m2@{{end}}'}
+    vars: {text: '{{if eq .act "create"}}@o1@ @o2@ @o3@{{else}}@m1@ @m2@{{end}}'}
+    u1: {pool: user}
+    u2: {pool: user}
+    u3: {pool: user}
+    g1: {pool: group}
+    g2: {pool: group}
+    say: {rows: [{done: created, skip: exists}, {done: added, skip: skipped}, {done: new, skip: old}]}
+    frc: [1, 3, 5]
+    rc: [2, 4, 6]
+  text: |
+    On node1, write the script /usr/local/sbin/@name@ (executable). Its only
+    argument is a text file. The fields on each line are separated by @sepname@:
+          @fields@
+    Empty lines and lines that begin with # are ignored.
+
+    {{if eq .act "create"}}For each line the script
+    - prints "NAME: @skip@" and changes nothing, if the user exists already
+    - otherwise creates the user with that login shell and with that group as a
+      supplementary group, and prints "NAME: @done@". If there is no such group
+      yet, it creates the group first.
+    The exit status is 0.
+    {{else}}For each line the script
+    - adds the user to the group as a supplementary group and prints
+      "NAME: @done@". The user stays in all the groups they were in. All the
+      groups exist.
+    - prints "NAME: unknown" to standard error, if there is no such user, and
+      goes on with the next line.
+    The exit status is 0, or @frc@ if any user was unknown.
+    {{end}}
+    Without an argument, or if the file does not exist, it prints an error
+    message to standard error and exits with status @rc@.
+
+    Then run the script on /root/@w@.list.
+  setup:
+    node1: |
+      rm -f /usr/local/sbin/@name@
+      getent group @g1@ >/dev/null || groupadd @g1@
+      {{if eq .act "create"}}id @u3@ >/dev/null 2>&1 || useradd -s /bin/bash @u3@
+      row() { name=$1 shell=$2 group=$3; echo "$@o1@@sep@$@o2@@sep@$@o3@"; }
+      { echo "# new staff @NONCE@"
+        row @u1@ /bin/sh @g1@
+        row @u2@ /sbin/nologin @g2@
+        echo
+        row @u3@ /bin/sh @g1@
+      } > /root/@w@.list
+      {{else}}getent group @g2@ >/dev/null || groupadd @g2@
+      getent group @w@team >/dev/null || groupadd @w@team
+      for u in @u1@ @u2@; do id $u >/dev/null 2>&1 || useradd -G @w@team $u; done
+      row() { name=$1 group=$2; echo "$@m1@@sep@$@m2@"; }
+      { echo "# group members @NONCE@"
+        row @u1@ @g1@
+        row @u3@ @g1@
+        echo
+        row @u2@ @g2@
+        row @u1@ @g2@
+      } > /root/@w@.list
+      {{end}}
+  checks:
+    - name: /usr/local/sbin/@name@ exists and is executable
+      run: |
+        [ -f /usr/local/sbin/@name@ ] || fail "the file does not exist"
+        [ -x /usr/local/sbin/@name@ ] || fail "not executable: mode $(stat -c %a /usr/local/sbin/@name@)"
+        /usr/local/sbin/@name@ >/dev/null 2>&1 </dev/null; rc=$?
+        [ $rc != 126 ] && [ $rc != 127 ] || fail "it cannot be started (status $rc): $(/usr/local/sbin/@name@ 2>&1 </dev/null | head -2)"
+      why: |
+        Two things make a text file a command: the execute bit (`ls -l`), and a first
+        line that names the interpreter, with nothing before the #!. Run it by its
+        name, as the grader does, not with `bash FILE`: that works without either.
+    - name: 'the users in /root/@w@.list {{if eq .act "create"}}exist with their shell and group{{else}}are in their groups{{end}}'
+      run: |
+        in_group() { id -nG $1 | tr ' ' '\n' | grep -qx $2; }
+        {{if eq .act "create"}}for x in @u1@:/bin/sh:@g1@ @u2@:/sbin/nologin:@g2@; do
+          IFS=: read -r u sh g <<< "$x"
+          id $u >/dev/null 2>&1 || fail "there is no user $u"
+          got=$(getent passwd $u | cut -d: -f7)
+          [ "$got" = $sh ] || fail "$u has the shell '$got'"
+          in_group $u $g || fail "$u is not in the group $g (now in: $(id -nG $u))"
+          [ "$(id -gn $u)" != $g ] || fail "$g is the primary group of $u"
+        done
+        [ "$(getent passwd @u3@ | cut -d: -f7)" = /bin/bash ] || fail "@u3@ existed before, but was changed"
+        ! in_group @u3@ @g1@ || fail "@u3@ existed before, but was changed"
+        {{else}}for u in @u1@ @u2@; do in_group $u @w@team || fail "$u has lost the group @w@team, which they were in before (now in: $(id -nG $u))"; done
+        for x in @u1@:@g1@ @u1@:@g2@ @u2@:@g2@; do in_group ${x%:*} ${x#*:} || fail "${x%:*} is not in the group ${x#*:} (now in: $(id -nG ${x%:*}))"; done
+        ! id @u3@ >/dev/null 2>&1 || fail "@u3@ did not exist and was not to be created"
+        {{end}}
+      why: |
+        Did you run the script on that file, after its last change? `id USER` and
+        `getent passwd USER` show what is there now. {{if eq .act "create"}}Watch the order of the fields
+        in the file, and which useradd option is for supplementary groups.{{else}}usermod replaces
+        the whole list of supplementary groups unless you ask it to append: see -a and -G in `man usermod`.{{end}}
+    - name: the script does the same for another file
+      run: |
+        s=/usr/local/sbin/@name@; [ -x $s ] || fail "there is no script yet"
+        t=$(mktemp -d); cd /
+        clean() { for u in labta labtb labtc; do userdel -rf $u; done; for g in labg1 labg2 labg3; do groupdel $g; done; rm -rf $t; }
+        clean >/dev/null 2>&1; mkdir -p $t; trap 'clean >/dev/null 2>&1' EXIT
+        in_group() { id -nG $1 | tr ' ' '\n' | grep -qx $2; }
+        groupadd labg1
+        {{if eq .act "create"}}useradd -s /bin/bash labtb
+        row() { name=$1 shell=$2 group=$3; echo "$@o1@@sep@$@o2@@sep@$@o3@"; }
+        { row labta /sbin/nologin labg2; echo; row labtb /bin/sh labg1; echo "# $(row labtx /bin/sh labg1)"; row labtc /bin/sh labg1; } > $t/list
+        out=$($s $t/list 2>/dev/null </dev/null); rc=$?
+        [ $rc = 0 ] || fail "exit status $rc"
+        want=$(printf '%s\n' "labta: @done@" "labtb: @skip@" "labtc: @done@")
+        [ "$out" = "$want" ] || fail "printed: $(echo $out | head -c 300) / expected: $(echo $want)"
+        ! id labtx >/dev/null 2>&1 || { userdel -r labtx; fail "a line that begins with # was used"; }
+        [ "$(getent passwd labta | cut -d: -f7)" = /sbin/nologin ] && [ "$(getent passwd labtc | cut -d: -f7)" = /bin/sh ] || fail "wrong shells: $(getent passwd labta labtc | cut -d: -f1,7 | tr '\n' ' ')"
+        for x in labta:labg2 labtc:labg1; do in_group ${x%:*} ${x#*:} || fail "${x%:*} is not in the group ${x#*:} (now in: $(id -nG ${x%:*}))"; done
+        [ "$(getent passwd labtb | cut -d: -f7)" = /bin/bash ] && ! in_group labtb labg1 || fail "an existing user was changed"
+        {{else}}groupadd labg2; groupadd labg3; useradd -G labg3 labta; useradd labtb
+        row() { name=$1 group=$2; echo "$@m1@@sep@$@m2@"; }
+        { row labta labg1; echo; row labtc labg1; echo "# $(row labtb labg1)"; row labtb labg2; row labta labg2; } > $t/list
+        out=$($s $t/list 2>$t/err </dev/null); rc=$?
+        in_group labta labg3 || fail "labta has lost the group labg3, which they were in before (now in: $(id -nG labta))"
+        [ "$out" = "$(printf '%s\n' "labta: @done@" "labtb: @done@" "labta: @done@")" ] || fail "standard output was: $(echo $out | head -c 300)"
+        grep -qx 'labtc: unknown' $t/err || fail "standard error was: $(head -3 $t/err)"
+        for x in labta:labg1 labta:labg2 labtb:labg2; do in_group ${x%:*} ${x#*:} || fail "${x%:*} is not in the group ${x#*:} (now in: $(id -nG ${x%:*}))"; done
+        ! in_group labtb labg1 || fail "a line that begins with # was used"
+        {{end}}
+      why: |
+        Read the file line by line and let `read` split each line into variables; IFS
+        says at which character. Skip comments and empty lines first. When a line
+        fails, go on with the next one. `bash -x SCRIPT FILE` shows every command
+        with its values. Useful pages: `man bash` (read, IFS),{{if eq .act "create"}} `man useradd`.{{else}} `man usermod`.{{end}}
+    - name: the exit status is @frc@ if any user was unknown, else 0
+      when: act=member
+      run: |
+        s=/usr/local/sbin/@name@; [ -x $s ] || fail "there is no script yet"
+        t=$(mktemp -d); trap 'rm -rf $t; userdel -rf labta >/dev/null 2>&1; groupdel labg1 >/dev/null 2>&1' EXIT
+        userdel -rf labta >/dev/null 2>&1; groupdel labg1 >/dev/null 2>&1
+        useradd labta; groupadd labg1
+        row() { name=$1 group=$2; echo "$@m1@@sep@$@m2@"; }
+        { row labtc labg1; row labta labg1; } > $t/some
+        row labta labg1 > $t/all
+        $s $t/some >/dev/null 2>&1 </dev/null; rc=$?
+        [ $rc = @frc@ ] || fail "one unknown user: exit status $rc"
+        $s $t/all >/dev/null 2>&1 </dev/null; rc=$?
+        [ $rc = 0 ] || fail "all users known: exit status $rc"
+      why: |
+        The status must remember a failure on any line, not only on the last. Keep it
+        in a variable that you use with `exit` at the end. If the loop is behind a pipe
+        (cat FILE | while ...), it runs in a shell of its own and the variable is lost.
+    - name: 'a missing file or argument: error on standard error, exit status @rc@'
+      run: |
+        s=/usr/local/sbin/@name@; [ -x $s ] || fail "there is no script yet"
+        for a in "" /no/such/file; do
+          out=$($s $a 2>/dev/null </dev/null); rc=$?
+          [ $rc = @rc@ ] || fail "called with '$a': exit status $rc"
+          [ -z "$out" ] || fail "called with '$a': this went to standard output: $out"
+          [ -n "$($s $a 2>&1 >/dev/null </dev/null)" ] || fail "called with '$a': nothing on standard error"
+        done
+      why: |
+        Test "$1" before the loop: [ ] has a test for an existing file, and with the
+        quotes it is false for a missing argument too. See CONDITIONAL EXPRESSIONS in
+        `man bash`.
+  hints:
+    - "while IFS='@sep@' read -r @vars@; do ... done < \"$1\" reads the fields of each line into variables."
+    - 'Skip a line with: [[ -z "$@m1@" || "$@m1@" == \#* ]] && continue (the first field of a comment line begins with #).'
+    - '{{if eq .act "create"}}id "$name" tells you whether the user exists, getent group "$group" the same for the group. useradd -s SHELL -G GROUP NAME.{{else}}id "$name" tells you whether the user exists. usermod -aG GROUP NAME keeps the other groups.{{end}}'
+  solve:
+    node1: |
+      cat > /usr/local/sbin/@name@ <<'EOF'
+      #!/bin/bash
+      if [ ! -f "$1" ]; then
+          echo "Usage: @name@ FILE" >&2
+          exit @rc@
+      fi
+      status=0
+      while IFS='@sep@' read -r @vars@; do
+          [[ -z "$@m1@" || "$@m1@" == \#* ]] && continue
+          {{if eq .act "create"}}if id "$name" >/dev/null 2>&1; then
+              echo "$name: @skip@"
+          else
+              getent group "$group" >/dev/null || groupadd "$group"
+              useradd -s "$shell" -G "$group" "$name"
+              echo "$name: @done@"
+          fi{{else}}if id "$name" >/dev/null 2>&1; then
+              usermod -aG "$group" "$name"
+              echo "$name: @done@"
+          else
+              echo "$name: unknown" >&2
+              status=@frc@
+          fi{{end}}
+      done < "$1"
+      exit $status
+      EOF
+      chmod +x /usr/local/sbin/@name@
+      /usr/local/sbin/@name@ /root/@w@.list || true
+  explain: |
+    `while read` is the loop for lines of a file. IFS set in front of read
+    applies to that one command only. -r keeps backslashes as they are.
+    Redirect the file into the loop (done < "$1") instead of piping cat into
+    it: then variables set in the loop are still there afterwards.
+  also:
+    - name: comments removed with grep, fields with cut
+      do:
+        node1: |
+          cat > /usr/local/sbin/@name@ <<'EOF'
+          #!/bin/bash
+          [ $# -eq 1 ] && [ -r "$1" ] || { echo "no file" >&2; exit @rc@; }
+          rc=0
+          for line in $(grep -v -e '^#' -e '^$' "$1" | tr ' ' '|'); do
+            line=${line//|/ }
+            {{if eq .act "create"}}@o1@=$(cut -d'@sep@' -f1 <<< "$line"); @o2@=$(cut -d'@sep@' -f2 <<< "$line"); @o3@=$(cut -d'@sep@' -f3 <<< "$line")
+            if getent passwd $name >/dev/null; then echo "$name: @skip@"; continue; fi
+            groupadd -f $group
+            useradd $name; usermod -s $shell -G $group $name; echo "$name: @done@"
+            {{else}}@m1@=$(cut -d'@sep@' -f1 <<< "$line"); @m2@=$(cut -d'@sep@' -f2 <<< "$line")
+            if ! grep -q "^$name:" /etc/passwd; then echo "$name: unknown" >&2; rc=@frc@; continue; fi
+            gpasswd -a $name $group >/dev/null && echo "$name: @done@"
+            {{end}}
+          done
+          exit $rc
+          EOF
+          chmod 755 /usr/local/sbin/@name@
+          @name@ /root/@w@.list || true
+  mistakes:
+    - name: usermod -G without -a, and the status lost in a pipe
+      when: act=member
+      do:
+        node1: |
+          cat > /usr/local/sbin/@name@ <<'EOF'
+          #!/bin/bash
+          [ -f "$1" ] || { echo "no file" >&2; exit @rc@; }
+          status=0
+          grep -v -e '^#' -e '^$' "$1" | while IFS='@sep@' read -r @m1@ @m2@; do
+            if id "$name" >/dev/null 2>&1; then usermod -G "$group" "$name"; echo "$name: @done@"
+            else echo "$name: unknown" >&2; status=@frc@; fi
+          done
+          exit $status
+          EOF
+          chmod +x /usr/local/sbin/@name@
+          @name@ /root/@w@.list
+      fails: [are in their groups, does the same for another file, if any user was unknown]
+    - name: -g instead of -G, and comments not skipped
+      when: act=create
+      do:
+        node1: |
+          cat > /usr/local/sbin/@name@ <<'EOF'
+          #!/bin/bash
+          while IFS='@sep@' read -r @o1@ @o2@ @o3@; do
+            getent group "$group" >/dev/null || groupadd "$group"
+            useradd -s "$shell" -g "$group" "$name" && echo "$name: @done@" || echo "$name: @skip@"
+          done < "$1"
+          EOF
+          chmod +x /usr/local/sbin/@name@
+          @name@ /root/@w@.list
+      fails: [exist with their shell and group, does the same for another file, a missing file or argument]
+    - name: written but never run on the list
+      do:
+        node1: |
+          printf '#!/bin/bash\n[ -f "$1" ] || { echo "no file" >&2; exit @rc@; }\n' > /usr/local/sbin/@name@
+          chmod +x /usr/local/sbin/@name@
+      fails: ['the users in /root/@w@.list', does the same for another file]

@@ -53,7 +53,9 @@ go build -o rhcsa-lab ./lab
 
 - node1 is where you work; node2 is the NFS, NTP, web and repository server.
 - Every task starts from clean nodes, so there is nothing to snapshot or revert.
-- `rhcsa-lab exam start` runs a timed mock exam.
+- Names, sizes, ports and faults are drawn again every time a task comes back, so you can't pass by remembering the last answer.
+- When a check fails, try `why` before `hint` or `solution`: it says what the check is about and where to look, not the fix.
+- `rhcsa-lab exam start` runs a timed mock exam; `rhcsa-lab exam review` goes over what went wrong.
 
 If you would rather use real RHEL 10: the Red Hat Developer Subscription for Individuals is free (developers.redhat.com). Download the DVD ISO and build two VMs in virt-manager with 2-3 extra disks each.
 
@@ -67,7 +69,7 @@ If you would rather use real RHEL 10: the Red Hat Developer Subscription for Ind
 - Rule: every time a card teaches a command, run it in the lab at least once.
 
 **Weeks 5–6: drills, speed, and breaking things**
-- Timed drills by domain, for example:
+- Timed drills by domain (`rhcsa-lab practise storage`, `practise security` and so on), for example:
   - storage: partition + LV + fstab + reboot in under 10 min
   - web server on a custom port with SELinux + firewall in under 10 min
   - user/group/sudo batch in under 5 min
@@ -82,7 +84,7 @@ If you would rather use real RHEL 10: the Red Hat Developer Subscription for Ind
 **Weeks 7–8: full mock exams**
 - Run them under exam conditions: 3 hours, no internet, no notes, two VMs, reboot both at the end, then grade yourself honestly.
 - Sources: `rhcsa-lab exam start`, van Vugt's 4 exams, Ghori's 4, the RHLS course review labs, then CertForged or chlebik for variety.
-- After each mock, add cards for whatever you got wrong.
+- After each mock, run `rhcsa-lab exam review`, practise the tasks that failed, and add cards for whatever you got wrong.
 - **You're ready when** you pass 2–3 *different* mocks comfortably and finish with about 30 minutes left for checking.
 
 ## On exam day

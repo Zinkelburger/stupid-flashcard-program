@@ -5,48 +5,207 @@
   title: Add a package repository and install from it
   minutes: 5
   watch: [rpmrepo]
+  nodes: [node1, node2]
   reboot: false
   uses: [yum-repos]
+  vars:
+    repo: {pool: word}
+    word: {pool: word}
+    pkg: {text: "lab-@word@"}
+    dir: {pool: dir}
+    from: [http, disk]
+    url: {text: "{{if eq .from \"disk\"}}file:///srv/@dir@{{else}}http://node2.lab.example.com/@dir@{{end}}"}
+    gpg: ["off", key]
+    state: ["on", "off"]
   text: |
-    node2 serves a package repository at
+    {{if eq .from "disk"}}The directory /srv/@dir@ on node1 is a complete package repository.
+    {{else}}node2 serves a package repository at
 
-        http://node2.lab.example.com/repo
+        @url@
 
-    On node1, configure it as a repository with the ID "lab-extras". Its
-    packages are not signed, so GPG checking has to be off for it. Then
-    install the package "lab-hello" from it.
+    {{end}}On node1, configure it as a repository with the ID "lab-@repo@".
+    {{if eq .gpg "off"}}Its packages are not signed, so GPG checking has to be off for this
+    repository, and only for this one.{{else}}Its packages are signed. GPG checking is on for it, with the key
+
+        {{if eq .from "disk"}}/srv/@dir@{{else}}@url@{{end}}/RPM-GPG-KEY-lab{{end}}
+
+    {{if eq .state "off"}}The repository is disabled by default, to be used only when it is asked for
+    on the command line.
+
+    {{end}}Then install the package "@pkg@" from it.
+  setup:
+    node2: |
+      top=/root/build-@word@; mkdir -p $top /var/www/html/@dir@
+      cat > $top/p.spec <<'EOF'
+      Name: @pkg@
+      Version: 1.0
+      Release: 1
+      Summary: Practice package for the RHCSA lab
+      License: MIT
+      BuildArch: noarch
+      %description
+      A tiny package that only exists in a lab repository on node2.
+      %install
+      mkdir -p %{buildroot}/usr/bin
+      printf '#!/bin/sh\necho "hello from @pkg@"\n' > %{buildroot}/usr/bin/@pkg@
+      chmod 755 %{buildroot}/usr/bin/@pkg@
+      %files
+      /usr/bin/@pkg@
+      EOF
+      rpmbuild -bb --define "_topdir $top" $top/p.spec >$top/log 2>&1 || { tail -5 $top/log; exit 1; }
+      cp $top/RPMS/noarch/*.rpm /var/www/html/@dir@/
+      {{if eq .gpg "key"}}
+      export GNUPGHOME=$top/gpg; mkdir -m 700 $GNUPGHOME
+      gpg --batch --quiet --passphrase '' --quick-gen-key 'Lab packages <@dir@@lab.example.com>' rsa3072 sign never
+      python3 - /var/www/html/@dir@/*.rpm <<'EOF'
+      import os, rpm, sys
+      rpm.addMacro('_gpg_name', '@dir@@lab.example.com')
+      rpm.addMacro('_gpg_path', os.environ['GNUPGHOME'])
+      sys.exit(not all([rpm.addSign(p) for p in sys.argv[1:]]))
+      EOF
+      gpg --export -a > /var/www/html/@dir@/RPM-GPG-KEY-lab
+      gpgconf --kill all
+      {{end}}
+      createrepo_c -q /var/www/html/@dir@
+      {{if eq .from "disk"}}
+      cd /var/www/html; tar -cf @dir@.tar @dir@; rm -r @dir@   # node1 fetches it
+      {{end}}
+      restorecon -R /var/www/html
+    node1: |
+      {{if eq .from "disk"}}
+      curl -fsS http://node2.lab.example.com/@dir@.tar | tar -C /srv -x --no-same-owner
+      {{end}}
   checks:
-    - name: repository lab-extras is configured and enabled
+    - name: repository lab-@repo@ is configured and {{if eq .state "on"}}enabled{{else}}disabled by default{{end}}
       run: |
-        dnf -q repolist --enabled 2>/dev/null | awk '{print $1}' | grep -qx lab-extras || fail "dnf repolist does not show lab-extras"
-    - name: its baseurl is http://node2.lab.example.com/repo and gpgcheck is off
+        dnf -q repolist {{if eq .state "on"}}--enabled{{else}}--disabled{{end}} 2>/dev/null | awk '{print $1}' | grep -qx 'lab-@repo@' || fail "dnf repolist --all: $(dnf -q repolist --all 2>&1 | grep -w 'lab-@repo@' || echo 'no repository lab-@repo@')"
+      why: |
+        dnf reads the files in /etc/yum.repos.d whose names end in .repo. The repository
+        ID is what stands in square brackets, not the name= line and not the name of the
+        file. `dnf repolist --all` shows every ID and whether it is enabled.
+    - name: its baseurl is @url@
       run: |
-        url=$(repo_opt lab-extras baseurl)
-        [ "${url%/}" = "http://node2.lab.example.com/repo" ] || [ "${url%/}" = "http://node2/repo" ] || [ "${url%/}" = "http://172.25.250.11/repo" ] || fail "baseurl is '$url'"
-        g=$(repo_opt lab-extras gpgcheck)
-        [ "$g" = 0 ] || [ "$g" = false ] || [ "$g" = no ] || fail "gpgcheck is '$g'"
-    - name: package lab-hello is installed
+        # id|gpgcheck|baseurl|gpgkey of every repository, as dnf itself understands them
+        repos() { python3 -c '
+        import dnf
+        b = dnf.Base(); b.conf.read(); b.conf.substitutions.update_from_etc("/"); b.read_all_repos()
+        for r in b.repos.values(): print(r.id, r.gpgcheck, *r.baseurl[:1] or [""], *r.gpgkey[:1] or [""], sep="|")'; }
+        url=$(repos | awk -F'|' '$1=="lab-@repo@"{print $3}'); url=${url%/}
+        case "$url" in
+          {{if eq .from "disk"}}file:///srv/@dir@|file:/srv/@dir@|file://localhost/srv/@dir@{{else}}@url@|http://node2/@dir@|http://172.25.250.11/@dir@{{end}}) ;;
+          *) fail "baseurl is '$url'" ;;
+        esac
+      why: |
+        baseurl is the directory that contains repodata/, not the directory above it and
+        not a package. {{if eq .from "disk"}}It is a URL for a local directory too: file:// followed by the absolute
+        path, so three slashes in a row. {{end}}A wrong one shows as "Failed to download
+        metadata". Test the address with curl, adding /repodata/repomd.xml.
+    - name: GPG checking is {{if eq .gpg "off"}}off for this repository only{{else}}on, with the repository's key{{end}}
       run: |
-        rpm -q lab-hello >/dev/null || fail "lab-hello is not installed"
+        # id|gpgcheck|baseurl|gpgkey of every repository, as dnf itself understands them
+        repos() { python3 -c '
+        import dnf
+        b = dnf.Base(); b.conf.read(); b.conf.substitutions.update_from_etc("/"); b.read_all_repos()
+        for r in b.repos.values(): print(r.id, r.gpgcheck, *r.baseurl[:1] or [""], *r.gpgkey[:1] or [""], sep="|")'; }
+        IFS='|' read -r id check _ key < <(repos | grep '^lab-@repo@|')
+        [ -n "$id" ] || fail "no repository lab-@repo@"
+        {{if eq .gpg "off"}}
+        [ $check = False ] || fail "gpgcheck is on for lab-@repo@"
+        others=$(repos | awk -F'|' '$1!="lab-@repo@" && $2=="False"{print $1}' | xargs)
+        [ -z "$others" ] || fail "gpgcheck is also off for: $others"
+        ! grep -Eiq '^gpgcheck *= *(0|no|false|off)' /etc/dnf/dnf.conf || fail "gpgcheck is off for all repositories in /etc/dnf/dnf.conf"
+        {{else}}
+        [ $check = True ] || fail "gpgcheck is off for lab-@repo@"
+        [ -n "$key" ] || fail "there is no gpgkey"
+        cmp -s <(curl -s --max-time 10 "$key") <(curl -s --max-time 10 @url@/RPM-GPG-KEY-lab) || fail "gpgkey is '$key', which is not the key of the repository"
+        {{end}}
+      why: |
+        gpgcheck decides whether dnf refuses packages without a good signature; gpgkey
+        says where the public key is (http:// or file://). An option in the
+        repository's own section overrides the value in /etc/dnf/dnf.conf, where
+        checking is on. `man dnf.conf`, REPO OPTIONS.
+    - name: package @pkg@ is installed
+      run: |
+        rpm -q @pkg@ >/dev/null || fail "@pkg@ is not installed"
+      why: |
+        Read the error that dnf gives: "No match for argument" means the repository is not
+        used, "Failed to download metadata" a wrong address, "GPG check FAILED" or "not
+        signed" a problem with the key options.
   hints:
     - "A repository is an INI section in a file ending in .repo under /etc/yum.repos.d. The section name is the repository ID."
-    - "The options you need: name, baseurl, enabled, gpgcheck. `man dnf.conf` documents them under REPO OPTIONS."
+    - "The options you need: name, baseurl, enabled, gpgcheck{{if eq .gpg \"key\"}}, gpgkey{{end}}. `man dnf.conf` documents them under REPO OPTIONS."
+    - "{{if eq .from \"disk\"}}A local directory is written as file:// plus its absolute path: baseurl=@url@.{{end}}"
     - "`dnf config-manager --add-repo URL` writes a file for you, but with a generated ID, so you would have to edit it."
+    - "{{if eq .state \"off\"}}A disabled repository is used for one command with dnf --enablerepo=ID.{{end}}"
   solve:
     node1: |
-      cat > /etc/yum.repos.d/lab-extras.repo <<'EOF'
-      [lab-extras]
-      name=Lab extras
-      baseurl=http://node2.lab.example.com/repo
-      enabled=1
-      gpgcheck=0
+      # by hand: vim /etc/yum.repos.d/lab-@repo@.repo, and write the lines between the EOFs
+      cat > /etc/yum.repos.d/lab-@repo@.repo <<'EOF'
+      [lab-@repo@]
+      name=Lab @repo@
+      baseurl=@url@
+      enabled={{if eq .state "on"}}1{{else}}0{{end}}
+      {{if eq .gpg "off"}}gpgcheck=0{{else}}gpgcheck=1
+      gpgkey=@url@/RPM-GPG-KEY-lab{{end}}
       EOF
-      dnf -y install lab-hello
+      dnf -y {{if eq .state "off"}}--enablerepo=lab-@repo@ {{end}}install @pkg@
   explain: |
-    Check with `dnf repolist` and `dnf repoinfo lab-extras`. If the exam gives
-    you a repository without a key, gpgcheck=0 is expected; with a key, set
-    gpgcheck=1 and gpgkey=URL-or-file. A typo in baseurl shows up as a
-    "Failed to download metadata" error on the next dnf command.
+    Check with `dnf repolist --all` and `dnf repoinfo lab-@repo@`. If the exam
+    gives you a repository without a key, gpgcheck=0 is expected; with a key,
+    set gpgcheck=1 and gpgkey=URL-or-file. A typo in baseurl shows up as a
+    "Failed to download metadata" error on the next dnf command. With
+    enabled=0 the repository stays out of the way until you say
+    `dnf --enablerepo=ID install PACKAGE`. A repository can be a directory on
+    the disk, a mounted DVD for example: baseurl=file:///mnt/BaseOS.
+  also:
+    - name: with dnf config-manager, then the ID corrected
+      do:
+        node1: |
+          dnf config-manager --add-repo @url@/
+          f=$(grep -l '@url@' /etc/yum.repos.d/*.repo)
+          sed -i 's/^\[.*/[lab-@repo@]/' "$f"
+          {{if eq .gpg "off"}}echo 'gpgcheck = False' >> "$f"
+          {{else}}curl -s -o /etc/pki/rpm-gpg/lab-@repo@ @url@/RPM-GPG-KEY-lab
+          echo 'gpgkey=file:///etc/pki/rpm-gpg/lab-@repo@' >> "$f"{{end}}
+          dnf -y install @pkg@
+          {{if eq .state "off"}}dnf config-manager --set-disabled lab-@repo@{{end}}
+    - name: a plain path as the baseurl
+      when: from=disk
+      do:
+        node1: |
+          printf '[lab-@repo@]\nname=lab\nbaseurl=/srv/@dir@\n' > /etc/yum.repos.d/local.repo
+          printf '{{if eq .gpg "off"}}gpgcheck=0{{else}}gpgkey=file:///srv/@dir@/RPM-GPG-KEY-lab{{end}}\nenabled={{if eq .state "on"}}1{{else}}0{{end}}\n' >> /etc/yum.repos.d/local.repo
+          dnf -y --repo lab-@repo@ install @pkg@
+  mistakes:
+    - name: nothing said about gpgcheck, enabled not thought of
+      when: gpg=off, state=off
+      do:
+        node1: |
+          printf '[lab-@repo@]\nname=lab\nbaseurl=@url@\n' > /etc/yum.repos.d/lab.repo
+          dnf -y install @pkg@
+      fails: [disabled by default, GPG checking is off, package @pkg@ is installed]
+    - name: gpgcheck switched off in the files of the other repositories too
+      when: gpg=off, state=on
+      do:
+        node1: |
+          printf '[lab-@repo@]\nname=lab\nbaseurl=@url@\ngpgcheck=0\n' > /etc/yum.repos.d/lab.repo
+          sed -i 's/^gpgcheck=1/gpgcheck=0/' /etc/yum.repos.d/almalinux-extras.repo
+          dnf -y install @pkg@
+      fails: [GPG checking is off for this repository only]
+    - name: gpgcheck switched off instead of using the key, wrong ID
+      when: gpg=key
+      do:
+        node1: |
+          printf '[lab]\nname=lab-@repo@\nbaseurl=@url@\ngpgcheck=0\nenabled=1\n' > /etc/yum.repos.d/lab-@repo@.repo
+          dnf -y install @pkg@
+      fails: [repository lab-@repo@ is configured, "GPG checking is on"]
+    - name: a slash too few in the address of a local directory
+      when: from=disk
+      do:
+        node1: |
+          printf '[lab-@repo@]\nname=lab\nbaseurl=file://srv/@dir@\nenabled=1\ngpgcheck=0\n' > /etc/yum.repos.d/lab.repo
+          dnf -y install @pkg@
+      fails: ["its baseurl is", package @pkg@ is installed]
 
 - id: sw-repo-base
   domain: software
@@ -55,154 +214,1006 @@
   reboot: false
   late: true
   uses: [yum-repos]
+  vars:
+    start: [none, broken, broken]
+    ids:
+      rows:
+        - {b: baseos, a: appstream}
+        - {b: alma-baseos, a: alma-appstream}
+        - {b: BaseOS, a: AppStream}
+    fault: [url, key, signature]
+    want:
+      rows:
+        - {pkg: zsh}
+        - {pkg: tcsh}
+        - {pkg: whois}
+        - {pkg: dos2unix}
+        - {pkg: telnet}
   text: |
-    node1 has no package repositories configured. Set up the two it needs:
+    {{if eq .start "none"}}node1 has no package repositories configured. Set up the two it needs:{{else}}Installing packages on node1 fails or finds nothing: there are mistakes in
+    /etc/yum.repos.d/almalinux.repo. node1 needs these two repositories,
+    both enabled:{{end}}
 
         BaseOS     https://repo.almalinux.org/almalinux/10/BaseOS/x86_64/os/
         AppStream  https://repo.almalinux.org/almalinux/10/AppStream/x86_64/os/
 
-    Use the repository IDs "baseos" and "appstream". GPG checking stays on;
+    Use the repository IDs "@b@" and "@a@". GPG checking stays on;
     the key is on the system at /etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10.
-    Then install the package "zsh".
+    Then install the package "@pkg@".
   setup:
     node1: |
       rm -f /etc/yum.repos.d/*.repo
+      {{if eq .start "broken"}}
+      cat > /etc/yum.repos.d/almalinux.repo <<'EOF'
+      [@b@]
+      name=AlmaLinux 10 BaseOS
+      baseurl=https://repo.almalinux.org/almalinux/10/{{if eq .fault "url"}}BaseOs/x86_64/{{else}}BaseOS/x86_64/os/{{end}}
+      enabled=1
+      gpgcheck=1
+      gpgkey=file:///etc/pki/rpm-gpg/{{if eq .fault "key"}}RPM-GPG-KEY-redhat-release{{else}}RPM-GPG-KEY-AlmaLinux-10{{end}}
+
+      [@a@]
+      name=AlmaLinux 10 AppStream
+      baseurl=https://repo.almalinux.org/almalinux/10/AppStream/x86_64/os/
+      enabled=0
+      {{if eq .fault "signature"}}gpgcheck=0{{else}}gpgcheck=1
+      gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10{{end}}
+      EOF
+      {{end}}
       dnf clean metadata >/dev/null 2>&1 || true
   checks:
-    - name: repositories baseos and appstream are enabled
+    - name: repositories @b@ and @a@ are enabled
       run: |
         l=$(dnf -q repolist --enabled 2>/dev/null | awk '{print $1}')
-        echo "$l" | grep -qx baseos || fail "no enabled repository 'baseos' (found: $(echo $l))"
-        echo "$l" | grep -qx appstream || fail "no enabled repository 'appstream' (found: $(echo $l))"
+        echo "$l" | grep -qx @b@ || fail "no enabled repository '@b@' (found: $(echo $l))"
+        echo "$l" | grep -qx @a@ || fail "no enabled repository '@a@' (found: $(echo $l))"
+      why: |
+        `dnf repolist --all` shows every repository that dnf knows, by ID, and whether
+        it is enabled. The ID is the text in square brackets; each repository needs a
+        section of its own in a file ending in .repo.
     - name: both point at the given URLs
       run: |
-        for r in baseos:BaseOS appstream:AppStream; do
-          url=$(repo_opt ${r%%:*} baseurl); url=${url%/}
-          url=${url//\$basearch/x86_64}; url=${url//\$releasever/10}
-          [ "$url" = "https://repo.almalinux.org/almalinux/10/${r##*:}/x86_64/os" ] || fail "${r%%:*} baseurl is '$url'"
+        # id|gpgcheck|baseurl|gpgkey of every repository, as dnf itself understands them
+        repos() { python3 -c '
+        import dnf
+        b = dnf.Base(); b.conf.read(); b.conf.substitutions.update_from_etc("/"); b.read_all_repos()
+        for r in b.repos.values(): print(r.id, r.gpgcheck, *r.baseurl[:1] or [""], *r.gpgkey[:1] or [""], sep="|")'; }
+        for r in @b@:BaseOS @a@:AppStream; do
+          url=$(repos | awk -F'|' -v id=${r%%:*} '$1==id{print $3}')
+          [ "${url%/}" = "https://repo.almalinux.org/almalinux/10/${r##*:}/x86_64/os" ] || fail "${r%%:*} baseurl is '$url'"
         done
+      why: |
+        The address is case sensitive and has to be the directory that holds repodata/.
+        `dnf repoinfo` shows what dnf uses; `curl -I` with the address plus
+        repodata/repomd.xml shows whether there is a repository.
     - name: GPG checking is on with the AlmaLinux key
       run: |
-        for r in baseos appstream; do
-          g=$(repo_opt $r gpgcheck)
-          [ "$g" = 1 ] || [ "$g" = true ] || [ "$g" = yes ] || fail "$r: gpgcheck is '$g'"
-          repo_opt $r gpgkey | grep -q 'RPM-GPG-KEY-AlmaLinux-10' || fail "$r: gpgkey is '$(repo_opt $r gpgkey)'"
+        # id|gpgcheck|baseurl|gpgkey of every repository, as dnf itself understands them
+        repos() { python3 -c '
+        import dnf
+        b = dnf.Base(); b.conf.read(); b.conf.substitutions.update_from_etc("/"); b.read_all_repos()
+        for r in b.repos.values(): print(r.id, r.gpgcheck, *r.baseurl[:1] or [""], *r.gpgkey[:1] or [""], sep="|")'; }
+        for r in @b@ @a@; do
+          IFS='|' read -r id check _ key < <(repos | grep "^$r|")
+          [ -n "$id" ] || fail "no repository $r"
+          [ $check = True ] || fail "$r: gpgcheck is off"
+          echo "$key" | grep -Eq '^file://+etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10$' || fail "$r: gpgkey is '$key'"
         done
-    - name: package zsh is installed
+      why: |
+        Every package is signed; gpgcheck makes dnf verify it, gpgkey names the public
+        key as a URL. For a local file that is file:// followed by the absolute path,
+        so three slashes. `man dnf.conf`, REPO OPTIONS. Switching the check off makes
+        the error go away, not the risk.
+    - name: package @pkg@ is installed
       run: |
-        rpm -q zsh >/dev/null || fail "zsh is not installed"
+        rpm -q @pkg@ >/dev/null || fail "@pkg@ is not installed"
+      why: |
+        This is the test that the repositories work. If dnf refuses, read its first
+        error line: it names the repository and the address or key that failed.
   hints:
     - "One .repo file can hold several [sections]. Each needs name, baseurl, enabled and gpgcheck."
     - "A local key file is written as gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10 (three slashes)."
     - "Test with `dnf repolist` and `dnf makecache` before installing."
   solve:
     node1: |
+      # by hand: vim /etc/yum.repos.d/{{if eq .start "broken"}}almalinux.repo, and correct it to the lines between the EOFs{{else}}base.repo, and write the lines between the EOFs{{end}}
+      rm -f /etc/yum.repos.d/almalinux.repo
       cat > /etc/yum.repos.d/base.repo <<'EOF'
-      [baseos]
+      [@b@]
       name=BaseOS
       baseurl=https://repo.almalinux.org/almalinux/10/BaseOS/x86_64/os/
       enabled=1
       gpgcheck=1
       gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10
 
-      [appstream]
+      [@a@]
       name=AppStream
       baseurl=https://repo.almalinux.org/almalinux/10/AppStream/x86_64/os/
       enabled=1
       gpgcheck=1
       gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10
       EOF
-      dnf -y install zsh
+      dnf -y install @pkg@
   explain: |
     Do this first on the exam: until the repositories work you cannot install
     anything, and several other tasks need packages. On real RHEL the key is
     /etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release. `man dnf.conf`, section
     REPO OPTIONS, has every option if you blank on a name.
+  also:
+    - name: the existing file corrected in place, with variables in the URLs
+      when: start=broken
+      do:
+        node1: |
+          f=/etc/yum.repos.d/almalinux.repo
+          sed -i -e 's|^baseurl=.*/10/Base.*|baseurl=https://repo.almalinux.org/almalinux/$releasever/BaseOS/$basearch/os|' \
+            -e '/^gpgkey/d' -e '/^gpgcheck/d' -e 's/^enabled=.*/enabled=1/' \
+            -e 's|^name=.*|&\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-$releasever|' $f
+          dnf -y install @pkg@
+  mistakes:
+    - name: gpgcheck off to get rid of the errors, one URL copied and not changed
+      do:
+        node1: |
+          printf '[@b@]\nname=b\nbaseurl=https://repo.almalinux.org/almalinux/10/BaseOS/x86_64/os/\ngpgcheck=0\nenabled=1\n' > /etc/yum.repos.d/almalinux.repo
+          printf '[@a@]\nname=a\nbaseurl=https://repo.almalinux.org/almalinux/10/BaseOS/x86_64/os/\ngpgcheck=0\nenabled=1\n' >> /etc/yum.repos.d/almalinux.repo
+      fails: [both point at the given URLs, GPG checking is on, "package @pkg@ is installed"]
 
 - id: sw-packages
   domain: software
   title: Find, install and remove packages
   minutes: 5
   reboot: false
+  vars:
+    find:
+      rows:
+        - {cmd: mdadm, cpkg: mdadm}
+        - {cmd: iostat, cpkg: sysstat}
+        - {cmd: nc, cpkg: nmap-ncat}
+        - {cmd: smartctl, cpkg: smartmontools}
+        - {cmd: strace, cpkg: strace}
+        - {cmd: whois, cpkg: whois}
+    file:
+      - /etc/chrony.conf
+      - /etc/login.defs
+      - /etc/crontab
+      - /etc/nfs.conf
+      - /etc/exports
+      - /usr/bin/crontab
+      - /usr/bin/dig
+      - /usr/sbin/lvs
+    remove: [nano, tree, lsof]
+    word: {pool: word}
   text: |
     On node1:
 
-    1. The command "mdadm" is not installed. Find the package that provides
+    1. The command "@cmd@" is not installed. Find the package that provides
        it and install it.
-    2. Write the name of the package that owns the file /etc/chrony.conf to
-       /root/owner.txt (the name only, no version).
-    3. Remove the package "nano".
+    2. Write the name of the package that owns the file @file@ to
+       /root/@word@.txt (the name only, no version).
+    3. Remove the package "@remove@".
   setup:
     node1: |
-      rpm -q nano >/dev/null 2>&1 || dnf -y -q install nano
-      rm -f /root/owner.txt
+      rpm -q @remove@ >/dev/null 2>&1 || dnf -y -q install @remove@
+      rm -f /root/@word@.txt
   checks:
-    - name: the mdadm command is installed
+    - name: the @cmd@ command is installed, from a package
       run: |
-        command -v mdadm >/dev/null || fail "mdadm: command not found"
-    - name: /root/owner.txt names the package that owns /etc/chrony.conf
+        p=$(command -v @cmd@) || fail "@cmd@: command not found"
+        rpm -qf "$(readlink -f "$p")" >/dev/null 2>&1 || fail "$p does not belong to a package"
+      why: |
+        Package and command often have different names. dnf can search the repositories
+        for the package that contains a certain file, also when you only know the end of
+        the path. Look for "provides" in `man dnf`.
+    - name: /root/@word@.txt names the package that owns @file@
       run: |
-        [ -f /root/owner.txt ] || fail "/root/owner.txt does not exist"
-        [ "$(tr -d '[:space:]' < /root/owner.txt)" = "$(rpm -qf --qf '%{NAME}' /etc/chrony.conf)" ] || fail "found '$(cat /root/owner.txt)'"
-    - name: nano is removed
+        [ -f /root/@word@.txt ] || fail "/root/@word@.txt does not exist"
+        [ "$(tr -d '[:space:]' < /root/@word@.txt)" = "$(rpm -qf --qf '%{NAME}' @file@)" ] || fail "found '$(cat /root/@word@.txt)'"
+      why: |
+        For a file that is on the disk, the rpm database knows the owner; no repository
+        is needed. The answer comes as name-version-release.arch, but only the name was
+        asked for. `man rpm`, PACKAGE SELECTION OPTIONS.
+    - name: "@remove@ is removed"
       run: |
-        ! rpm -q nano >/dev/null 2>&1 || fail "nano is still installed"
+        ! rpm -q @remove@ >/dev/null 2>&1 || fail "@remove@ is still installed"
+      why: |
+        `rpm -q @remove@` asks the database whether a package is installed. dnf removes a
+        package and says what else would go with it: read that list before you say yes.
   hints:
-    - "dnf provides '*/mdadm' searches every repository for a file with that name."
+    - "dnf provides '*/@cmd@' searches every repository for a file with that name."
     - "For a file that is already on disk, rpm -qf FILE says which installed package owns it."
   solve:
     node1: |
-      dnf -y install mdadm
-      rpm -qf --qf '%{NAME}\n' /etc/chrony.conf > /root/owner.txt
-      dnf -y remove nano
+      # by hand: dnf provides '*/@cmd@' names the package, rpm -qf @file@
+      # the owner; write its name without the version: echo NAME > /root/@word@.txt
+      dnf provides '*/@cmd@' | grep -w @cpkg@
+      dnf -y install @cpkg@
+      rpm -qf --qf '%{NAME}\n' @file@ > /root/@word@.txt
+      dnf -y remove @remove@
   explain: |
     dnf provides PATH: which package (installed or not) ships this file.
     rpm -qf FILE: which installed package owns it. rpm -ql PKG lists a
     package's files, rpm -qc its config files, rpm -qi its description.
     dnf repoquery -l PKG lists files of a package you have not installed.
+    `dnf install /usr/bin/COMMAND` finds the package and installs it in one go.
+  also:
+    - name: installed by path, removed with rpm
+      do:
+        node1: |
+          dnf -y install /usr/bin/@cmd@ || dnf -y install /usr/sbin/@cmd@
+          dnf -q repoquery --installed --file @file@ --qf '%{name}' > /root/@word@.txt
+          rpm -e @remove@
+  mistakes:
+    - name: command name taken for the package name, answer with the version
+      when: cmd=iostat|nc|smartctl
+      do:
+        node1: |
+          dnf -y install @cmd@
+          rpm -qf @file@ > /root/@word@.txt
+          dnf -y remove @remove@
+      # dnf finds nmap-ncat under the name nc, so only the version is wrong there.
+      fails: ['{{if eq .cmd "nc"}}names the package that owns{{else}}the @cmd@ command is installed{{end}}', names the package that owns]
+
+- id: sw-local-rpm
+  domain: software
+  title: Install a package from a file
+  minutes: 4
+  nodes: [node1, node2]
+  reboot: false
+  vars:
+    w1: {pool: word}
+    w2: {pool: word}
+    pkg: {text: "lab-@w1@"}
+    lib: {text: "lab-@w2@-libs"}
+    dir: {pool: dir}
+    from: [disk, http]
+    dep: ["yes", "no", "yes"]
+    versions:
+      rows:
+        - {want: "1.2", decoy: "1.4"}
+        - {want: "2.0", decoy: "2.1"}
+        - {want: "2.1", decoy: "1.9"}
+        - {want: "0.9", decoy: "1.0"}
+  text: |
+    {{if eq .from "disk"}}The directory /root/@dir@ on node1 holds package files.{{else}}node2 offers package files for download at
+
+        http://node2.lab.example.com/@dir@/
+
+    This is a plain directory, not a package repository.{{end}}
+
+    On node1, install version @want@ of the package "@pkg@" from there.
+    The command @pkg@ must work afterwards.
+  setup:
+    node2: |
+      top=/root/build-@w1@; mkdir -p $top /var/www/html/@dir@
+      build() {
+        cat > $top/$1-$2.spec <<EOF
+      Name: $1
+      Version: $2
+      Release: 1
+      Summary: Practice package for the RHCSA lab
+      License: MIT
+      BuildArch: noarch
+      $3
+      %description
+      A tiny package for the RHCSA lab.
+      %install
+      mkdir -p %{buildroot}$(dirname $4)
+      cat > %{buildroot}$4 <<'END'
+      $5
+      END
+      chmod 755 %{buildroot}$4
+      %files
+      $4
+      EOF
+        rpmbuild -bb --define "_topdir $top" $top/$1-$2.spec >$top/log 2>&1 || { tail -5 $top/log; exit 1; }
+      }
+      {{if eq .dep "yes"}}
+      build @lib@ 1.0 '' /usr/share/@lib@/greeting 'greeting="hello from @pkg@"'
+      for v in @want@ @decoy@; do build @pkg@ $v 'Requires: @lib@' /usr/bin/@pkg@ "$(printf '#!/bin/sh\n. /usr/share/@lib@/greeting && echo "$greeting" %s' $v)"; done
+      {{else}}
+      for v in @want@ @decoy@; do build @pkg@ $v '' /usr/bin/@pkg@ "$(printf '#!/bin/sh\necho "hello from @pkg@" %s' $v)"; done
+      {{end}}
+      cp $top/RPMS/noarch/*.rpm /var/www/html/@dir@/
+      restorecon -R /var/www/html/@dir@
+    node1: |
+      {{if eq .from "disk"}}
+      mkdir -p /root/@dir@; cd /root/@dir@
+      for f in @pkg@-@want@ @pkg@-@decoy@ {{if eq .dep "yes"}}@lib@-1.0{{end}}; do curl -fsSO http://node2.lab.example.com/@dir@/$f-1.noarch.rpm; done
+      {{end}}
+  checks:
+    - name: version @want@ of @pkg@ is installed
+      run: |
+        rpm -q @pkg@ >/dev/null || fail "the package @pkg@ is not installed"
+        [ "$(rpm -q --qf '%{VERSION}' @pkg@)" = @want@ ] || fail "installed: $(rpm -q @pkg@)"
+      why: |
+        The file name says name-version-release.arch, and `rpm -qip FILE` shows what is
+        really inside. dnf installs a file when you give it a path or a URL. Unpacking an
+        .rpm by hand is not installing: `rpm -q @pkg@` has to know about it.
+    - name: nothing that @pkg@ needs is missing
+      run: |
+        rpm -q @pkg@ >/dev/null || fail "the package @pkg@ is not installed"
+        out=$(rpm -V @pkg@ 2>&1) || fail "rpm -V @pkg@: $out"
+      why: |
+        A package can require others; `rpm -qpR FILE` lists them. dnf looks for them in the
+        repositories and among the files on the same command line. --nodeps silences
+        the message and leaves the package broken. `rpm -V @pkg@` reports it.
+    - name: the command @pkg@ works
+      run: |
+        out=$(@pkg@ 2>&1); [ "$out" = "hello from @pkg@ @want@" ] || fail "@pkg@ should come from version @want@; it prints: $out"
+      why: |
+        Run the program once after every installation; it prints its version too, which
+        shows when another one than @want@ is there. An error about a missing file
+        points at a package that is missing or damaged: `rpm -ql` lists what a package
+        should have put where, `rpm -V` what is not as it should be.
+  hints:
+    - "dnf install takes the path of a file (with a / in it, such as ./name.rpm) or a URL as well as a package name."
+    - "{{if eq .dep \"yes\"}}The error names a package that @pkg@ requires. It is in the same place: give dnf both files in one command.{{else}}Give the full name of the file with version @want@, not a wildcard that matches both.{{end}}"
+  solve:
+    node1: |
+      dnf -y install {{if eq .from "disk"}}/root/@dir@{{else}}http://node2.lab.example.com/@dir@{{end}}/@pkg@-@want@-1.noarch.rpm \
+        {{if eq .dep "yes"}}{{if eq .from "disk"}}/root/@dir@{{else}}http://node2.lab.example.com/@dir@{{end}}/@lib@-1.0-1.noarch.rpm{{end}}
+  explain: |
+    dnf install ./file.rpm (or a URL) installs a local package and gets what it
+    requires from the repositories. What no repository has must be on the same
+    command line. rpm -i does the same without looking for anything. Ask a file
+    before you install it: rpm -qip (description), -qlp (files), -qpR
+    (requirements). A bare `dnf install file.rpm` without ./ works too, as long
+    as the name ends in .rpm.
+  also:
+    - name: with rpm{{if eq .from "http"}}, after a download{{end}}
+      do:
+        node1: |
+          {{if eq .from "disk"}}cd /root/@dir@{{else}}cd /tmp; for f in @pkg@-@want@ {{if eq .dep "yes"}}@lib@-1.0{{end}}; do curl -fsSO http://node2.lab.example.com/@dir@/$f-1.noarch.rpm; done{{end}}
+          {{if eq .dep "yes"}}rpm -ivh @lib@-1.0-1.noarch.rpm{{end}}
+          rpm -Uvh @pkg@-@want@-1.noarch.rpm
+  mistakes:
+    - name: the missing requirement ignored with --nodeps
+      when: dep=yes
+      do:
+        node1: |
+          rpm -ivh --nodeps {{if eq .from "disk"}}/root/@dir@{{else}}http://node2.lab.example.com/@dir@{{end}}/@pkg@-@want@-1.noarch.rpm
+      fails: [nothing that @pkg@ needs is missing, "the command @pkg@ works"]
+    - name: the newest file taken, whatever its version
+      when: want=1.2|2.0|0.9, dep=no
+      do:
+        node1: |
+          dnf -y install {{if eq .from "disk"}}/root/@dir@{{else}}http://node2.lab.example.com/@dir@{{end}}/@pkg@-@decoy@-1.noarch.rpm
+      fails: ["version @want@ of @pkg@", "the command @pkg@ works"]
+
+- id: sw-update
+  domain: software
+  title: Update one package, or keep it back
+  minutes: 5
+  nodes: [node1, node2]
+  reboot: false
+  uses: [yum-repos]
+  vars:
+    w1: {pool: word}
+    w2: {pool: word}
+    a: {text: "lab-@w1@"}
+    b: {text: "lab-@w2@"}
+    dir: {pool: dir}
+    do: [newest, version, back, hold]
+    repo: {text: "lab-@dir@"}
+    have: {text: "{{if eq .do \"back\"}}2.0{{else}}1.0{{end}}"}
+    want: {text: "{{if eq .do \"newest\"}}2.0{{else if eq .do \"version\"}}1.1{{else}}1.0{{end}}"}
+  text: |
+    On node1 the packages @a@ and @b@ are installed. They
+    come from the repository "@repo@".
+
+    {{if eq .do "newest"}}Update @a@ to the newest version there is. @b@ and
+    all other packages stay as they are.{{else if eq .do "version"}}Update @a@ to version 1.1. Newer versions are not approved yet.
+    @b@ and all other packages stay as they are.{{else if eq .do "back"}}Since the update to version 2.0, @a@ has a fault, and 1.1 is known
+    to have it too. Go back to version 1.0. @b@ and all other
+    packages stay as they are.{{else}}Update @b@ to the newest version there is. @a@ must stay at
+    version 1.0, also when somebody runs "dnf update" later. All other packages,
+    and the repository, stay available for updates.{{end}}
+  setup:
+    node2: |
+      top=/root/build-@w1@; mkdir -p $top /var/www/html/@dir@
+      for pv in @a@:1.0 @a@:1.1 @a@:2.0 @b@:1.0 @b@:1.3; do
+        p=${pv%:*}; v=${pv#*:}
+        cat > $top/p.spec <<EOF
+      Name: $p
+      Version: $v
+      Release: 1
+      Summary: Practice package for the RHCSA lab
+      License: MIT
+      BuildArch: noarch
+      %description
+      A tiny package for the RHCSA lab.
+      %install
+      mkdir -p %{buildroot}/usr/bin
+      printf '#!/bin/sh\necho $p $v\n' > %{buildroot}/usr/bin/$p
+      chmod 755 %{buildroot}/usr/bin/$p
+      %files
+      /usr/bin/$p
+      EOF
+        rpmbuild -bb --define "_topdir $top" $top/p.spec >$top/log 2>&1 || { tail -5 $top/log; exit 1; }
+      done
+      cp $top/RPMS/noarch/*.rpm /var/www/html/@dir@/
+      createrepo_c -q /var/www/html/@dir@
+      restorecon -R /var/www/html/@dir@
+    node1: |
+      cat > /etc/yum.repos.d/@repo@.repo <<'EOF'
+      [@repo@]
+      name=Lab packages
+      baseurl=http://node2.lab.example.com/@dir@
+      enabled=1
+      gpgcheck=0
+      EOF
+      dnf -y -q --repo @repo@ install @a@-@have@ @b@-1.0
+      rpm -qa --qf '%{NAME}\n' | sort -u > /etc/lab-agent/update-names
+  checks:
+    - name: "@a@ is installed in version @want@"
+      run: |
+        [ "$(rpm -q --qf '%{VERSION}' @a@)" = @want@ ] || fail "installed: $(rpm -q @a@)"
+      why: |
+        `dnf list --showduplicates @a@` shows every version that the repositories
+        offer; without a version dnf takes the newest that fits the command. A
+        version is written after the name with a dash. Going to an older one is a
+        command of its own: see `man dnf`.
+    - name: "@b@ is installed in version {{if eq .do \"hold\"}}1.3{{else}}1.0{{end}}"
+      run: |
+        [ "$(rpm -q --qf '%{VERSION}' @b@)" = {{if eq .do "hold"}}1.3{{else}}1.0{{end}} ] || fail "installed: $(rpm -q @b@)"
+      why: |
+        dnf update without a name updates everything; with names, only those packages
+        and what they need. `dnf history` lists what each command changed, and
+        `dnf history info` shows the packages of one of them.
+    - name: all other packages are as they were
+      when: do!=hold
+      run: |
+        gone=$(comm -23 /etc/lab-agent/update-names <(rpm -qa --qf '%{NAME}\n' | sort -u))
+        [ -z "$gone" ] || fail "removed: $(echo "$gone" | head -4 | xargs)"
+        # Judge what was changed together with @a@: other work on the node may
+        # have updated something in a transaction of its own.
+        t=$(rpm -q --qf '%{INSTALLTID}' @a@)
+        more=$(rpm -qa --qf '%{INSTALLTID} %{NAME}\n' | awk -v t=$t '$1==t && $2!="@a@" && $2!="@b@" {print $2}')
+        [ -z "$more" ] || fail "$(echo "$more" | wc -l) other packages were changed in the same step: $(echo "$more" | head -4 | xargs)"
+      why: |
+        The task was about one package. `dnf history` lists every change, `dnf history info`
+        the packages in one, and there is a history command that takes a change back.
+    - name: a later dnf update leaves @a@ at 1.0
+      when: do=hold
+      run: |
+        rpm -q @a@ >/dev/null || fail "@a@ is not installed"
+        dnf -q repolist --enabled | awk '{print $1}' | grep -qx @repo@ || fail "the repository @repo@ is no longer enabled"
+        out=$(dnf --repo @repo@ --refresh --assumeno update 2>&1)
+        ! echo "$out" | grep -Eq '^ *@a@ .* (1\.1|2\.0)-1' || fail "dnf update would install: $(echo "$out" | grep -E '^ *@a@ ' | xargs)"
+        dnf -q --repo @repo@ list --showduplicates @b@ 2>/dev/null | grep -q '1\.3-1' || fail "@b@ is no longer available in @repo@"
+      why: |
+        Updating only the other package today does not stop the next `dnf update`. dnf has
+        to be told to leave a package out, permanently: see excludepkgs in
+        `man dnf.conf` (or the versionlock plugin). Test with
+        `dnf --assumeno update`, which changes nothing.
+    - name: the repository @repo@ is still enabled
+      when: do!=hold
+      run: |
+        dnf -q repolist --enabled | awk '{print $1}' | grep -qx @repo@ || fail "@repo@ is not in dnf repolist"
+      why: |
+        A repository that is switched off gives no updates to anybody. Choose packages and
+        versions on the command line instead. `dnf repolist --all` shows its state.
+  hints:
+    - "dnf list --showduplicates @a@ lists the versions. dnf history shows what was changed when."
+    - "{{if eq .do \"newest\"}}dnf update takes package names.{{else if eq .do \"version\"}}dnf install NAME-VERSION, or dnf update NAME-VERSION.{{else if eq .do \"back\"}}dnf downgrade goes back one version, or to the one you name: NAME-VERSION.{{else}}excludepkgs=NAME, in /etc/dnf/dnf.conf or in the section of the repository, hides a package from every dnf command.{{end}}"
+  solve:
+    node1: |
+      {{if eq .do "newest"}}dnf -y update @a@
+      {{else if eq .do "version"}}dnf -y update @a@-1.1
+      {{else if eq .do "back"}}dnf -y downgrade @a@-1.0
+      {{else}}dnf -y update @b@
+      # by hand: vim /etc/dnf/dnf.conf, and add the line excludepkgs=@a@ under [main]
+      echo 'excludepkgs=@a@' >> /etc/dnf/dnf.conf{{end}}
+  explain: |2
+      dnf check-update                    what could be updated
+      dnf list --showduplicates NAME      every version on offer
+      dnf update NAME                     only this package
+      dnf install NAME-1.1                exactly this version
+      dnf downgrade NAME[-VERSION]        go back
+      dnf history; dnf history undo N     what happened, and take it back
+    excludepkgs= in /etc/dnf/dnf.conf keeps a package back for good; for a single
+    run there is `dnf update --exclude=NAME`. The versionlock plugin
+    (python3-dnf-plugin-versionlock) does the same per version.
+  also:
+    - name: with other dnf commands
+      when: do!=hold
+      do:
+        node1: |
+          {{if eq .do "newest"}}dnf -y upgrade @a@-2.0-1.noarch
+          {{else if eq .do "version"}}dnf -y --repo @repo@ --exclude=@b@ install @a@-1.1-1
+          {{else}}rpm -Uvh --oldpackage http://node2.lab.example.com/@dir@/@a@-1.0-1.noarch.rpm{{end}}
+    - name: excluded in the section of the repository
+      when: do=hold
+      do:
+        node1: |
+          dnf config-manager --save --setopt=@repo@.excludepkgs=@a@
+          dnf -y --repo @repo@ update
+  mistakes:
+    - name: everything updated, another package removed
+      when: do=newest|version
+      do:
+        node1: |
+          dnf -y --repo @repo@ update
+          rpm -e tree
+      fails: ["@b@ is installed in version", all other packages are as they were]
+    - name: only left out this time, or gone back only one version
+      when: do=hold|back
+      do:
+        node1: |
+          {{if eq .do "hold"}}dnf -y --repo @repo@ --exclude=@a@ update{{else}}dnf -y downgrade @a@{{end}}
+      fails: ['{{if eq .do "hold"}}a later dnf update{{else}}@a@ is installed in version{{end}}']
+
+- id: sw-query
+  domain: software
+  title: Ask the package database
+  minutes: 6
+  nodes: [node1, node2]
+  reboot: false
+  vars:
+    dir: {pool: dir}
+    word: {pool: word}
+    pkg: {text: "lab-@word@"}
+    owner:
+      rows:
+        - {thing: the file /etc/crontab, path: /etc/crontab}
+        - {thing: the file /etc/exports, path: /etc/exports}
+        - {thing: the file /etc/login.defs, path: /etc/login.defs}
+        - {thing: the command semanage, path: /usr/sbin/semanage}
+        - {thing: the command nmtui, path: /usr/bin/nmtui}
+        - {thing: the command dig, path: /usr/bin/dig}
+        - {thing: the command chronyc, path: /usr/bin/chronyc}
+    conf: [sudo, cronie, rsyslog, openssh-server, firewalld, logrotate]
+    third: [version, modified, contents]
+    vpkg: [chrony, sudo, lvm2, tuned, parted, tar]
+    changed: [colours, limits, messages]
+  text: |
+    Answer these questions about node1, in files in the directory /root/@dir@:
+
+    1. owner.txt: the package that @thing@ belongs to. The name only,
+       no version.
+    2. config.txt: all configuration files of the package @conf@, as the
+       package itself lists them. One path per line.
+    3. {{if eq .third "version"}}version.txt: the version of the installed package @vpkg@. The version
+       only, without the release.{{else if eq .third "modified"}}modified.txt: one file of the installed package @pkg@ has been
+       changed since the installation. Its path.{{else}}contents.txt: the files that /root/@dir@/@pkg@-1.0-1.noarch.rpm
+       would install, one path per line. Do not install it.{{end}}
+  setup:
+    node2: |
+      {{if ne .third "version"}}
+      top=/root/build-@word@; mkdir -p $top /var/www/html/@dir@
+      cat > $top/p.spec <<'EOF'
+      Name: @pkg@
+      Version: 1.0
+      Release: 1
+      Summary: Practice package for the RHCSA lab
+      License: MIT
+      BuildArch: noarch
+      %description
+      A tiny package for the RHCSA lab.
+      %install
+      mkdir -p %{buildroot}/usr/bin %{buildroot}/usr/share/@pkg@
+      printf '#!/bin/sh\necho "hello from @pkg@"\n' > %{buildroot}/usr/bin/@pkg@
+      chmod 755 %{buildroot}/usr/bin/@pkg@
+      for f in colours limits messages; do echo "$f = default" > %{buildroot}/usr/share/@pkg@/$f; done
+      %files
+      /usr/bin/@pkg@
+      /usr/share/@pkg@/colours
+      /usr/share/@pkg@/limits
+      /usr/share/@pkg@/messages
+      EOF
+      rpmbuild -bb --define "_topdir $top" $top/p.spec >$top/log 2>&1 || { tail -5 $top/log; exit 1; }
+      cp $top/RPMS/noarch/*.rpm /var/www/html/@dir@/
+      restorecon -R /var/www/html/@dir@
+      {{end}}
+    node1: |
+      mkdir -p /root/@dir@
+      {{if eq .third "modified"}}
+      rpm -i http://node2.lab.example.com/@dir@/@pkg@-1.0-1.noarch.rpm
+      echo "@changed@ = @NONCE@" > /usr/share/@pkg@/@changed@
+      {{else if eq .third "contents"}}
+      curl -fsS -o /root/@dir@/@pkg@-1.0-1.noarch.rpm http://node2.lab.example.com/@dir@/@pkg@-1.0-1.noarch.rpm
+      {{end}}
+  checks:
+    - name: owner.txt names the package of @path@
+      run: |
+        [ -f /root/@dir@/owner.txt ] || fail "/root/@dir@/owner.txt does not exist"
+        [ "$(tr -d '[:space:]' < /root/@dir@/owner.txt)" = "$(rpm -qf --qf '%{NAME}' @path@)" ] || fail "found '$(head -3 /root/@dir@/owner.txt)'"
+      why: |
+        rpm can ask from a file to its package: the query mode has an option for that,
+        and it wants the full path (`command -v` gives the path of a command). The usual
+        answer includes version and architecture; only the name was asked for.
+    - name: config.txt lists the configuration files of @conf@
+      run: |
+        [ -f /root/@dir@/config.txt ] || fail "/root/@dir@/config.txt does not exist"
+        d=$(diff <(rpm -qc @conf@ | sort -u) <(sed 's/\s*$//; /^$/d' /root/@dir@/config.txt | sort -u)) || fail "missing (<) or too many (>): $(echo "$d" | grep '^[<>]' | head -5)"
+      why: |
+        A package marks some of its files as configuration, so that updates treat them
+        with care. The query for them is not the one for all files, and a look into /etc
+        does not give the same list. `man rpm`, PACKAGE QUERY OPTIONS.
+    - name: version.txt has the version of @vpkg@
+      when: third=version
+      run: |
+        [ -f /root/@dir@/version.txt ] || fail "/root/@dir@/version.txt does not exist"
+        [ "$(tr -d '[:space:]' < /root/@dir@/version.txt)" = "$(rpm -q --qf '%{VERSION}' @vpkg@)" ] || fail "found '$(head -3 /root/@dir@/version.txt)'"
+      why: |
+        A full package name reads name-version-release.arch; the version is what stands
+        between the name and the last dash. `rpm -qi @vpkg@` shows each part on a line of
+        its own.
+    - name: modified.txt names the file of @pkg@ that was changed
+      when: third=modified
+      run: |
+        [ -f /root/@dir@/modified.txt ] || fail "/root/@dir@/modified.txt does not exist"
+        [ "$(tr -d '[:space:]' < /root/@dir@/modified.txt)" = /usr/share/@pkg@/@changed@ ] || fail "found '$(head -3 /root/@dir@/modified.txt)'"
+      why: |
+        The rpm database stores size, checksum, owner and mode of every file it installed
+        and can compare them with the disk. That mode is called verify; `man rpm` explains
+        the letters it prints (S size, 5 checksum, T time) in front of the path.
+    - name: contents.txt lists the files in the package file
+      when: third=contents
+      run: |
+        [ -f /root/@dir@/contents.txt ] || fail "/root/@dir@/contents.txt does not exist"
+        d=$(diff <(printf '%s\n' /usr/bin/@pkg@ /usr/share/@pkg@/colours /usr/share/@pkg@/limits /usr/share/@pkg@/messages) <(sed 's/\s*$//; /^$/d' /root/@dir@/contents.txt | sort -u)) || fail "missing (<) or too many (>): $(echo "$d" | grep '^[<>]' | head -5)"
+        ! rpm -q @pkg@ >/dev/null 2>&1 || fail "@pkg@ is installed"
+      why: |
+        Queries normally go to the database of installed packages. With one more option
+        they go to a package file instead, so you can look before you install.
+        `man rpm`, PACKAGE SELECTION OPTIONS.
+  hints:
+    - "rpm -q starts a query: -f FILE asks for the owner, -c for configuration files, -l for all files, -i for the description."
+    - "{{if eq .third \"version\"}}rpm -q --qf '%{VERSION}\\n' NAME prints one field only.{{else if eq .third \"modified\"}}rpm -V NAME compares a package with the disk. No output means nothing was changed.{{else}}With -p the query is about a package file: rpm -qlp FILE.{{end}}"
+  solve:
+    node1: |
+      cd /root/@dir@
+      # by hand: look at rpm -qf @path@{{if eq .third "version"}} and rpm -q @vpkg@{{else if eq .third "modified"}} and rpm -V @pkg@{{end}},
+      # then write only the part that was asked for: echo ANSWER > FILE
+      rpm -qf --qf '%{NAME}\n' @path@ > owner.txt
+      rpm -qc @conf@ > config.txt
+      {{if eq .third "version"}}rpm -q --qf '%{VERSION}\n' @vpkg@ > version.txt
+      {{else if eq .third "modified"}}rpm -V @pkg@ | awk '{print $NF}' > modified.txt || true
+      {{else}}rpm -qlp @pkg@-1.0-1.noarch.rpm > contents.txt{{end}}
+  explain: |2
+      rpm -qf FILE     which package owns it        dnf provides FILE: also not installed
+      rpm -ql PKG      all files     rpm -qc PKG    configuration files
+      rpm -qd PKG      documentation, man pages     rpm -qi PKG    description, version
+      rpm -V PKG       changed since the installation?
+      rpm -q ... -p FILE.rpm         the same questions to a package file
+    `rpm -qf $(command -v COMMAND)` answers "which package is this command from".
+    `rpm -q --qf '%{NAME} %{VERSION}\n' PKG` prints only the fields you want.
+  also:
+    - name: with dnf and text tools
+      do:
+        node1: |
+          cd /root/@dir@
+          dnf -q repoquery --installed --file @path@ --qf '%{name}' > owner.txt
+          rpm -q --configfiles @conf@ | sort -r > config.txt
+          {{if eq .third "version"}}rpm -qi @vpkg@ | awk '/^Version/{print $3}' > version.txt
+          {{else if eq .third "modified"}}echo /usr/share/@pkg@/@changed@ > modified.txt
+          {{else}}rpm2cpio @pkg@-1.0-1.noarch.rpm | cpio -t 2>/dev/null | sed 's/^\.//' > contents.txt{{end}}
+  mistakes:
+    - name: full package name, all files instead of the configuration files
+      do:
+        node1: |
+          cd /root/@dir@
+          rpm -qf @path@ > owner.txt
+          rpm -ql @conf@ > config.txt
+          {{if eq .third "version"}}rpm -q @vpkg@ > version.txt
+          {{else if eq .third "modified"}}rpm -V @pkg@ > modified.txt
+          {{else}}rpm -qip @pkg@-1.0-1.noarch.rpm > contents.txt{{end}}
+      fails: [owner.txt, config.txt, "@third@.txt"]
 
 - id: sw-flatpak
   domain: software
   title: Add a Flatpak remote
   minutes: 5
   reboot: false
+  vars:
+    remote: [flathub, flathub, apps, desktop]
+    scope: [system, system, user]
+    user: {pool: user}
+    app:
+      rows:
+        - {app: the VLC media player, search: VLC, id: org.videolan.VLC}
+        - {app: the image editor GIMP, search: GIMP, id: org.gimp.GIMP}
+        - {app: the drawing program Inkscape, search: Inkscape, id: org.inkscape.Inkscape}
+        - {app: the sound editor Audacity, search: Audacity, id: org.audacityteam.Audacity}
+        - {app: the LibreOffice suite, search: LibreOffice, id: org.libreoffice.LibreOffice}
+        - {app: the 3D program Blender, search: Blender, id: org.blender.Blender}
+    word: {pool: word}
   text: |
-    On node1, add the Flathub repository as a system-wide Flatpak remote
-    named "flathub", from
+    On node1, add the Flathub repository as a {{if eq .scope "system"}}system-wide Flatpak remote{{else}}Flatpak remote{{end}}
+    named "@remote@"{{if eq .scope "user"}} for the user @user@ only, not system-wide{{end}}, from
 
         https://dl.flathub.org/repo/flathub.flatpakrepo
 
-    Then find the application ID that Flathub uses for the VLC media player
-    itself (not one of its plugins) and write it to /root/flatpak-app.txt.
+    Its signatures must be checked. Then find the application ID that Flathub uses for @app@
+    itself (not one of its plugins) and write it to /root/@word@.txt.
     Do not install it: the runtime is a large download.
   setup:
     node1: |
-      flatpak remote-delete --system --force flathub >/dev/null 2>&1 || true
-      rm -f /root/flatpak-app.txt
+      flatpak remote-delete --system --force @remote@ >/dev/null 2>&1 || true
+      {{if eq .scope "user"}}id @user@ >/dev/null 2>&1 || useradd @user@{{end}}
+      rm -f /root/@word@.txt
   checks:
-    - name: system-wide remote flathub exists
+    - name: "{{if eq .scope \"system\"}}system-wide remote @remote@ exists{{else}}@user@ has the remote @remote@, for themselves only{{end}}"
       run: |
-        flatpak remotes --system --columns=name 2>/dev/null | grep -qx flathub || fail "flatpak remotes --system: $(flatpak remotes --system --columns=name 2>&1 | tr '\n' ' ')"
-    - name: the remote points at dl.flathub.org
+        {{if eq .scope "system"}}
+        flatpak remotes --system --columns=name 2>/dev/null | grep -qx @remote@ || fail "flatpak remotes --system: $(flatpak remotes --system --columns=name 2>&1 | xargs)"
+        {{else}}
+        cd /; l=$(runuser -u @user@ -- env HOME=/home/@user@ flatpak remotes --user --columns=name 2>&1)
+        echo "$l" | grep -qx @remote@ || fail "flatpak remotes --user, as @user@: $(echo $l)"
+        ! flatpak remotes --system --columns=name | grep -qx @remote@ || fail "there is a system-wide remote @remote@"
+        {{end}}
+      why: |
+        Flatpak keeps two installations apart: one for the whole system and one in each
+        user's home directory. `flatpak remotes --columns=name,options` shows where a remote
+        belongs. --system is the default; --user means the user who runs the command, and
+        for root that is root. `man flatpak-remote-add`.
+    - name: the remote points at dl.flathub.org and checks signatures
       run: |
-        flatpak remotes --system --columns=name,url | awk '$1=="flathub"{print $2}' | grep -q 'dl.flathub.org' || fail "url: $(flatpak remotes --system --columns=name,url)"
-    - name: /root/flatpak-app.txt holds the application ID
+        {{if eq .scope "system"}}
+        l=$(flatpak remotes --system --columns=name,url,options | awk '$1=="@remote@"')
+        {{else}}
+        cd /; l=$(runuser -u @user@ -- env HOME=/home/@user@ flatpak remotes --user --columns=name,url,options 2>/dev/null | awk '$1=="@remote@"')
+        {{end}}
+        url=$(echo "$l" | awk '{print $2}')
+        [ "${url%/}" = https://dl.flathub.org/repo ] || fail "url: '$url'"
+        ! echo "$l" | grep -q no-gpg-verify || fail "its signatures are not checked: $l"
+      why: |
+        A .flatpakrepo file describes a repository: its address, title and key. Flatpak
+        reads all that from the file, so the address you give is the one of the file.
+        `flatpak remotes --columns=name,url,options` shows the result. no-gpg-verify there
+        means that anything would be accepted from this address.
+    - name: /root/@word@.txt holds the application ID
       run: |
-        [ "$(tr -d '[:space:]' < /root/flatpak-app.txt 2>/dev/null)" = org.videolan.VLC ] || fail "found '$(cat /root/flatpak-app.txt 2>/dev/null)'"
+        [ "$(tr -d '[:space:]' < /root/@word@.txt 2>/dev/null)" = @id@ ] || fail "found '$(cat /root/@word@.txt 2>&1)'"
+      why: |
+        An application ID looks like a reversed domain name with the program at the end;
+        plugins and extensions have more parts after it. `flatpak search` prints it in the
+        column Application ID, and it can print just that column.
   hints:
     - "flatpak remote-add NAME URL-of-the-.flatpakrepo-file. As root it is system-wide by default; --user would make it per-user."
-    - "flatpak search vlc searches the configured remotes; the Application ID column is what install takes."
+    - "flatpak search @search@ searches the configured remotes; the Application ID column is what install takes."
+    - "{{if eq .scope \"user\"}}Become the user first: su - @user@.{{end}}"
   solve:
     node1: |
-      flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-      flatpak search --columns=application VLC | grep -x org.videolan.VLC > /root/flatpak-app.txt
+      # by hand: flatpak search @search@, read the Application ID, and as root
+      # echo @id@ > /root/@word@.txt
+      {{if eq .scope "user"}}# (the flatpak commands after su - @user@, without the su -c and the quotes){{end}}
+      {{if eq .scope "system"}}
+      flatpak remote-add --if-not-exists @remote@ https://dl.flathub.org/repo/flathub.flatpakrepo
+      flatpak search --columns=application @search@ | grep -x @id@ | head -1 > /root/@word@.txt
+      {{else}}
+      su - @user@ -c 'flatpak remote-add --user @remote@ https://dl.flathub.org/repo/flathub.flatpakrepo'
+      su - @user@ -c 'flatpak search --columns=application @search@' | grep -x @id@ | head -1 > /root/@word@.txt
+      {{end}}
   explain: |
-    The rest of the Flatpak objective, for when the download is not a problem:
-      flatpak install flathub org.videolan.VLC    install
-      flatpak list --app                          what is installed
-      flatpak info org.videolan.VLC               details of an installed app
-      flatpak remote-info flathub org.videolan.VLC   details before installing
-      flatpak update                              update everything
-      flatpak uninstall org.videolan.VLC          remove
-      flatpak remote-delete flathub               drop the remote
+    The rest of the Flatpak objective (sw-flatpak-install practises it):
+      flatpak install @remote@ @id@    install
+      flatpak list --app                  what is installed
+      flatpak info @id@       details of an installed app
+      flatpak remote-info @remote@ @id@   details before installing
+      flatpak update                      update everything
+      flatpak uninstall @id@  remove
+      flatpak remote-delete @remote@      drop the remote
     `man flatpak-remote-add` and `man flatpak-install` have the options.
+  also:
+    - name: from a downloaded file, ID taken from remote-ls
+      do:
+        node1: |
+          curl -fsS -o /tmp/f.flatpakrepo https://dl.flathub.org/repo/flathub.flatpakrepo; chmod 644 /tmp/f.flatpakrepo
+          {{if eq .scope "system"}}
+          flatpak remote-add --system --from @remote@ /tmp/f.flatpakrepo
+          flatpak remote-ls --app --columns=application @remote@ | grep -x '@id@' > /root/@word@.txt
+          {{else}}
+          cd /; runuser -u @user@ -- env HOME=/home/@user@ flatpak remote-add --user --from @remote@ /tmp/f.flatpakrepo
+          runuser -u @user@ -- env HOME=/home/@user@ flatpak remote-ls --user --app --columns=application @remote@ | grep -x '@id@' > /root/@word@.txt
+          {{end}}
+  mistakes:
+    - name: remote in the wrong installation, name instead of ID
+      do:
+        node1: |
+          flatpak remote-add {{if eq .scope "system"}}--user{{else}}--system{{end}} @remote@ https://dl.flathub.org/repo/flathub.flatpakrepo
+          echo @search@ > /root/@word@.txt
+      fails: ["remote @remote@", holds the application ID]
+    - name: signature check switched off
+      when: scope=system
+      do:
+        node1: |
+          flatpak remote-add --no-gpg-verify @remote@ https://dl.flathub.org/repo/
+          echo @id@ > /root/@word@.txt
+      fails: [checks signatures]
+
+- id: sw-flatpak-install
+  domain: software
+  title: Install applications from a Flatpak remote
+  minutes: 6
+  nodes: [node1, node2]
+  reboot: false
+  vars:
+    word: {pool: word}
+    remote: {text: "lab-@word@"}
+    dir: {pool: dir}
+    apps:
+      rows:
+        - {app: com.example.Notes, old: com.example.Diary}
+        - {app: com.example.Clock, old: com.example.Timer}
+        - {app: com.example.Paint, old: com.example.Sketch}
+        - {app: com.example.Reader, old: com.example.Viewer}
+        - {app: com.example.Weather, old: com.example.Forecast}
+    do: [install, replace, cleanup]
+    scope: [system, user]
+    user: {pool: user}
+    signed: ["yes", "no"]
+  text: |
+    node2 serves a Flatpak repository. On node1, {{if eq .scope "system"}}system-wide{{else}}for the user @user@ only{{end}}:
+
+    1. Add it as the remote "@remote@".
+       {{if eq .signed "yes"}}It is described in
+       http://node2.lab.example.com/@dir@/lab.flatpakrepo
+       and signed; the signatures must be checked.{{else}}Its address is http://node2.lab.example.com/@dir@/repo
+       and it is not signed.{{end}}
+    2. Install the application @app@ from it.{{if ne .do "install"}}
+    3. Remove the application @old@.{{end}}{{if eq .do "cleanup"}}
+    4. Delete the remote "old-apps" that it came from.{{end}}
+  setup:
+    node2: |
+      top=/root/flat-@word@; web=/var/www/html/@dir@; mkdir -p $top $web
+      runtime() { # repository, branch: a runtime with nothing but a shell in it
+        local d=$top/runtime-$2 l; mkdir -p $d/files $d/usr/bin $d/usr/lib64
+        printf '[Runtime]\nname=com.example.Platform\nruntime=com.example.Platform/x86_64/%s\nsdk=com.example.Platform/x86_64/%s\n' $2 $2 > $d/metadata
+        cp /usr/bin/bash $d/usr/bin/bash; ln -s bash $d/usr/bin/sh
+        for l in $(ldd /usr/bin/bash | grep -o '/[^ ]*'); do cp -L $l $d/usr/lib64/; done
+        ln -s usr/lib64 $d/lib64
+        flatpak build-export --runtime --disable-sandbox --no-update-summary $1 $d $2 >/dev/null
+      }
+      app() { # repository, ID, runtime branch
+        local d=$top/$2; mkdir -p $d/files/bin $d/export/share/applications
+        printf '[Application]\nname=%s\nruntime=com.example.Platform/x86_64/%s\nsdk=com.example.Platform/x86_64/%s\ncommand=start\n' $2 $3 $3 > $d/metadata
+        printf '#!/usr/bin/sh\necho "this is %s"\n' $2 > $d/files/bin/start; chmod 755 $d/files/bin/start
+        printf '[Desktop Entry]\nType=Application\nName=%s\nExec=start\n' ${2##*.} > $d/export/share/applications/$2.desktop
+        flatpak build-export --disable-sandbox --no-update-summary $1 $d stable >/dev/null
+      }
+      runtime $web/repo 2
+      app $web/repo @app@ 2
+      sign=
+      {{if eq .signed "yes"}}
+      export GNUPGHOME=$top/gpg; mkdir -m 700 $GNUPGHOME
+      gpg --batch --quiet --passphrase '' --quick-gen-key 'Lab apps <apps@lab.example.com>' rsa3072 sign never
+      sign="--gpg-homedir=$GNUPGHOME --gpg-sign=$(gpg --list-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')"
+      flatpak build-sign $sign $web/repo
+      flatpak build-sign $sign --runtime $web/repo com.example.Platform 2
+      cat > $web/lab.flatpakrepo <<EOF
+      [Flatpak Repo]
+      Title=Lab applications
+      Url=http://node2.lab.example.com/@dir@/repo/
+      GPGKey=$(gpg --export | base64 -w0)
+      EOF
+      gpgconf --kill all
+      {{end}}
+      flatpak build-update-repo $sign --title='Lab applications' $web/repo >/dev/null
+      {{if ne .do "install"}}
+      runtime $web/old 1
+      app $web/old @old@ 1
+      flatpak build-update-repo --title='Old applications' $web/old >/dev/null
+      {{end}}
+      restorecon -R $web
+    node1: |
+      {{if eq .scope "user"}}id @user@ >/dev/null 2>&1 || useradd @user@{{end}}
+      {{if ne .do "install"}}
+      as() { {{if eq .scope "system"}}"$@" --system{{else}}(cd /; runuser -u @user@ -- env HOME=/home/@user@ "$@" --user){{end}}; }
+      as flatpak remote-add --no-gpg-verify old-apps http://node2.lab.example.com/@dir@/old
+      as flatpak install -y --noninteractive old-apps @old@
+      {{end}}
+  checks:
+    - name: "remote @remote@ exists {{if eq .scope \"system\"}}system-wide{{else}}for @user@{{end}}{{if eq .signed \"yes\"}} and checks signatures{{end}}"
+      run: |
+        as() { {{if eq .scope "system"}}"$@" --system{{else}}(cd /; runuser -u @user@ -- env HOME=/home/@user@ "$@" --user){{end}}; }
+        l=$(as flatpak remotes --show-disabled --columns=name,url,options 2>&1 | awk '$1=="@remote@"')
+        [ -n "$l" ] || fail "remotes: $(as flatpak remotes --columns=name 2>&1 | xargs)"
+        url=$(echo "$l" | awk '{print $2}')
+        case "${url%/}" in
+          http://node2.lab.example.com/@dir@/repo|http://node2/@dir@/repo|http://172.25.250.11/@dir@/repo) ;;
+          *) fail "its address is $url" ;;
+        esac
+        {{if eq .signed "yes"}}
+        ! echo "$l" | grep -q no-gpg-verify || fail "its signatures are not checked: $l"
+        out=$(as flatpak remote-ls @remote@ 2>&1) || fail "the remote does not work: $out"
+        {{end}}
+      why: |
+        A remote belongs to the whole system or to one user (--system, the default, or
+        --user, for whoever runs the command). `flatpak remotes -d` shows name, address and
+        options. A .flatpakrepo file brings the address and the key with it; an address
+        alone brings no key. See the options about GPG in `man flatpak-remote-add`.
+    - name: "@app@ is installed {{if eq .scope \"system\"}}system-wide{{else}}for @user@{{end}} from @remote@"
+      run: |
+        as() { {{if eq .scope "system"}}"$@" --system{{else}}(cd /; runuser -u @user@ -- env HOME=/home/@user@ "$@" --user){{end}}; }
+        l=$(as flatpak list --app --columns=application,origin 2>&1)
+        [ "$(echo "$l" | awk '$1=="@app@"{print $2}')" = @remote@ ] || fail "installed: $(echo "$l" | xargs)"
+        {{if eq .scope "user"}}
+        ! flatpak list --system --app --columns=application | grep -qx '@app@' || fail "@app@ is installed system-wide, not only for @user@"
+        {{end}}
+      why: |
+        `flatpak list --app --columns=application,origin,installation` shows what is
+        installed, from which remote and for whom. `flatpak remote-ls REMOTE` shows
+        what a remote offers. An application needs its runtime; install fetches both.
+    - name: "@old@ is removed"
+      when: do=replace|cleanup
+      run: |
+        as() { {{if eq .scope "system"}}"$@" --system{{else}}(cd /; runuser -u @user@ -- env HOME=/home/@user@ "$@" --user){{end}}; }
+        ! as flatpak list --app --columns=application | grep -qx '@old@' || fail "@old@ is still installed"
+      why: |
+        Removing works on what is installed, per system or per user, with the
+        application ID. Installing something else does not replace it, and deleting a
+        remote is another matter. `man flatpak-uninstall`.
+    - name: remote old-apps is deleted
+      when: do=cleanup
+      run: |
+        as() { {{if eq .scope "system"}}"$@" --system{{else}}(cd /; runuser -u @user@ -- env HOME=/home/@user@ "$@" --user){{end}}; }
+        ! as flatpak remotes --show-disabled --columns=name | grep -qx old-apps || fail "old-apps is still there"
+      why: |
+        Flatpak does not let go of a remote while something installed came from it, and
+        that includes the runtime of an application you have already removed. `flatpak list
+        --columns=application,origin` shows what is left; `man flatpak-uninstall` has an
+        option for runtimes nobody uses.
+  hints:
+    - "flatpak remote-add NAME ADDRESS, flatpak install REMOTE APP, flatpak uninstall APP, flatpak remote-delete NAME. As root all are system-wide by default."
+    - "{{if eq .signed \"no\"}}Without signatures the remote needs --no-gpg-verify.{{else}}Give remote-add the address of the .flatpakrepo file, not of the repository.{{end}}"
+    - "{{if eq .scope \"user\"}}Become the user first (su - @user@) and give every flatpak command --user.{{end}}"
+    - "{{if eq .do \"cleanup\"}}flatpak uninstall --unused removes the runtime that is left over.{{end}}"
+  solve:
+    node1: |
+      {{if eq .scope "user"}}# by hand: su - @user@, then the flatpak commands one by one, then exit
+      su - @user@ <<'EOF'
+      set -e{{end}}
+      flatpak remote-add {{if eq .scope "user"}}--user {{end}}{{if eq .signed "yes"}}@remote@ http://node2.lab.example.com/@dir@/lab.flatpakrepo{{else}}--no-gpg-verify @remote@ http://node2.lab.example.com/@dir@/repo{{end}}
+      flatpak install {{if eq .scope "user"}}--user {{end}}-y @remote@ @app@
+      {{if ne .do "install"}}flatpak uninstall {{if eq .scope "user"}}--user {{end}}-y @old@{{end}}
+      {{if eq .do "cleanup"}}flatpak uninstall {{if eq .scope "user"}}--user {{end}}-y --unused
+      flatpak remote-delete {{if eq .scope "user"}}--user {{end}}old-apps{{end}}
+      {{if eq .scope "user"}}EOF{{end}}
+  explain: |2
+      flatpak remote-add NAME URL             .flatpakrepo file or repository
+      flatpak remotes -d                      remotes with address and options
+      flatpak remote-ls NAME                  what a remote offers
+      flatpak install NAME APP                application and runtime
+      flatpak list; flatpak run APP           installed; start it
+      flatpak uninstall APP; flatpak uninstall --unused
+      flatpak remote-delete NAME
+    Everything is system-wide unless you say --user, and a command with --user
+    acts on the installation of the user who runs it. The packages here are
+    tiny ones made on node2; Flathub works the same way with larger downloads.
+  also:
+    - name: old things first, address and key given separately
+      do:
+        node1: |
+          as() { {{if eq .scope "system"}}"$@"{{else}}(cd /; runuser -u @user@ -- env HOME=/home/@user@ "$@" --user){{end}}; }
+          {{if ne .do "install"}}as flatpak uninstall -y --noninteractive @old@{{end}}
+          {{if eq .do "cleanup"}}as flatpak remote-delete --force old-apps{{end}}
+          {{if eq .signed "yes"}}
+          curl -fsS http://node2.lab.example.com/@dir@/lab.flatpakrepo | sed -n 's/^GPGKey=//p' | base64 -d > /tmp/lab-apps.gpg; chmod 644 /tmp/lab-apps.gpg
+          as flatpak remote-add --gpg-import=/tmp/lab-apps.gpg @remote@ http://node2.lab.example.com/@dir@/repo
+          {{else}}as flatpak remote-add --no-gpg-verify @remote@ http://node2/@dir@/repo/{{end}}
+          as flatpak install -y --noninteractive @remote@ app/@app@/x86_64/stable
+  mistakes:
+    - name: installed in the wrong installation
+      when: do=install
+      do:
+        node1: |
+          flatpak remote-add {{if eq .scope "system"}}--user {{end}}{{if eq .signed "yes"}}@remote@ http://node2.lab.example.com/@dir@/lab.flatpakrepo{{else}}--no-gpg-verify @remote@ http://node2.lab.example.com/@dir@/repo{{end}}
+          flatpak install {{if eq .scope "system"}}--user {{end}}-y --noninteractive @remote@ @app@
+      fails: ["remote @remote@ exists", "@app@ is installed"]
+    - name: signatures switched off, the old application and its remote left
+      when: do=cleanup, signed=yes, scope=system
+      do:
+        node1: |
+          flatpak remote-add --no-gpg-verify @remote@ http://node2.lab.example.com/@dir@/repo
+          flatpak install -y --noninteractive @remote@ @app@
+          flatpak remote-delete old-apps
+      fails: [checks signatures, "@old@ is removed", remote old-apps is deleted]
+    - name: signature check switched on afterwards, without the key
+      when: signed=yes, scope=system
+      do:
+        node1: |
+          flatpak remote-add --no-gpg-verify @remote@ http://node2.lab.example.com/@dir@/repo
+          flatpak install -y --noninteractive @remote@ @app@
+          flatpak remote-modify --gpg-verify @remote@
+      fails: [checks signatures]

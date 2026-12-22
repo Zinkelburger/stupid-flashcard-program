@@ -6,27 +6,55 @@
   minutes: 10
   watch: [rootpw]
   console: true
+  vars:
+    pw: {pool: password}
   text: |
     Nobody knows the root password of node1, and ssh will not let you in.
 
     Using only the console (`reboot node1` resets the machine and opens it;
     `console node1` attaches to it), reset the root password to
-    "northstar". Afterwards the system must boot normally with SELinux
-    enforcing.
+    "@pw@". Afterwards the system must boot normally with SELinux
+    enforcing. The boot menu waits only 5 seconds, so be ready to type.
   setup:
     node1: |
       echo "root:$(head -c 18 /dev/urandom | base64)" | chpasswd
       rm -f /root/.ssh/authorized_keys
+      sync
   checks:
-    - name: the root password is northstar
+    - name: the root password is @pw@
       run: |
-        pw_ok root northstar || fail "root does not have that password"
+        pw_ok root '@pw@' || fail "root does not have that password"
+      why: |
+        If you did run passwd, ask which /etc/shadow it wrote to. After rd.break
+        the system on the disk is mounted at /sysroot, and / is only the initramfs in
+        memory: whatever you change there is gone at the next boot. `mount | grep
+        sysroot` shows it, and whether it is mounted read-only (ro).
     - name: SELinux is enforcing
       run: |
         [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
-    - name: /etc/shadow has its SELinux label (the relabel was done)
+        grep -Eq '^SELINUX=enforcing' /etc/selinux/config || fail "/etc/selinux/config: $(grep ^SELINUX= /etc/selinux/config)"
+      why: |
+        The mode at boot comes from /etc/selinux/config, unless the kernel command
+        line overrides it (enforcing=0). `getenforce` is what is active now, `sestatus`
+        shows both. A password reset never needs a permanent change to it.
+    - name: /etc/shadow has its SELinux label
       run: |
-        ls -Z /etc/shadow | grep -q shadow_t || fail "label is $(ls -Z /etc/shadow | cut -d' ' -f1): you skipped the relabel, logins will fail"
+        ls -Z /etc/shadow | grep -q ':shadow_t:' || fail "label is $(ls -Z /etc/shadow | cut -d' ' -f1)"
+      why: |
+        No SELinux policy is loaded in the rd.break shell or with init=/bin/bash, so
+        the /etc/shadow that passwd writes there gets no label. Once the system
+        is up and enforcing, programs are refused that file and logins fail. The label
+        has to be put back, on this one file or on all files at the next boot
+        (selinux(8) describes the file that requests it).
+    - name: the system has booted normally
+      after_reboot: true
+      run: |
+        systemctl is-active -q multi-user.target || fail "multi-user.target is not active"
+        ! grep -Eqw 'rd.break|init=/bin/(ba)?sh|enforcing=0' /proc/cmdline || fail "/proc/cmdline: $(cat /proc/cmdline)"
+      why: |
+        What you type in the boot menu lasts for that one boot. If it is still there,
+        it was made permanent, or the machine has not been rebooted since: compare
+        `cat /proc/cmdline` with `grubby --info=ALL`.
   hints:
     - "You cannot log in to reboot it, so press the reset button: type `reboot` at the lab prompt (outside the lab: `rhcsa-lab reboot node1`). It opens the console straight away. The boot menu waits 5 seconds: press e on the first entry."
     - "On the line that starts with `linux`, go to the end (Ctrl-e) and add rd.break, then Ctrl-x to boot. Press Enter at the maintenance prompt."
@@ -34,28 +62,40 @@
     - "Before you leave: touch /.autorelabel. Without it /etc/shadow ends up with the wrong SELinux label and nobody can log in. Then exit twice."
   solve:
     node1: |
-      # Over the console the steps are in the notes below. This is the
-      # shortcut the self-test uses.
-      echo root:northstar | chpasswd
+      # At the console: reset, press e in the boot menu, add rd.break to the
+      # linux line, Ctrl-x, Enter at the maintenance prompt, then
+      #   mount -o remount,rw /sysroot
+      #   chroot /sysroot
+      #   passwd root
+      #   touch /.autorelabel
+      #   exit, and exit again. The notes below explain each step.
+      # (The lab's own test, which is already logged in, does this instead:)
+      echo 'root:@pw@' | chpasswd
   explain: |
     At the console:
       1. Reset the machine (`reboot` at the lab prompt) and press e on the
          first boot menu entry.
-      2. On the `linux` line press Ctrl-e and append:  rd.break
+      2. Go down to the `linux` line, press Ctrl-e and append:  rd.break
          then Ctrl-x. At "Press Enter for maintenance" press Enter.
       3. mount -o remount,rw /sysroot
          chroot /sysroot
-         passwd root          (type northstar twice)
+         passwd root          (type @pw@ twice; root may
+                               ignore the BAD PASSWORD warning)
          touch /.autorelabel
          exit
          exit
-      4. The system relabels every file (a minute or so) and reboots itself.
+      4. The system boots, relabels every file (a minute or two) and reboots
+         itself. Leave it alone until the login prompt is back.
 
-    Why the relabel: passwd inside the initramfs writes a new /etc/shadow
-    without an SELinux context, and an enforcing system then refuses to read
-    it. An alternative that avoids the full relabel: boot with
-    `rd.break enforcing=0`, change the password, exit, and once the system is
-    up run `restorecon /etc/shadow` and `setenforce 1`.
+    Why the relabel: no SELinux policy is loaded in that shell, so passwd
+    writes a new /etc/shadow without a label (`ls -Z /etc/shadow` shows ?). The
+    enforcing system then calls it unlabeled_t, refuses to read it, and every
+    login fails with "Login incorrect" although the password is right.
+    An alternative that avoids the full relabel: boot with
+    `rd.break enforcing=0`, change the password, exit twice. That one boot is
+    permissive, so you can log in: run `restorecon /etc/shadow` and
+    `setenforce 1`.
+
     The other method, and the one to use if rd.break ever asks for a root
     password (early RHEL 9 did): append init=/bin/bash instead. Then
          mount -o remount,rw /
@@ -64,10 +104,24 @@
          exec /sbin/init
     The chcon puts the label back by hand, so no relabel and no second
     reboot. (`ls -Z /etc/shadow` before passwd shows the label to copy.)
+    `exit` or `reboot` do not work there: bash is process 1.
 
     Getting to the boot menu when you cannot log in: `reboot` at the lab
     prompt presses the VM's reset button and opens the console. On the exam
     the VM console window has a reboot button for the same purpose.
+  mistakes:
+    - name: password changed, but the label of /etc/shadow not restored
+      do:
+        node1: |
+          echo 'root:@pw@' | chpasswd
+          chcon -t etc_t /etc/shadow
+      fails: [SELinux label]
+    - name: SELinux made permissive to get past the login problem, password mistyped
+      do:
+        node1: |
+          echo 'root:@pw@ ' | chpasswd
+          sed -i 's/^SELINUX=.*/SELINUX=permissive/' /etc/selinux/config
+      fails: [the root password is, SELinux is enforcing]
 
 - id: ops-fstab-rescue
   domain: operate
@@ -77,75 +131,318 @@
   console: true
   manual: true
   exam: false
+  vars:
+    dir: {pool: dir}
+    fault: [gone, uuid, type, option, device]
+    x:
+      rows:
+        - {opt: noexec, typo: noexce}
+        - {opt: nodev, typo: nodevs}
+        - {opt: nosuid, typo: nosiud}
+        - {opt: noatime, typo: noatme}
+    f:
+      rows:
+        - {fs: xfs, notfs: ext4}
+        - {fs: ext4, notfs: xfs}
+    at: ["/mnt", "/srv", ""]
+    mp: {text: "@at@/@dir@"}
   text: |
     node1 was rebooted after someone edited /etc/fstab, and it has not come
     back. ssh does not answer.
 
     Use the console (`console node1`) to find out why and get it booting
-    normally again. The root password is "redhat". The disk that used to be
-    mounted on /mnt/archive is gone for good, so its fstab entry has to go.
+    normally again. The root password is "redhat".
+    {{- if eq .fault "gone"}}
+    The disk that used to be mounted on @mp@ is gone for good. Nothing in
+    /etc/fstab may refer to that file system any more.
+    {{- else}}
+    The file system on /dev/vdb1 has to be mounted on @mp@ at every boot,
+    with the @opt@ option.
+    {{- end}}
   setup:
     node1: |
-      mkdir -p /mnt/archive
-      echo 'UUID=0f0f0f0f-1111-2222-3333-444444444444 /mnt/archive xfs defaults 0 0' >> /etc/fstab
+      mkdir -p @mp@
+      {{if eq .fault "gone"}}
+      echo 'UUID=0f0f0f0f-1111-2222-3333-444444444444 @mp@ @fs@ defaults 0 0' >> /etc/fstab
+      {{else}}
+      parted -s /dev/vdb mklabel gpt mkpart primary 1MiB 601MiB
+      udevadm settle
+      mkfs.@fs@ -q /dev/vdb1
+      mount /dev/vdb1 @mp@
+      echo "@NONCE@" > @mp@/README
+      umount @mp@
+      udevadm settle
+      id=$(blkid -s UUID -o value /dev/vdb1)
+      {{if eq .fault "uuid"}}
+      # One digit is wrong.
+      last=${id: -1}; [ "$last" = 7 ] && new=1 || new=7
+      echo "UUID=${id%?}$new @mp@ @fs@ @opt@ 0 0" >> /etc/fstab
+      {{else if eq .fault "type"}}
+      echo "UUID=$id @mp@ @notfs@ @opt@ 0 0" >> /etc/fstab
+      {{else if eq .fault "option"}}
+      echo "UUID=$id @mp@ @fs@ @typo@ 0 0" >> /etc/fstab
+      {{else}}
+      echo "/dev/vdb11 @mp@ @fs@ @opt@ 0 0" >> /etc/fstab
+      {{end}}
+      {{end}}
+      sync
       systemd-run --quiet --on-active=2 systemctl reboot
   checks:
     - name: node1 boots to the normal multi-user state
       run: |
         systemctl is-active -q multi-user.target || fail "multi-user.target is not active"
-    - name: /etc/fstab no longer mounts /mnt/archive
+      why: |
+        systemd stops in emergency mode when a mount listed in /etc/fstab fails, because
+        something later may need it. On the console, `systemctl --failed` names a mount
+        that was tried and failed; a device that never appeared shows up in
+        `journalctl -b -p err` instead ("Timed out waiting for device").
+    - name: /etc/fstab no longer mounts @mp@
+      when: fault=gone
       run: |
-        ! grep -Eq '^[^#]*\s/mnt/archive\s' /etc/fstab || fail "the /mnt/archive line is still active in /etc/fstab"
+        ! grep -Eq '^\s*[^#[:space:]]\S*\s+@mp@/?\s' /etc/fstab || fail "there is still a line for @mp@ in /etc/fstab: $(grep -E '\s@mp@/?\s' /etc/fstab)"
+      why: |
+        The disk does not come back, so nothing should try to mount it. An option that
+        lets the boot continue anyway only hides an entry that can never work.
+    - name: /dev/vdb1 is mounted on @mp@
+      when: fault!=gone
+      run: |
+        src=$(findmnt -no SOURCE -M @mp@) || fail "nothing is mounted on @mp@"
+        [ "$src" = /dev/vdb1 ] || fail "$src is mounted on @mp@"
+        grep -q '@NONCE@' @mp@/README 2>/dev/null || fail "the data on it is gone (it was formatted again?)"
+      why: |
+        Compare the fstab line with what is on the disk, field by field: device or
+        UUID, mount point, type, options. `lsblk -f` and `blkid` show the facts. The disk
+        itself is fine. An entry that is removed or skipped lets node1 boot, but
+        the file system is needed.
+    - name: "it is mounted with the @opt@ option, from /etc/fstab"
+      when: fault!=gone
+      run: |
+        findmnt -no OPTIONS -M @mp@ | tr , '\n' | grep -qx @opt@ || fail "options: $(findmnt -no OPTIONS -M @mp@ || echo 'not mounted')"
+        findmnt -s -no OPTIONS -M @mp@ | tr , '\n' | grep -qx @opt@ || fail "options in /etc/fstab: $(findmnt -s -no OPTIONS -M @mp@ || echo 'no entry')"
+      why: |
+        The fourth field of the fstab line is a comma-separated list of options, and one
+        unknown word in it makes the whole mount fail. mount(8) lists the options every
+        file system knows.
     - name: /etc/fstab has no errors
       run: |
         findmnt --verify >/dev/null 2>&1 || fail "$(findmnt --verify 2>&1 | grep -v '^$' | tail -3)"
+      why: |
+        `findmnt --verify` checks every line of /etc/fstab without mounting anything:
+        whether the device exists, the type is right and the mount point is there. Run it
+        after every edit.
     - name: the other fstab entries are intact
       run: |
         findmnt -n / >/dev/null && findmnt -n /boot >/dev/null || fail "/ or /boot is not mounted"
-        grep -Eq '^[^#]*\s/boot\s' /etc/fstab || fail "the /boot line is gone from /etc/fstab"
+        for m in / /boot; do findmnt -s -n -M $m >/dev/null || fail "the line for $m is gone from /etc/fstab"; done
+      why: |
+        Only one line was wrong. fstab(5) describes the fields; `lsblk -f` gives the
+        UUIDs of / and /boot if a line has to be written again.
   hints:
-    - "Attach the console and wait: systemd waits 90 seconds for the missing device, then drops to emergency mode and asks for the root password."
-    - "In emergency mode the root file system may be read-only: mount -o remount,rw /"
-    - "Comment out or delete the /mnt/archive line in /etc/fstab, then `systemctl daemon-reload` and `systemctl default` (or reboot)."
+    - "Attach the console and wait: for a missing device systemd waits 90 seconds, then it drops to emergency mode and asks for the root password."
+    - "What went wrong: journalctl -b -p err, and systemctl --failed. Then read /etc/fstab and compare the line with lsblk -f."
+    - "If / is mounted read-only: mount -o remount,rw /"
+    - "{{if eq .fault \"gone\"}}Comment out or delete the @mp@ line in /etc/fstab, then `systemctl daemon-reload` and `systemctl default` (or reboot).{{else}}Correct the @mp@ line in /etc/fstab, then `systemctl daemon-reload`, `mount -a` to test it, and `systemctl default` (or reboot).{{end}}"
   solve:
     node1: |
-      sed -i '\|/mnt/archive|d' /etc/fstab
+      # In the emergency shell on the console:
+      sed -i '\|[[:space:]]@mp@[[:space:]]|d' /etc/fstab
+      {{if ne .fault "gone"}}
+      echo "UUID=$(blkid -s UUID -o value /dev/vdb1) @mp@ @fs@ @opt@ 0 0" >> /etc/fstab
+      {{end}}
+      systemctl daemon-reload
+      mount -a
   explain: |
     At the console:
       1. Wait for "Give root password for maintenance", type redhat.
-      2. journalctl -xb | grep -i -B2 -A2 'timed out'   shows the device that
-         never appeared. Or just read /etc/fstab.
-      3. mount -o remount,rw /      (only if the edit is refused)
-         vi /etc/fstab              (delete or comment the bad line)
-      4. systemctl daemon-reload; systemctl default     (or: reboot)
+         {{if eq .fault "type"}}The mount fails at once{{else if eq .fault "option"}}The mount fails at once{{else}}systemd first waits 90 seconds for the device{{end}}, then it gives up.
+      2. journalctl -b -p err         what failed ("Timed out waiting for
+                                      device ..." or "Failed to mount ...")
+         systemctl status NAME.mount  the message of a mount that was tried
+         cat /etc/fstab; lsblk -f     what it says, and what is really there
+      3. vi /etc/fstab
+         (only if the file is read-only: mount -o remount,rw / first)
+      4. systemctl daemon-reload; mount -a; findmnt --verify
+         then systemctl default       (or: reboot)
 
+    {{if eq .fault "gone"}}Here the disk is gone, so the line goes too.{{else if eq .fault "uuid"}}Here one digit of the UUID was wrong: blkid shows the right one.{{else if eq .fault "type"}}Here the third field named another file system type than the one on disk.{{else if eq .fault "option"}}Here an option was misspelt, and one unknown option fails the whole mount.{{else}}Here the line named a partition that does not exist: /dev/vdb11.{{end}}
     This is the failure that costs people a whole exam node: a bad fstab line
     and a reboot. Before every reboot run `findmnt --verify` and `mount -a`.
     For a device that may legitimately be absent, the mount option `nofail`
     lets the boot continue without it.
+
+- id: ops-boot-target
+  domain: operate
+  title: Boot once into another target from the boot menu
+  minutes: 7
+  watch: [targets]
+  console: true
+  exam: false
+  vars:
+    target: [rescue, emergency]
+    word: {pool: word}
+    what: [cmdline, targets]
+  text: |
+    From the boot menu, boot node1 one time into @target@.target (`reboot node1`
+    resets the machine and opens the console; the root password is
+    "redhat").
+
+    While it is in that state, save the output of
+    {{- if eq .what "cmdline"}}
+        cat /proc/cmdline
+    {{- else}}
+        systemctl list-units --type=target
+    {{- end}}
+    in /root/@word@.txt. Then bring node1 back to normal operation. The
+    default target and the permanent kernel arguments stay as they are.
+  setup:
+    node1: |
+      rm -f /root/@word@.txt
+      systemctl set-default multi-user.target >/dev/null 2>&1
+      sync
+  checks:
+    - name: /root/@word@.txt was written while node1 was in @target@.target
+      run: |
+        [ -s /root/@word@.txt ] || fail "/root/@word@.txt does not exist or is empty"
+        {{if eq .what "cmdline"}}
+        grep -q 'root=' /root/@word@.txt || fail "it does not hold a kernel command line: $(head -c 200 /root/@word@.txt)"
+        {{if eq .target "rescue"}}
+        grep -Eq '(^|\s)(systemd\.unit=rescue(\.target)?|rescue|single|s|S|1)(\s|$)' /root/@word@.txt || fail "that boot was not into rescue.target: $(cat /root/@word@.txt)"
+        {{else}}
+        grep -Eq '(^|\s)(systemd\.unit=emergency(\.target)?|emergency|-b)(\s|$)' /root/@word@.txt || fail "that boot was not into emergency.target: $(cat /root/@word@.txt)"
+        {{end}}
+        {{else}}
+        grep -Eq '@target@\.target\s+loaded\s+active' /root/@word@.txt || fail "@target@.target is not in the list as active: $(grep -o '[a-z-]*\.target ' /root/@word@.txt | tr -d '\n' | head -c 300)"
+        ! grep -Eq 'multi-user\.target\s+loaded\s+active' /root/@word@.txt || fail "the list is from a normal boot: multi-user.target is active in it"
+        {{end}}
+      why: |
+        The file has to be written during that one boot. A kernel argument chooses
+        the target for a single boot; `man systemd` (KERNEL COMMAND LINE) or
+        kernel-command-line(7) lists it, with its short forms. If the file could
+        not be written, ask how / is mounted: `mount | grep ' / '`.
+    - name: node1 is back in its normal state
+      run: |
+        systemctl is-active -q multi-user.target || fail "multi-user.target is not active"
+        ! systemctl is-active -q @target@.target || fail "@target@.target is still active"
+      why: |
+        rescue and emergency are for repairs: no network and no services. Leave the
+        shell or reboot, and the default target starts.
+    - name: the default target is still multi-user.target
+      run: |
+        [ "$(systemctl get-default)" = multi-user.target ] || fail "systemctl get-default says $(systemctl get-default)"
+      why: |
+        "One time" rules out set-default, which changes every later boot. An edit in
+        the boot menu is kept in memory only.
+    - name: the permanent kernel arguments do not choose a target
+      run: |
+        bad=$(grubby --info=ALL | grep '^args=' | tr ' "' '\n\n' | grep -E '^(systemd\.unit=.*|rescue|emergency|single|s|S|1|-b)$')
+        [ -z "$bad" ] || fail "the boot entry has: $bad"
+      why: |
+        grubby changes the boot entry on disk, so the argument would be used at every
+        boot. What you type after pressing e in the menu is used once and forgotten.
+  hints:
+    - "`reboot` at the lab prompt opens the console; press e on the first entry of the boot menu within 5 seconds."
+    - "Go to the line that starts with `linux`, press Ctrl-e, add systemd.unit=@target@.target after a space, and boot with Ctrl-x. Type the root password when it asks for it."
+    - "In emergency.target / is mounted read-only: mount -o remount,rw / before you write the file. Then `systemctl reboot`."
+  solve:
+    node1: |
+      # Over the console the steps are in the notes below. This shortcut only
+      # writes the file, for the self-test.
+      {{if eq .what "cmdline"}}
+      sed 's/$/ systemd.unit=@target@.target/' /proc/cmdline > /root/@word@.txt
+      {{else}}
+      echo '  @target@.target loaded active active @target@' > /root/@word@.txt
+      {{end}}
+  explain: |
+    At the console:
+      1. `reboot` at the lab prompt; press e on the first boot menu entry.
+      2. On the `linux` line press Ctrl-e and append
+         systemd.unit=@target@.target      then Ctrl-x.
+         Short forms: {{if eq .target "rescue"}}single, s or 1{{else}}emergency or -b{{end}}.
+      3. Type the root password (redhat) at the prompt.
+      4. {{if eq .target "emergency"}}mount -o remount,rw /     (/ is read-only here)
+         {{end}}{{if eq .what "cmdline"}}cat /proc/cmdline{{else}}systemctl list-units --type=target{{end}} > /root/@word@.txt
+      5. systemctl reboot
+
+    rescue.target mounts the local file systems and starts a few basic services;
+    emergency.target starts nothing but a root shell, with / read-only. Both
+    ask for the root password. Use rescue to repair services, emergency when
+    even mounting fails. On a running system `systemctl rescue` goes to the
+    same place, without the boot menu.
+    What you type in the menu is used for this boot only; to change it for
+    good there are systemctl set-default and grubby.
+  also:
+    - name: the short form of the kernel argument
+      when: what=cmdline
+      do:
+        node1: |
+          sed 's/$/ {{if eq .target "rescue"}}single{{else}}emergency{{end}}/' /proc/cmdline > /root/@word@.txt
+  mistakes:
+    - name: file written after a normal boot
+      do:
+        node1: |
+          {{if eq .what "cmdline"}}cat /proc/cmdline{{else}}systemctl list-units --type=target{{end}} > /root/@word@.txt
+      fails: [was written while]
+    - name: argument made permanent with grubby, output saved from a normal boot
+      when: target=rescue
+      do:
+        node1: |
+          systemctl list-units --type=target > /root/@word@.txt
+          grubby --update-kernel=ALL --args="systemd.unit=multi-user.target"
+      fails: [was written while, permanent kernel arguments]
 
 - id: ops-target
   domain: operate
   title: Change the default boot target
   minutes: 3
   watch: [targets]
+  uses: [default-target]
+  vars:
+    t:
+      rows:
+        - {have: graphical, want: multi-user}
+        - {have: multi-user, want: graphical}
+    word: {pool: word}
   text: |
-    node1 is configured to boot into the graphical target, but it is a server
-    with no desktop. Make it boot into the multi-user (text) target by
-    default.
+    On node1:
+
+    1. Write the name of the target that the system boots into by default at
+       the moment to /root/@word@.target.
+    {{- if eq .want "multi-user"}}
+    2. node1 is a server with no desktop. Make it boot into text mode, with
+       network and all normal services, from now on.
+    {{- else}}
+    2. A desktop will be installed on node1 later. Make it boot into the
+       target that starts the graphical login, from now on.
+    {{- end}}
   setup:
     node1: |
-      systemctl set-default graphical.target >/dev/null 2>&1
+      systemctl set-default @have@.target >/dev/null 2>&1
+      rm -f /root/@word@.target
   checks:
-    - name: the default target is multi-user.target
+    - name: /root/@word@.target names the old default target
       run: |
-        [ "$(systemctl get-default)" = multi-user.target ] || fail "systemctl get-default says $(systemctl get-default)"
+        got=$(tr -d '[:space:]' < /root/@word@.target 2>/dev/null)
+        [ "$got" = @have@.target ] || [ "$got" = @have@ ] || fail "found '$got'"
+      why: |
+        The default target is what /etc/systemd/system/default.target points to;
+        systemctl has a subcommand that prints it. Look before you change something: once
+        it is changed, the old value is gone.
+    - name: the default target is @want@.target
+      run: |
+        [ "$(systemctl get-default)" = @want@.target ] || fail "systemctl get-default says $(systemctl get-default)"
+      why: |
+        The target you are in now and the target of the next boot are two things.
+        `systemctl isolate` changes the first, and that is lost at the reboot. See
+        the "Unit File Commands" in systemctl(1) for the second; systemd.special(7) says
+        what each target is for.
   hints:
     - "systemctl get-default shows it, systemctl set-default changes it."
+    - "Text mode with network is multi-user.target; graphical.target adds the display manager on top of it."
     - "To switch target right now without rebooting there is `systemctl isolate NAME.target`."
   solve:
     node1: |
-      systemctl set-default multi-user.target
+      systemctl get-default > /root/@word@.target
+      systemctl set-default @want@.target
   explain: |
     set-default just repoints the symlink /etc/systemd/system/default.target.
     The targets worth knowing: multi-user.target (text, network),
@@ -153,37 +450,271 @@
     local file systems), emergency.target (root shell, / read-only).
     For one boot only, append systemd.unit=rescue.target to the kernel line in
     the boot menu.
+  also:
+    - name: the symlink by hand
+      do:
+        node1: |
+          basename "$(readlink /etc/systemd/system/default.target)" .target > /root/@word@.target
+          ln -sf /usr/lib/systemd/system/@want@.target /etc/systemd/system/default.target
+  mistakes:
+    - name: isolate instead of set-default, and the running target written down afterwards
+      do:
+        node1: |
+          systemctl isolate @want@.target
+          echo @want@.target > /root/@word@.target
+      fails: [names the old default, the default target is]
+
+- id: ops-shutdown
+  domain: operate
+  title: Schedule or cancel a shutdown
+  minutes: 3
+  reboot: false
+  exam: false
+  vars:
+    s:
+      rows:
+        - {op: "off", at: rel, mode: poweroff, flag: -P, bad: -r}
+        - {op: "off", at: clock, mode: poweroff, flag: -h, bad: -H}
+        - {op: boot, at: rel, mode: reboot, flag: -r, bad: -P}
+        - {op: boot, at: clock, mode: reboot, flag: -r, bad: -h}
+        - {op: cancel, at: none, mode: none, flag: "", bad: ""}
+    hours: {int: [4, 11]}
+    n: {calc: "@hours@ * 60"}
+    late: {calc: "@n@ + 120"}
+    m: {int: [3, 57]}
+    nm: {calc: "@n@ + @m@"}
+    file: {pool: dir}
+    msg:
+      - "Save your work and log out"
+      - "Maintenance, back in half an hour"
+      - "New kernel, please log out"
+      - "Work on the power supply"
+  text: |
+    {{if eq .op "cancel" -}}
+    Somebody has scheduled a shutdown of node1 for later today. Cancel it.
+    {{- else -}}
+    With the shutdown command, schedule that node1 {{if eq .op "off"}}powers off{{else}}reboots{{end}}
+    {{- if eq .at "rel"}} in @hours@ hours,
+    counted from the moment you give the command.
+    {{- else}} at the time
+    given in /root/@file@.txt.
+    {{- end}} All users who are logged in
+    must get this message:
+          @msg@
+    {{- end}}
+  setup:
+    node1: |
+      shutdown -c 2>/dev/null || true
+      {{if eq .op "cancel"}}
+      shutdown {{if eq .hours "4" "6" "8" "10"}}-r{{else}}-P{{end}} +@nm@ '@msg@' 2>/dev/null
+      [ -e /run/systemd/shutdown/scheduled ]
+      {{else if eq .at "clock"}}
+      t=$(date -d '+@nm@ minutes' '+%F %H:%M')
+      date -d "$t" +%s > /etc/lab-agent/@file@.time
+      echo "Next maintenance of node1: $t" > /root/@file@.txt
+      {{end}}
+  checks:
+    - name: no shutdown is pending
+      when: op=cancel
+      run: |
+        s=/run/systemd/shutdown/scheduled
+        [ ! -e $s ] || fail "$(sed -n 's/^MODE=//p' $s) at $(date -d @$(( $(sed -n 's/^USEC=//p' $s) / 1000000 )) '+%F %H:%M')"
+      why: |
+        A scheduled shutdown is kept by systemd-logind, not by cron, at or a process that you
+        could kill. `shutdown --show` tells what is pending. A new schedule replaces the
+        old one, it does not remove it. See shutdown(8).
+    - name: "a {{if eq .op \"off\"}}power-off{{else}}reboot{{end}} is scheduled"
+      when: op!=cancel
+      run: |
+        s=/run/systemd/shutdown/scheduled
+        [ -e $s ] || fail "no shutdown is scheduled"
+        m=$(sed -n 's/^MODE=//p' $s)
+        [ "$m" = @mode@ ] || fail "what is scheduled is: $m"
+      why: |
+        shutdown can power off, halt (the system stops, the machine stays on) or reboot;
+        an option chooses, and without one it powers off. `shutdown --show` tells
+        which of them is pending. See shutdown(8).
+    - name: "it happens {{if eq .at \"rel\"}}@hours@ hours after the command{{else}}at the time in /root/@file@.txt{{end}}"
+      when: op!=cancel
+      run: |
+        s=/run/systemd/shutdown/scheduled
+        [ -e $s ] || fail "no shutdown is scheduled"
+        t=$(( $(sed -n 's/^USEC=//p' $s) / 1000000 ))
+        {{if eq .at "rel"}}
+        d=$(( t - $(stat -c %Y $s) ))
+        (( d > @n@ * 60 - 90 && d < @n@ * 60 + 90 )) || fail "it was scheduled for $(( (d + 30) / 60 )) minutes after the command"
+        {{else}}
+        w=$(cat /etc/lab-agent/@file@.time)
+        (( t > w - 60 && t < w + 60 )) || fail "it is scheduled for $(date -d @$t '+%F %H:%M')"
+        {{end}}
+      why: |
+        The time is either a clock time, hh:mm in 24-hour form, or +m, and the unit of m is
+        minutes. Without a time it is one minute from now. A clock time that is already
+        over today means tomorrow. `shutdown --show` prints the result.
+    - name: the message goes to the users
+      when: op!=cancel
+      run: |
+        s=/run/systemd/shutdown/scheduled
+        [ -e $s ] || fail "no shutdown is scheduled"
+        got=$(python3 -c 'import re,sys; m=re.search(r"^WALL_MESSAGE=(.*)$", open(sys.argv[1]).read(), re.M); print(re.sub(r"\\x([0-9a-f]{2})", lambda x: chr(int(x[1],16)), m[1]) if m else "")' $s)
+        [ -n "$got" ] || fail "it was scheduled without a message"
+        [ "$got" = '@msg@' ] || fail "the message is: $got"
+        [ "$(sed -n 's/^WARN_WALL=//p' $s)" = 1 ] || fail "warnings are switched off"
+      why: |
+        The text comes last on the command line, after the time; without a time it cannot
+        be given. It is sent to all terminals now and again when the time comes closer.
+        `wall` sends a message only once and is not connected to the shutdown.
+  hints:
+    - "shutdown [OPTION] TIME [MESSAGE]: see shutdown(8) for the options and the two ways to write the time."
+    - "{{if eq .op \"cancel\"}}shutdown -c cancels what is pending.{{else}}-r reboots, -P or -h powers off. TIME is hh:mm or +MINUTES. shutdown --show tells what is pending, shutdown -c cancels it.{{end}}"
+  solve:
+    node1: |
+      {{if eq .op "cancel"}}
+      shutdown -c
+      {{else if eq .at "rel"}}
+      shutdown @flag@ +@n@ '@msg@'
+      {{else}}
+      cat /root/@file@.txt
+      shutdown @flag@ "$(grep -oE '[0-9]{2}:[0-9]{2}$' /root/@file@.txt)" '@msg@'
+      {{end}}
+      shutdown --show || true
+  explain: |
+    shutdown [-P|-r|-H] TIME MESSAGE: TIME is hh:mm, +MINUTES or now. The
+    default is a power-off one minute from now. systemd-logind keeps the
+    schedule in /run/systemd/shutdown/scheduled and warns logged-in users;
+    during the last five minutes only root can log in. A reboot for another
+    reason makes it forget the plan. `shutdown -c` cancels, also with a message.
+  also:
+    - name: systemctl
+      do:
+        node1: |
+          {{if eq .op "cancel"}}
+          systemctl reboot --when=cancel
+          {{else if eq .at "rel"}}
+          systemctl @mode@ --when=+@n@min --message='@msg@'
+          {{else}}
+          systemctl @mode@ --when="$(sed 's/.*: //' /root/@file@.txt)" --message='@msg@'
+          {{end}}
+  mistakes:
+    - name: put off instead of cancelled
+      when: op=cancel
+      do:
+        node1: |
+          shutdown -r +@late@
+      fails: [no shutdown is pending]
+    - name: another option, and no message
+      when: op!=cancel
+      do:
+        node1: |
+          shutdown @bad@ {{if eq .at "rel"}}+@n@{{else}}"$(grep -oE '[0-9]{2}:[0-9]{2}$' /root/@file@.txt)"{{end}}
+      fails: [is scheduled, the message goes]
+    - name: another time
+      when: op!=cancel
+      do:
+        node1: |
+          shutdown @flag@ +@late@ '@msg@'
+      fails: [it happens]
 
 - id: ops-tuned
   domain: operate
   title: Set the tuning profile
   minutes: 3
+  uses: [tuned]
+  vars:
+    mode: [recommended, named, described]
+    p:
+      rows:
+        - {profile: powersave, desc: low power consumption}
+        - {profile: network-throughput, desc: streaming network throughput}
+        - {profile: hpc-compute, desc: HPC compute workloads}
+        - {profile: virtual-host, desc: running KVM guests}
+        - {profile: desktop, desc: the desktop use-case}
+        - {profile: aws, desc: AWS EC2 instances}
+    now: [balanced, latency-performance, throughput-performance]
+    svc: ["on", "off"]
   text: |
-    On node1, apply the tuned profile that tuned itself recommends for this
-    machine. It must still be the active profile after a reboot.
+    On node1, make this the active tuned profile, now and after every reboot:
+    {{- if eq .mode "recommended"}}
+        the profile that tuned itself recommends for this machine
+    {{- else if eq .mode "named"}}
+        @profile@
+    {{- else}}
+        the profile that is meant for @desc@
+    {{- end}}
   setup:
     node1: |
       systemctl enable --now tuned >/dev/null 2>&1
-      tuned-adm profile balanced
+      tuned-adm profile @now@
+      {{if eq .svc "off"}}
+      systemctl disable --now tuned >/dev/null 2>&1
+      {{end}}
   checks:
-    - name: the active profile is the recommended one
+    - name: the active profile is the right one
       run: |
-        want=$(tuned-adm recommend)
-        got=$(tuned-adm active | sed 's/^Current active profile: //')
-        [ "$got" = "$want" ] || fail "active: $got, recommended: $want"
+        want={{if eq .mode "recommended"}}$(tuned-adm recommend 2>/dev/null){{else}}@profile@{{end}}
+        out=$(tuned-adm active 2>&1)
+        got=$(echo "$out" | sed -n 's/^Current active profile: //p')
+        [ "$got" = "$want" ] || fail "tuned-adm active: $out"
+      why: |
+        `tuned-adm list` shows every profile with one line about what it is for, and the
+        active one at the end. tuned-adm(8) lists the subcommands: one prints what tuned
+        would choose for this hardware, another one switches. Read what it answers: it
+        can only switch while the tuned service is running.
     - name: tuned is enabled and running
       run: |
         systemctl is-enabled -q tuned && systemctl is-active -q tuned || fail "tuned: $(systemctl is-enabled tuned) / $(systemctl is-active tuned)"
+      why: |
+        The tuned service applies the profile each time it starts. If it is not started
+        at boot, the setting is still on disk, but nothing applies it after a reboot.
+        `systemctl status tuned` shows both states on one line.
   hints:
     - "tuned-adm has the subcommands list, active, recommend and profile NAME."
+    - "Look at `systemctl status tuned` as well."
   solve:
     node1: |
-      tuned-adm profile "$(tuned-adm recommend)"
+      systemctl enable --now tuned
+      tuned-adm profile {{if eq .mode "recommended"}}"$(tuned-adm recommend)"{{else}}@profile@{{end}}
   explain: |
     tuned-adm recommend picks by hardware: virtual-guest in a VM,
     throughput-performance on a server, balanced on a laptop. The choice is
     stored in /etc/tuned/active_profile, so it survives a reboot as long as
-    the tuned service is enabled.
+    the tuned service is enabled. The service comes first: while it is stopped,
+    `tuned-adm profile` ends with "Unable to switch profile" and stores nothing.
+  also:
+    - name: the files of tuned written by hand, or automatic selection
+      do:
+        node1: |
+          {{if eq .mode "recommended"}}
+          systemctl enable --now tuned
+          tuned-adm auto_profile
+          {{else}}
+          echo @profile@ > /etc/tuned/active_profile
+          echo manual > /etc/tuned/profile_mode
+          systemctl enable tuned
+          systemctl restart tuned
+          {{end}}
+  mistakes:
+    - name: profile chosen while tuned was stopped, service enabled afterwards
+      when: svc=off
+      do:
+        node1: |
+          tuned-adm profile {{if eq .mode "recommended"}}$(tuned-adm recommend){{else}}@profile@{{end}}
+          systemctl enable --now tuned
+      fails: [the active profile is the right one]
+    - name: profile set, but the service is not enabled
+      when: svc=off
+      do:
+        node1: |
+          systemctl start tuned
+          tuned-adm profile {{if eq .mode "recommended"}}"$(tuned-adm recommend)"{{else}}@profile@{{end}}
+      fails: [tuned is enabled and running]
+    - name: the recommended profile although another one was asked
+      when: mode=named|described
+      do:
+        node1: |
+          systemctl enable --now tuned
+          tuned-adm profile "$(tuned-adm recommend)"
+      fails: [the active profile is the right one]
 
 - id: ops-process
   domain: operate
@@ -191,152 +722,1427 @@
   minutes: 5
   reboot: false
   exam: false
+  vars:
+    w1: {pool: word}
+    w2: {pool: word}
+    bad: {text: "@w1@d"}
+    keep: {text: "@w2@d"}
+    from: [0, 5, 15]
+    nice: [-10, -5, 3, 7, 10, 12, 19]
+    stubborn: ["no", "yes"]
   text: |
-    Two processes are burning CPU on node1: "crunchd" and "hogd".
+    Two processes are using CPU time on node1: "@bad@" and "@keep@".
 
-    1. Terminate crunchd.
-    2. hogd has to keep running, as the same process, but at nice value 10.
-    3. Write the PID of hogd to /root/hogd.pid.
+    1. Terminate @bad@.
+    2. @keep@ has to keep running, as the same process, but at nice value @nice@.
+    3. Write the PID of @keep@ to /root/@keep@.pid.
   setup:
     node1: |
-      for p in crunchd hogd; do
-        printf '#!/bin/bash\nwhile :; do :; done\n' > /usr/local/bin/$p
+      for p in @bad@ @keep@; do
+        printf '#!/bin/bash\n%swhile :; do :; done\n' "$( [ $p = @bad@ ] && [ @stubborn@ = yes ] && echo "trap '' TERM INT HUP;" )" > /usr/local/bin/$p
         chmod 755 /usr/local/bin/$p
         systemctl stop lab-$p 2>/dev/null || true
-        systemd-run --quiet --unit=lab-$p --collect /usr/local/bin/$p
+        systemd-run --quiet --unit=lab-$p --collect -p CPUQuota=10% -p TimeoutStopSec=5 -p Nice=@from@ /usr/local/bin/$p
       done
-      sleep 1
-      pgrep -x hogd > /run/lab-hogd.pid
-      rm -f /root/hogd.pid
+      for i in $(seq 1 20); do pgrep -x @bad@ >/dev/null && pgrep -x @keep@ >/dev/null && break; sleep 0.5; done
+      pgrep -x @keep@ > /etc/lab-agent/@keep@.pid
+      rm -f /root/@keep@.pid
   checks:
-    - name: crunchd is no longer running
+    - name: "@bad@ is no longer running"
       run: |
-        ! pgrep -x crunchd >/dev/null || fail "crunchd still runs as PID $(pgrep -x crunchd)"
-    - name: hogd is still the same process
+        ! pgrep -x @bad@ >/dev/null || fail "@bad@ still runs as PID $(pgrep -x @bad@)"
+      why: |
+        kill only asks: the default signal, TERM, can be caught or ignored by the
+        program. Look again after killing (`pgrep -a @bad@`), and if it is still there,
+        choose a signal that a process cannot ignore. signal(7) says which those are.
+    - name: "@keep@ is still the same process"
       run: |
-        [ "$(pgrep -x hogd)" = "$(cat /run/lab-hogd.pid)" ] || fail "hogd was PID $(cat /run/lab-hogd.pid), now: $(pgrep -x hogd || echo 'not running')"
-    - name: hogd runs at nice 10
+        [ "$(pgrep -x @keep@)" = "$(cat /etc/lab-agent/@keep@.pid)" ] || fail "@keep@ was PID $(cat /etc/lab-agent/@keep@.pid), now: $(pgrep -x @keep@ || echo 'not running')"
+      why: |
+        A priority can be changed while the process runs; stopping it and starting it
+        again with `nice` gives a new process that has lost its work. `restart` gives
+        you both processes back.
+    - name: "@keep@ runs at nice @nice@"
       run: |
-        n=$(ps -o ni= -C hogd | tr -d ' ')
-        [ "$n" = 10 ] || fail "nice value is '$n'"
-    - name: /root/hogd.pid holds the PID of hogd
+        n=$(ps -o ni= -C @keep@ | tr -d ' ')
+        [ "$n" = @nice@ ] || fail "nice value is '$n'"
+      why: |
+        The NI column of `ps -o pid,ni,comm -C @keep@` shows it. One command starts a
+        program with a nice value, another one changes a running process: see the
+        SEE ALSO of nice(1). The number is the new value, not a step up or down.
+    - name: /root/@keep@.pid holds the PID of @keep@
       run: |
-        [ "$(tr -d '[:space:]' < /root/hogd.pid 2>/dev/null)" = "$(pgrep -x hogd)" ] || fail "found '$(cat /root/hogd.pid 2>/dev/null)'"
+        now=$(pgrep -x @keep@) || fail "@keep@ is not running, so there is no PID to write down"
+        [ -e /root/@keep@.pid ] || fail "/root/@keep@.pid does not exist"
+        got=$(tr -d '[:space:]' < /root/@keep@.pid)
+        [ "$got" = "$now" ] && exit 0
+        [[ "$got" =~ ^[0-9]+$ ]] && fail "it says $got, but @keep@ is PID $now"
+        fail "it should hold only the number; found '$(head -c 200 /root/@keep@.pid)'"
+      why: |
+        The file has to hold the PID that @keep@ has now, and only the number: a process
+        that is started again gets a new one. pgrep prints the PIDs of processes by
+        name and nothing else; ps adds a header and other columns.
   hints:
     - "top sorts by CPU; pgrep NAME and ps -C NAME find a process by name."
-    - "kill PID sends SIGTERM. renice -n VALUE -p PID changes the priority of a running process."
+    - "kill PID sends SIGTERM. If the process ignores it, kill -9 PID. renice -n VALUE -p PID changes the priority of a running process."
   solve:
     node1: |
-      pkill -x crunchd
-      renice -n 10 -p "$(pgrep -x hogd)"
-      pgrep -x hogd > /root/hogd.pid
+      pkill -x @bad@; sleep 1
+      pkill -KILL -x @bad@ || true      # only if it is still there
+      renice -n @nice@ -p "$(pgrep -x @keep@)"
+      pgrep -x @keep@ > /root/@keep@.pid
   explain: |
     nice runs from -20 (most favoured) to 19 (least). `nice -n 10 command`
     starts something at a given value; renice changes it later. Only root may
     lower a value. In top: k kills, r renices. Signals to know: 15 TERM
-    (polite, default), 9 KILL (cannot be caught), 1 HUP (reload).
-    ps -o pid,ni,pcpu,comm -C hogd shows the fields that matter here.
+    (polite, default), 9 KILL (cannot be caught), 1 HUP (reload). Try TERM
+    first, look, and only then use KILL: it gives the program no chance to
+    clean up.
+    ps -o pid,ni,pcpu,comm -C @keep@ shows the fields that matter here.
+  also:
+    - name: through systemd and ps
+      do:
+        node1: |
+          systemctl stop "$(ps -o unit= -C @bad@)"
+          pid=$(ps -C @keep@ -o pid=)
+          renice @nice@ $pid
+          echo $pid > /root/@keep@.pid
+  mistakes:
+    - name: restarted with nice instead of reniced
+      do:
+        node1: |
+          pkill -9 -x @bad@; pkill -9 -x @keep@
+          nohup nice -n @nice@ timeout 60 /usr/local/bin/@keep@ >/dev/null 2>&1 &
+          sleep 1
+          pgrep -x @keep@ > /root/@keep@.pid
+      fails: [is still the same process]
+    - name: only SIGTERM, and the whole ps line in the file
+      when: stubborn=yes
+      do:
+        node1: |
+          pkill -x @bad@; sleep 1
+          renice -n @nice@ -p "$(pgrep -x @keep@)"
+          ps -C @keep@ > /root/@keep@.pid
+      fails: ["@bad@ is no longer running", holds the PID]
+
+- id: ops-nice
+  domain: operate
+  title: Give a service a priority that survives a reboot
+  minutes: 5
+  vars:
+    w: {pool: word}
+    n: [-15, -10, -5, 5, 8, 10, 15]
+    s:
+      rows:
+        - {from: "", en: "yes"}
+        - {from: "Nice=3", en: "yes"}
+        - {from: "", en: "no"}
+  text: |
+    On node1, @w@.service has to run at nice value @n@, now and after every
+    boot.
+  setup:
+    node1: |
+      printf '#!/bin/bash\nwhile :; do sleep 30; done\n' > /usr/local/bin/@w@d
+      chmod 755 /usr/local/bin/@w@d
+      rm -rf /etc/systemd/system/@w@.service.d
+      cat > /etc/systemd/system/@w@.service <<'EOF'
+      [Unit]
+      Description=@w@ daemon
+
+      [Service]
+      ExecStart=/usr/local/bin/@w@d
+      @from@
+
+      [Install]
+      WantedBy=multi-user.target
+      EOF
+      systemctl daemon-reload
+      {{if eq .en "yes"}}systemctl enable @w@ 2>/dev/null{{end}}
+      systemctl start @w@
+  checks:
+    - name: "@w@.service runs at nice @n@"
+      run: |
+        p=$(systemctl show -P MainPID @w@.service)
+        [ "${p:-0}" != 0 ] || fail "@w@.service is $(systemctl is-active @w@.service), it has no process"
+        n=$(ps -o ni= -p $p | tr -d ' ')
+        [ "$n" = @n@ ] || fail "its process $p has nice value $n"
+      why: |
+        A nice value belongs to a process, not to a program: what renice changes is gone
+        when the process ends. A process of a service gets its value from the unit when it
+        starts. Compare `systemctl show -p Nice @w@` (for the next start) with
+        `ps -o pid,ni,comm -C @w@d` (now). See systemd.exec(5).
+    - name: "@w@.service still runs its own program"
+      run: |
+        p=$(systemctl show -P MainPID @w@.service)
+        [ "${p:-0}" != 0 ] || fail "@w@.service is $(systemctl is-active @w@.service)"
+        [ "$(ps -o comm= -p $p)" = @w@d ] || fail "its main process is $(ps -o args= -p $p)"
+      why: |
+        Only the priority changes. The program in ExecStart= stays the same, and it has to
+        be the main process of the service: systemctl status @w@ shows both.
+    - name: "@w@.service is started at boot"
+      run: |
+        systemctl is-enabled -q @w@.service || fail "it is $(systemctl is-enabled @w@.service 2>&1)"
+      why: |
+        "After every boot" needs a service that the boot starts. A service that runs now is
+        not necessarily enabled: systemctl is-enabled @w@ tells, and systemctl status
+        shows it in the line "Loaded".
+  hints:
+    - "The nice value has to be a setting of the unit. man systemd.exec lists the settings about scheduling."
+    - "systemctl edit @w@ makes a drop-in. It needs the section [Service] and the line Nice=VALUE. A running process keeps its old value until the service is restarted."
+  solve:
+    node1: |
+      mkdir -p /etc/systemd/system/@w@.service.d
+      printf '[Service]\nNice=@n@\n' > /etc/systemd/system/@w@.service.d/nice.conf
+      systemctl daemon-reload
+      systemctl enable @w@
+      systemctl restart @w@
+      ps -o pid,ni,args -p "$(systemctl show -P MainPID @w@)"
+  explain: |
+    `systemctl edit @w@` writes such a drop-in for you. Nice= takes -20 (most
+    favoured) to 19. The value is given to the process when it starts, so the
+    service has to be restarted; renice would change the running process at
+    once, but only until the next start.
+    Related settings in systemd.exec(5): CPUSchedulingPolicy= (batch, idle, fifo,
+    rr; chrt does the same for one process) and IOSchedulingClass=. CPUWeight=
+    in systemd.resource-control(5) shares the CPU between services.
+  also:
+    - name: the unit file edited, renice for the running process
+      do:
+        node1: |
+          sed -i '/^Nice=/d; /^ExecStart=/a Nice=@n@' /etc/systemd/system/@w@.service
+          systemctl daemon-reload
+          systemctl enable @w@
+          renice -n @n@ -p "$(systemctl show -P MainPID @w@)"
+    - name: started through nice
+      do:
+        node1: |
+          # nice adds to the value that it starts with
+          printf '[Service]\nNice=0\nExecStart=\nExecStart=/usr/bin/nice -n @n@ /usr/local/bin/@w@d\n' | systemctl edit --stdin @w@
+          systemctl enable @w@
+          systemctl restart @w@
+  mistakes:
+    - name: only renice
+      do:
+        node1: |
+          renice -n @n@ -p "$(systemctl show -P MainPID @w@)"
+          systemctl enable @w@
+      fails: ["@w@.service runs at nice"]
+    - name: drop-in without the section header
+      do:
+        node1: |
+          mkdir -p /etc/systemd/system/@w@.service.d
+          echo 'Nice=@n@' > /etc/systemd/system/@w@.service.d/nice.conf
+          systemctl daemon-reload; systemctl enable @w@; systemctl restart @w@
+      fails: ["@w@.service runs at nice"]
+    - name: not enabled
+      when: en=no
+      do:
+        node1: |
+          printf '[Service]\nNice=@n@\n' | systemctl edit --stdin @w@
+          systemctl restart @w@
+      fails: [is started at boot, runs at nice]
+
+- id: ops-nice-start
+  domain: operate
+  title: Start a program as another user with a given priority
+  minutes: 4
+  reboot: false
+  exam: false
+  vars:
+    w: {pool: word}
+    q: {pool: word}
+    user: {pool: user}
+    n: [-12, -8, -5, 5, 10, 15, 19]
+  text: |
+    On node1, start this command as the user @user@ with nice value @n@:
+          /usr/local/bin/@w@d --queue @q@
+    Leave it running in the background, exactly once.
+  setup:
+    node1: |
+      id @user@ >/dev/null 2>&1 || useradd @user@
+      pkill -x @w@d || true
+      printf '#!/bin/bash\nwhile :; do sleep 30; done\n' > /usr/local/bin/@w@d
+      chmod 755 /usr/local/bin/@w@d
+  checks:
+    - name: "@w@d runs once, with its arguments"
+      run: |
+        p=$(pgrep -x @w@d) || fail "no process with the name @w@d"
+        [ $(echo "$p" | wc -l) = 1 ] || fail "it runs $(echo "$p" | wc -l) times: PID $(echo $p)"
+        a=$(ps -o args= -p $p)
+        [[ "$a" == *"/usr/local/bin/@w@d --queue @q@" ]] || fail "its command line is: $a"
+      why: |
+        A program started in a shell belongs to that shell: `jobs` lists what runs in the
+        background, pgrep -a @w@d all copies on the system. After several tries
+        some may be left over.
+    - name: "it runs as @user@"
+      run: |
+        u=$(ps -o user:40= -C @w@d | tr -d ' ')
+        [ -n "$u" ] || fail "no process with the name @w@d"
+        [ "$u" = @user@ ] || fail "it runs as $(echo $u)"
+      why: |
+        A process gets the user of the one who starts it. root can start something as
+        another user with su, sudo or runuser. The USER column of
+        `ps -o user,ni,args -C @w@d` shows the result.
+    - name: "it runs at nice @n@"
+      run: |
+        n=$(ps -o ni= -C @w@d | tr -d ' ')
+        [ -n "$n" ] || fail "no process with the name @w@d"
+        [ "$n" = @n@ ] || fail "its nice value is $(echo $n)"
+      why: |
+        Everybody may make a process nicer (a higher number), only root may give it a value
+        below that. A child process inherits the nice value and keeps it when the user
+        changes, so the order of the two steps matters. See nice(1).
+  hints:
+    - "nice -n VALUE COMMAND starts a command with a priority, runuser -u USER -- COMMAND starts it as another user. One can be the command of the other."
+    - "A negative value needs root, so nice has to come first. & at the end puts it in the background. renice can correct a running process."
+  solve:
+    node1: |
+      nohup nice -n @n@ runuser -u @user@ -- /usr/local/bin/@w@d --queue @q@ >/dev/null 2>&1 &
+      sleep 1
+      ps -o pid,user,ni,args -C @w@d
+  explain: |
+    nice and runuser both start another command, so they can be chained. root
+    sets the priority first and changes the user after that: @user@ may not go
+    below the current value. nohup and & keep it running without the terminal.
+    `systemd-run --uid=@user@ -p Nice=@n@ COMMAND` does all of it at once, as a
+    temporary service.
+  also:
+    - name: systemd-run
+      do:
+        node1: |
+          systemd-run --quiet --uid=@user@ -p Nice=@n@ /usr/local/bin/@w@d --queue @q@
+          sleep 1
+    - name: su, and renice afterwards
+      do:
+        node1: |
+          su @user@ -c 'nohup /usr/local/bin/@w@d --queue @q@ >/dev/null 2>&1 &'
+          sleep 1
+          renice -n @n@ -p "$(pgrep -x @w@d)"
+  mistakes:
+    - name: started as root
+      do:
+        node1: |
+          nohup nice -n @n@ /usr/local/bin/@w@d --queue @q@ >/dev/null 2>&1 &
+          sleep 1
+      fails: ["it runs as @user@"]
+    - name: the user sets the wrong sign or may not set the value
+      do:
+        node1: |
+          su @user@ -c 'nohup nice -n {{if gt .n "0"}}-{{end}}@n@ /usr/local/bin/@w@d --queue @q@ >/dev/null 2>&1 &'
+          sleep 1
+      fails: ["it runs at nice @n@"]
+
+- id: ops-hog
+  domain: operate
+  title: Find the process that uses up a resource
+  minutes: 6
+  reboot: false
+  exam_when: back=yes   # without enabled services nothing would run after the reboot
+  vars:
+    w1: {pool: word}
+    w2: {pool: word}
+    w3: {pool: word}
+    w4: {pool: word}
+    busy: {text: "@w1@d"}
+    fat: {text: "@w2@d"}
+    idle1: {text: "@w3@d"}
+    idle2: {text: "@w4@d"}
+    r:
+      rows:
+        - {res: cpu, hog: "@busy@", other: "@fat@"}
+        - {res: memory, hog: "@fat@", other: "@busy@"}
+    back: ["no", "yes"]
+    file: {pool: dir}
+  text: |
+    {{if eq .res "cpu" -}}
+    node1 is slow: one process keeps using CPU time.
+    {{- else -}}
+    node1 is short of memory: one process holds far more than any other.
+    {{- end}}
+
+    1. Find that process and write its name (the command name, no path) to
+       /root/@file@.txt.
+    2. Stop it, and make sure that it does not come back, neither now nor at
+       the next boot.
+    3. Leave all other processes alone: they must keep running without an
+       interruption.
+  setup:
+    node1: |
+      mkdir -p /etc/lab-agent
+      cat > /usr/local/bin/@busy@ <<'EOF'
+      #!/usr/bin/python3 -s
+      while True: pass
+      EOF
+      cat > /usr/local/bin/@fat@ <<'EOF'
+      #!/usr/bin/python3 -s
+      import time
+      cache = b"x" * (180 << 20)
+      while True: time.sleep(60)
+      EOF
+      for p in @idle1@ @idle2@; do
+        printf '#!/usr/bin/python3 -s\nimport time\nwhile True: time.sleep(60)\n' > /usr/local/bin/$p
+      done
+      for p in @busy@ @fat@ @idle1@ @idle2@; do
+        chmod 755 /usr/local/bin/$p
+        cat > /etc/systemd/system/$p.service <<EOF
+      [Unit]
+      Description=$p daemon
+      [Service]
+      ExecStart=/usr/local/bin/$p
+      CPUQuota={{if eq .res "cpu"}}30%{{else}}5%{{end}}
+      {{if eq .back "yes"}}Restart=always
+      RestartSec=2{{end}}
+      [Install]
+      WantedBy=multi-user.target
+      EOF
+      done
+      systemctl daemon-reload
+      {{if eq .back "no"}}
+      systemctl start @busy@ @fat@ @idle1@ @idle2@
+      {{else}}
+      systemctl enable --now @busy@ @fat@ @idle1@ @idle2@ 2>/dev/null
+      {{end}}
+      for i in $(seq 1 60); do
+        [ "$(ps -o rss= -C @fat@ | tr -d ' ')" -gt 150000 ] 2>/dev/null && break; sleep 0.5
+      done
+      for p in @other@ @idle1@ @idle2@; do echo "$p $(pgrep -x $p) $(cat /proc/sys/kernel/random/boot_id)"; done > /etc/lab-agent/@file@.pids
+      rm -f /root/@file@.txt
+  checks:
+    - name: /root/@file@.txt names the right process
+      run: |
+        got=$(tr -d '[:space:]' < /root/@file@.txt 2>/dev/null)
+        [ -n "$got" ] || fail "/root/@file@.txt does not exist or is empty"
+        [ "$got" = @hog@ ] || fail "it says '$got', which is not the process that uses the most {{if eq .res "cpu"}}CPU time{{else}}memory{{end}}"
+      why: |
+        {{if eq .res "cpu" -}}
+        Sort by the right column. In top, P sorts by %CPU and M by %MEM. Watch it for some
+        seconds: %CPU in ps is an average since the process started, so a program that
+        was busy for a moment can be on top there. A lot of memory is no sign of a lot
+        of CPU time.
+        {{- else -}}
+        Sort by the right column. In top, M sorts by resident memory (RES, %MEM); ps can
+        sort with --sort=-rss. VSZ is only address space, and the process on top of the
+        CPU list may use almost no memory.
+        {{- end}}
+    - name: the process is gone and stays gone
+      run: |
+        for i in 1 2 3 4 5; do
+          ! pgrep -x @hog@ >/dev/null || fail "it is running, as PID $(pgrep -x @hog@ | tr '\n' ' ')"
+          sleep 1
+        done
+      why: |
+        If it returns under a new PID, something starts it again, and killing it once
+        more will not help. `systemctl status PID` tells which unit a process belongs to,
+        and `systemctl cat UNIT` whether systemd restarts it.
+    - name: it is not started at the next boot
+      run: |
+        # What a boot needs: something that wants the unit, the unit, the program.
+        w=$(systemctl show -P WantedBy -P RequiredBy @hog@.service | tr -d '\n')
+        s=$(systemctl is-enabled @hog@.service 2>/dev/null)
+        unit=$(systemctl show -P FragmentPath @hog@.service)
+        [ -z "$w" ] || [ "$s" = masked ] || [ ! -e "$unit" ] || [ ! -x /usr/local/bin/@hog@ ] || fail "@hog@.service is $s"
+      why: |
+        Stopping is for now, enabling is for the boot: a service that is stopped but
+        still enabled is back after the next reboot.
+    - name: the other processes were left alone
+      run: |
+        while read -r p pid boot; do
+          now=$(pgrep -x $p) || fail "$p is not running"
+          {{if eq .back "yes"}}systemctl is-enabled -q $p || fail "$p.service is $(systemctl is-enabled $p 2>&1)"{{end}}
+          [ "$boot" = "$(cat /proc/sys/kernel/random/boot_id)" ] || continue   # a new boot, new PIDs
+          [ "$now" = "$pid" ] || fail "$p was PID $pid, now: $now"
+        done < /etc/lab-agent/@file@.pids
+      why: |
+        Look first, then act on one PID or one unit. The names say nothing here, only
+        the numbers do. `restart` gives you the starting state back.
+  hints:
+    - "top shows what uses the machine now: P sorts by CPU, M by memory."
+    - "{{if eq .res \"cpu\"}}Watch top for some seconds: a program that has just started may be on top for a moment, the one you want stays there.{{else}}ps -eo pid,comm,rss --sort=-rss | head shows the same as a list.{{end}} Then systemctl status PID shows where the process comes from."
+    - "If it belongs to a service, stop and disable the service instead of killing the process: systemctl disable --now NAME."
+  solve:
+    node1: |
+      {{if eq .res "cpu"}}
+      # The second screen of top: what was used in the last 10 seconds.
+      p=$(top -b -n 2 -d 10 | awk '$1=="PID"{n++; next} n==2{print $12; exit}')
+      {{else}}
+      p=$(ps -eo comm= --sort=-rss | head -1)
+      {{end}}
+      echo "$p" > /root/@file@.txt
+      systemctl disable --now "$(ps -C "$p" -o unit= | head -1)"
+  explain: |
+    top answers both kinds of question: press P or M. As a list:
+      ps -eo pid,comm,pcpu,rss --sort=-rss | head      (or --sort=-pcpu)
+    Beware: %CPU in ps is an average over the life of the process, so a program
+    that has just started, or ps itself, may be on top. top shows the last
+    seconds. free -m shows whether memory is really short.
+    Then ask where the process comes from: `systemctl status PID` names its
+    unit. A process of a service is stopped with systemctl, because kill does
+    not change what systemd does next: with Restart=always it starts a new
+    one, and an enabled service is back at the next boot.
+  also:
+    - name: masked, or killed when nothing restarts it
+      do:
+        node1: |
+          echo @hog@ > /root/@file@.txt
+          {{if eq .back "yes"}}
+          systemctl stop @hog@
+          rm /etc/systemd/system/multi-user.target.wants/@hog@.service
+          systemctl daemon-reload
+          {{else}}
+          kill "$(pgrep -x @hog@)"
+          {{end}}
+    - name: the unit file deleted without disabling it first
+      when: back=yes
+      do:
+        node1: |
+          echo @hog@ > /root/@file@.txt
+          systemctl stop @hog@
+          rm -f /etc/systemd/system/@hog@.service
+          systemctl daemon-reload
+  mistakes:
+    - name: killed, although systemd starts it again
+      when: back=yes
+      do:
+        node1: |
+          echo @hog@ > /root/@file@.txt
+          kill -9 "$(pgrep -x @hog@)"
+      fails: [gone and stays gone, not started at the next boot]
+    - name: the wrong column, so an innocent process was stopped
+      do:
+        node1: |
+          echo @other@ > /root/@file@.txt
+          systemctl disable --now @other@
+      fails: [names the right process, gone and stays gone, were left alone]
 
 - id: ops-journal
   domain: operate
   title: Make the journal persistent
   minutes: 5
   watch: [journal]
+  uses: [journald]
+  vars:
+    where: [dropin, main]
+    word: {pool: word}
+    storage: [volatile, none]
+    limit: [size, age]
+    mb: {int: [100, 500, 50]}
+    days: [5, 10, 14, 21, 30]
   text: |
-    On node1 the systemd journal is kept in memory only, so logs from before
-    a reboot are lost.
+    On node1 the logs from before a reboot are always lost, because the
+    systemd journal is not kept on disk.
 
     1. Make the journal persistent, so earlier boots can be read with
        journalctl.
-    2. Limit the disk space the journal may use to 200M.
+    {{- if eq .limit "size"}}
+    2. Limit the disk space the persistent journal may use to @mb@M.
+    {{- else}}
+    2. Entries older than @days@ days have to be deleted from the journal
+       automatically.
+    {{- end}}
   setup:
     node1: |
       mkdir -p /etc/systemd/journald.conf.d
-      printf '[Journal]\nStorage=volatile\n' > /etc/systemd/journald.conf.d/00-lab.conf
+      {{if eq .where "dropin"}}
+      printf '[Journal]\nStorage=@storage@\n' > /etc/systemd/journald.conf.d/50-@word@.conf
+      {{else}}
+      sed 's/^#Storage=.*/Storage=@storage@/' /usr/lib/systemd/journald.conf > /etc/systemd/journald.conf
+      grep -q '^Storage=@storage@' /etc/systemd/journald.conf
+      {{end}}
       systemctl restart systemd-journald
       rm -rf /var/log/journal
   checks:
     - name: journald is set to store the journal on disk
       run: |
-        v=$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk -F= '/^Storage=/{v=$2} END{print v}')
+        v=$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk '/^# \//{s=""} /^\s*\[/{s=$1} s=="[Journal]" && /^\s*Storage\s*=/{sub(/^[^=]*=\s*/,""); v=$0} END{print v}')
         [ "$v" = persistent ] || { [ "$v" = auto -o -z "$v" ] && [ -d /var/log/journal ]; } || fail "effective Storage= is '${v:-auto}' and /var/log/journal $( [ -d /var/log/journal ] && echo exists || echo 'does not exist')"
-    - name: the journal is being written under /var/log/journal
-      run: |
-        [ -n "$(find /var/log/journal -name '*.journal' 2>/dev/null | head -1)" ] || fail "no journal files under /var/log/journal"
-    - name: SystemMaxUse is 200M
-      run: |
-        v=$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk -F= '/^SystemMaxUse=/{v=$2} END{print v}')
-        [ "$v" = 200M ] || fail "effective SystemMaxUse= is '$v'"
-    - name: journalctl can read the boot before this one
+      why: |
+        Storage= decides where the journal lives; journald.conf(5) lists its values.
+        Several files are read and the last one wins: `systemd-analyze cat-config
+        systemd/journald.conf` prints them all in order. The setting must stand
+        below a [Journal] header.
+    - name: this boot's journal is being written under /var/log/journal
       after_reboot: true
       run: |
-        journalctl -b -1 -n 1 >/dev/null 2>&1 || fail "journalctl -b -1: $(journalctl -b -1 -n 1 2>&1 | tail -1)"
+        journalctl -D /var/log/journal -b 0 -n 1 -q 2>/dev/null | grep -q . || fail "nothing from this boot in /var/log/journal: $(ls /var/log/journal 2>&1 | head -2)"
+      why: |
+        /run/log/journal is in memory, /var/log/journal is on disk. `journalctl --header |
+        grep 'File path'` shows which files are in use.
+    - name: the journal on disk is limited to @mb@M (SystemMaxUse)
+      when: limit=size
+      run: |
+        v=$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk '/^# \//{s=""} /^\s*\[/{s=$1} s=="[Journal]" && /^\s*SystemMaxUse\s*=/{sub(/^[^=]*=\s*/,""); v=$0} END{print v}')
+        [ -n "$v" ] && [ "$(numfmt --from=iec "$v" 2>/dev/null)" = $(( @mb@ * 1048576 )) ] || fail "effective SystemMaxUse= is '$v'"
+      why: |
+        There is one limit for the journal on disk and another one for the journal in
+        memory; their names start with System and Runtime. journald.conf(5) describes
+        both. A second file may set the same thing: the last one read wins.
+    - name: entries are deleted after @days@ days
+      when: limit=age
+      run: |
+        v=$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk '/^# \//{s=""} /^\s*\[/{s=$1} s=="[Journal]" && /^\s*MaxRetentionSec\s*=/{sub(/^[^=]*=\s*/,""); v=$0} END{print v}')
+        us=$(systemd-analyze timespan "$v" 2>/dev/null | awk '/s: [0-9]+$/{print $2; exit}')
+        [ "$us" = $(( @days@ * 86400000000 )) ] || fail "effective MaxRetentionSec= is '$v'"
+      why: |
+        journald can limit the journal by size or by the age of the entries: look for
+        "Retention" in journald.conf(5). A bare number means seconds; systemd.time(7) lists
+        the units, and `systemd-analyze timespan VALUE` shows how a value is read.
   hints:
-    - "The settings are in /etc/systemd/journald.conf: look at Storage= and SystemMaxUse= in `man journald.conf`."
+    - "The settings belong in /etc/systemd/journald.conf or a file in /etc/systemd/journald.conf.d/: look at Storage=, SystemMaxUse= and MaxRetentionSec= in `man journald.conf`."
     - "Something else may be setting Storage=: files in /etc/systemd/journald.conf.d/ override the main file. `systemd-analyze cat-config systemd/journald.conf` shows everything that is read, in order."
     - "After changing it: systemctl restart systemd-journald, then check that /var/log/journal has files."
   solve:
     node1: |
-      rm -f /etc/systemd/journald.conf.d/00-lab.conf
+      {{if eq .where "dropin"}}
+      # Who says Storage=@storage@? A drop-in, and it beats the main file.
+      systemd-analyze cat-config systemd/journald.conf | grep -E '^(# /|[A-Z].*=)'
+      # So take it away. (Files are read in the order of their names: a new
+      # one that sorts after it would win too.)
+      rm /etc/systemd/journald.conf.d/50-@word@.conf
+      {{else}}
+      # Who says Storage=@storage@? The main file; a drop-in beats that one.
+      systemd-analyze cat-config systemd/journald.conf | grep -E '^(# /|[A-Z].*=)'
+      {{end}}
       cat > /etc/systemd/journald.conf.d/persistent.conf <<'EOF'
       [Journal]
       Storage=persistent
-      SystemMaxUse=200M
+      {{if eq .limit "size"}}SystemMaxUse=@mb@M{{else}}MaxRetentionSec=@days@day{{end}}
       EOF
       systemctl restart systemd-journald
       journalctl --flush
   explain: |
     Storage=persistent creates /var/log/journal itself. With the default,
     Storage=auto, the journal is persistent only if that directory exists,
-    which is why the older recipe is `mkdir /var/log/journal`. Here a drop-in
-    said Storage=volatile, and a drop-in beats the main file: editing
+    which is why the older recipe is `mkdir /var/log/journal`. Here
+    {{if eq .where "dropin"}}a drop-in said Storage=@storage@, and a drop-in beats the main file: editing
     /etc/systemd/journald.conf alone would have changed nothing.
+    {{else}}/etc/systemd/journald.conf said Storage=@storage@, so creating the directory alone
+    would have changed nothing.
+    {{- end}}
+    On RHEL 10 the default file is /usr/lib/systemd/journald.conf and /etc has
+    none: put your settings in a drop-in, or copy the file to /etc/systemd.
+    SystemMaxUse= limits the journal on disk, RuntimeMaxUse= the one in memory;
+    MaxRetentionSec= limits the age of entries.
     Reading: journalctl -b -1 (previous boot), -u UNIT, -p err, --since
     "1 hour ago", -f to follow.
+  also:
+    - name: edited in the main file, with the drop-in removed and the directory made by hand
+      do:
+        node1: |
+          rm -f /etc/systemd/journald.conf.d/50-@word@.conf
+          [ -e /etc/systemd/journald.conf ] || cp /usr/lib/systemd/journald.conf /etc/systemd/journald.conf
+          sed -i 's/^#\?Storage=.*/Storage=auto/; s/^#\?SystemMaxUse=.*/SystemMaxUse={{if eq .limit "size"}}@mb@M{{end}}/; s/^#\?MaxRetentionSec=.*/MaxRetentionSec={{if eq .limit "age"}}@days@d{{end}}/' /etc/systemd/journald.conf
+          mkdir /var/log/journal
+  mistakes:
+    - name: main file edited although a drop-in overrides it
+      when: where=dropin
+      do:
+        node1: |
+          printf '[Journal]\nStorage=persistent\n{{if eq .limit "size"}}SystemMaxUse=@mb@M{{else}}MaxRetentionSec=@days@day{{end}}\n' > /etc/systemd/journald.conf
+          systemctl restart systemd-journald
+      fails: [set to store the journal on disk, being written under]
+    - name: only the directory created, and the limit set for the journal in memory
+      when: limit=size
+      do:
+        node1: |
+          mkdir -p /var/log/journal
+          printf '[Journal]\nRuntimeMaxUse=@mb@M\n' > /etc/systemd/journald.conf.d/99-size.conf
+          systemctl restart systemd-journald
+      fails: [set to store the journal on disk, SystemMaxUse]
+
+- id: ops-logs
+  domain: operate
+  title: Find entries in the logs
+  minutes: 6
+  watch: [journal]
+  uses: [journald]
+  vars:
+    mode: [one, all, count, file]
+    svc: {pool: word}
+    svc2: {pool: word}
+    file: {pool: dir}
+    lvl:
+      rows:
+        - {prio: warning, num: 4}
+        - {prio: err, num: 3}
+    n: {int: [4, 9]}
+    day: {int: [10, 28]}
+    h1: {int: [2, 19]}
+    x1: {calc: "100 + @h1@"}
+    x2: {calc: "101 + @h1@"}
+    from: {text: "{{slice .x1 1}}:00:00"}
+    to: {text: "{{slice .x2 1}}:59:59"}
+    kind: [ERROR, WARN]
+  text: |
+    {{if eq .mode "one" -}}
+    On node1 the service @svc@.service has logged exactly one message with
+    priority "crit" to the systemd journal.
+
+    Write that message to /root/@file@.txt.
+    {{- else if eq .mode "all" -}}
+    On node1, write all messages that @svc@.service has logged to the systemd
+    journal with priority "@prio@" or higher (more severe) to
+    /root/@file@.txt, and no other messages.
+    {{- else if eq .mode "count" -}}
+    On node1, find out how many messages @svc@.service has logged to the
+    systemd journal with priority "@prio@" or higher (more severe). Write the
+    number to /root/@file@.txt.
+    {{- else -}}
+    On node1, the program @svc@ logs to /var/log/@svc@.log.
+
+    Copy all lines of level @kind@ that were logged on 2026-11-@day@ between
+    @from@ and @to@ to /root/@file@.txt, unchanged and in the same order,
+    and no other lines.
+    {{- end}}
+  setup:
+    node1: |
+      rm -f /root/@file@.txt
+      {{if eq .mode "file"}}
+      python3 - > /var/log/@svc@.log <<'EOF'
+      import random
+      r = random.Random("@NONCE@")
+      say = {"INFO": ["request served", "last ERROR cleared", "cache refreshed", "no WARN since start"],
+             "WARN": ["queue is getting long", "slow answer, no ERROR yet", "retrying"],
+             "ERROR": ["cannot write block", "connection lost", "WARN limit passed"]}
+      for day in range(@day@ - 1, @day@ + 2):
+          for hour in range(24):
+              for minute in sorted(r.sample(range(60), 7)):
+                  lvl = r.choice(["INFO", "INFO", "WARN", "ERROR"])
+                  if minute % 7 == 0: lvl = "@kind@"
+                  print("2026-11-%02d %02d:%02d:%02d node1 @svc@[%d]: %s %s (id %06x)" % (day, hour, minute, r.randrange(60), 812, lvl, r.choice(say[lvl]), r.randrange(1 << 24)))
+      EOF
+      awk -v a="2026-11-@day@ @from@" -v b="2026-11-@day@ @to@" '{t=$1" "$2} t>=a && t<=b && $5=="@kind@"' /var/log/@svc@.log > /etc/lab-agent/@file@.want
+      [ -s /etc/lab-agent/@file@.want ]
+      {{else}}
+      mkdir -p /var/log/journal
+      systemctl restart systemd-journald
+      journalctl --flush
+      cat > /usr/local/bin/@svc@d <<'EOF'
+      #!/bin/bash
+      # The service logs to standard output; <N> is the priority.
+      echo "<6>started, no error found in the configuration"
+      echo "<5>error counter reset to 0"
+      echo "<4>queue length is above the error threshold (@NONCE@-w1)"
+      echo "<3>cannot write block 4711 (@NONCE@-e1)"
+      echo "<6>4 blocks checked, 0 critical"
+      echo "<2>volume is offline (@NONCE@-c1)"
+      for i in $(seq 1 @n@); do echo "<3>retry $i failed (@NONCE@-r$i)"; echo "<6>next retry in $i s"; done
+      echo "<4>running degraded (@NONCE@-w2)"
+      EOF
+      printf '#!/bin/bash\necho "<3>cannot open the error log (@NONCE@-x1)"\necho "<2>critical: disk is full (@NONCE@-x2)"\necho "<6>ready"\n' > /usr/local/bin/@svc2@d
+      chmod 755 /usr/local/bin/@svc@d /usr/local/bin/@svc2@d
+      for s in @svc2@ @svc@; do
+        printf '[Unit]\nDescription=%s service\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/%sd\n' $s $s > /etc/systemd/system/$s.service
+      done
+      systemctl daemon-reload
+      systemctl start @svc2@ @svc@
+      sleep 1; journalctl --sync
+      [ "$(journalctl -q -o cat -u @svc@ -p err | wc -l)" = $(( @n@ + 2 )) ]
+      {{end}}
+      sync
+  checks:
+    - name: /root/@file@.txt holds the message with priority crit
+      when: mode=one
+      run: |
+        [ -s /root/@file@.txt ] || fail "/root/@file@.txt does not exist or is empty"
+        grep -q '@NONCE@-c1' /root/@file@.txt || fail "found: $(head -3 /root/@file@.txt)"
+        [ "$(grep -vc '^--' /root/@file@.txt)" = 1 ] || fail "there is more than that one message in it: $(wc -l < /root/@file@.txt) lines"
+      why: |
+        Every journal entry has a priority from 0 (emerg) to 7 (debug), and the words in
+        the message say nothing about it. journalctl filters by unit and by
+        priority; it takes one priority ("this and worse") or a range. See -u and -p in
+        journalctl(1).
+    - name: "/root/@file@.txt holds every message with priority @prio@ or higher"
+      when: mode=all
+      run: |
+        [ -s /root/@file@.txt ] || fail "/root/@file@.txt does not exist or is empty"
+        for c in e1 c1 {{if eq .prio "warning"}}w1 w2{{end}} $(seq -f 'r%g' 1 @n@); do
+          grep -q "@NONCE@-$c)" /root/@file@.txt || fail "missing: $(journalctl -q -o cat -u @svc@ | grep "@NONCE@-$c)" || echo "the message with code $c")"
+        done
+      why: |
+        "Higher" means more severe, which is a lower number: emerg 0, alert 1, crit 2, err
+        3, warning 4, notice 5, info 6, debug 7. A search for the word "error"
+        finds only messages that contain it. See -p in journalctl(1).
+    - name: it holds nothing else
+      when: mode=all
+      run: |
+        [ -s /root/@file@.txt ] || fail "/root/@file@.txt does not exist or is empty"
+        x=$(grep -v '^--' /root/@file@.txt | grep -Ev '@NONCE@-(e1|c1|r[0-9]+{{if eq .prio "warning"}}|w1|w2{{end}})\)' | grep .)
+        [ -z "$x" ] || fail "this does not belong in it: $(echo "$x" | head -3)"
+      why: |
+        Two filters are needed at once, the service and the priority. journalctl
+        combines different options with "and". Messages of other services, and less
+        severe ones, must not be in the file.
+    - name: "/root/@file@.txt holds the number of messages with priority @prio@ or higher"
+      when: mode=count
+      run: |
+        want=$(( @n@ + {{if eq .prio "warning"}}4{{else}}2{{end}} ))
+        got=$(tr -d '[:space:]' < /root/@file@.txt 2>/dev/null)
+        [ "$got" = "$want" ] || fail "it says '$got'"
+      why: |
+        Filter by the service and by the priority, then count the lines. "Higher"
+        means more severe, which is a lower number: crit is 2, err 3, warning 4. Look at the
+        output before you count it: journalctl can print lines of its own (starting with
+        --) between the messages. See -u, -p and -q in journalctl(1).
+    - name: /root/@file@.txt holds exactly the lines asked for
+      when: mode=file
+      run: |
+        [ -s /root/@file@.txt ] || fail "/root/@file@.txt does not exist or is empty"
+        d=$(diff <(grep . /root/@file@.txt) /etc/lab-agent/@file@.want) || fail "$(echo "$d" | grep -c '^>') lines are missing, $(echo "$d" | grep -c '^<') do not belong there or are out of order, for example: $(echo "$d" | grep '^[<>]' | head -1)"
+      why: |
+        Three conditions at once: the day, the hours and the level. The level is the word
+        after the program name; the same word may also appear in the text of a message,
+        so a pattern has to say where it stands. Check the first and the last line of
+        your result against the time limits. grep(1) and regex(7) help.
+  hints:
+    - "{{if eq .mode \"file\"}}Look at a few lines first: head /var/log/@svc@.log. Then build the pattern from the left: date, hour, and the level after the colon.{{else}}journalctl -u UNIT shows one service, -p PRIORITY that priority and everything more severe. -o cat prints only the message.{{end}}"
+    - "{{if eq .mode \"file\"}}grep -E takes alternatives in brackets: (0[8-9]|10) for hours, and ': @kind@ ' with the colon and spaces for the level.{{else if eq .mode \"one\"}}For one priority only, give a range: -p crit..crit.{{else}}journalctl -q -o cat -u @svc@ -p @prio@{{end}}"
+  solve:
+    node1: |
+      {{if eq .mode "one"}}
+      journalctl -q -u @svc@ -p crit..crit -o cat > /root/@file@.txt
+      {{else if eq .mode "all"}}
+      journalctl -u @svc@ -p @prio@ > /root/@file@.txt
+      {{else if eq .mode "count"}}
+      journalctl -q -u @svc@ -p @prio@ | wc -l > /root/@file@.txt
+      {{else}}
+      grep -E "^2026-11-@day@ ({{slice .x1 1}}|{{slice .x2 1}}):.*\]: @kind@ " /var/log/@svc@.log > /root/@file@.txt
+      {{end}}
+  explain: |
+    journalctl options worth knowing by heart:
+      -u UNIT           one service           -b, -b -1   this boot, the last one
+      -p err            err and worse         -p crit..crit   only crit
+      --since "2026-11-20 08:00" --until "10:00"    a time window
+      -o cat            only the message      -n 20, -f   the end, follow it
+      -k                kernel messages       -t TAG      by syslog identifier
+    Type -p and press Tab twice for the names of the priorities. A priority is
+    set by the program that logs; the word "error" in a text means nothing.
+    The text logs of rsyslog are in /var/log: messages (nearly everything),
+    secure (logins, sudo), cron, maillog. For those, grep and awk do the
+    filtering: awk '$1=="2026-11-20" && $2>="08:00" && $2<"10:00"' FILE.
+  also:
+    - name: numeric priority, other fields and formats
+      when: mode=one|all|count
+      do:
+        node1: |
+          {{if eq .mode "one"}}
+          journalctl -u @svc@.service -p 2 > /root/@file@.txt
+          {{else if eq .mode "all"}}
+          journalctl _SYSTEMD_UNIT=@svc@.service -p @num@ -o short-iso > /root/@file@.txt
+          {{else if eq .mode "count"}}
+          journalctl -u @svc@ -p 0..@num@ -o json | wc -l > /root/@file@.txt
+          {{end}}
+    - name: a log file filtered with awk
+      when: mode=file
+      do:
+        node1: |
+          awk '$1=="2026-11-@day@" && $2>="@from@" && $2<="@to@" && $5=="@kind@"' /var/log/@svc@.log > /root/@file@.txt
+  mistakes:
+    - name: searched for the word error
+      when: mode=all
+      do:
+        node1: |
+          journalctl -u @svc@ | grep -i error > /root/@file@.txt
+      fails: [holds every message, holds nothing else]
+    - name: the hours without the day
+      when: mode=file
+      do:
+        node1: |
+          grep -E " ({{slice .x1 1}}|{{slice .x2 1}}):.*@kind@" /var/log/@svc@.log > /root/@file@.txt
+      fails: [exactly the lines asked for]
+    - name: counted without the filter for the service
+      when: mode=count
+      do:
+        node1: |
+          journalctl -q -p @prio@ | wc -l > /root/@file@.txt
+      fails: [holds the number of messages]
+
+- id: ops-logs-find
+  domain: operate
+  title: Find out from the logs what happened
+  minutes: 8
+  watch: [journal]
+  uses: [journald, sshd]
+  exam_when: kind=ssh   # the other one restarts node1 while the task is prepared
+  vars:
+    s:
+      rows:
+        - {kind: ssh, who: most}
+        - {kind: ssh, who: real}
+        - {kind: boot, who: none}
+    file: {pool: dir}
+    t: {pool: user}
+    d1: {pool: user}
+    d2: {pool: user}
+    a1: {int: [60, 99]}
+    a2: {int: [120, 199]}
+    big: {int: [6, 9]}
+    rest: {calc: "@big@ - 5"}
+    few: {int: [2, 4]}
+    svc: {pool: word}
+    svc2: {pool: word}
+    e:
+      rows:
+        - {err: "cannot open /var/lib/@svc@/index: No such file or directory", obj: index}
+        - {err: "database /var/lib/@svc@/data is damaged", obj: data}
+        - {err: "no valid licence in /var/lib/@svc@/key", obj: key}
+  text: |
+    {{if eq .kind "ssh" -}}
+    Somebody has been guessing passwords to get into node1 over ssh.
+    {{- if eq .who "most"}} One
+    user name was tried more often than all others.
+    {{- else}} Several
+    user names were tried. Apart from root, only one of them exists on node1.
+    {{- end}}
+
+    Find out from the logs of node1 which user name that is, which IP address
+    these attempts came from, and how many wrong passwords were given for that
+    name. Write the three to /root/@file@.txt on node1, in one line:
+          NAME ADDRESS NUMBER
+    {{- else -}}
+    node1 was rebooted a few minutes ago. Before that reboot, one service had
+    failed to start. It works again now, but the reason is still wanted.
+
+    Write to /root/@file@.txt on node1:
+      line 1: the name of the service that failed
+      line 2: the message in which the service itself gave the reason
+    {{- end}}
+  setup:
+    node2: |
+      ask=/run/lab-ask
+      printf '#!/bin/sh\necho "$LABPW"\n' > $ask; chmod 700 $ask
+      s() {   # PASSWORD TRIES FROM USER COMMAND
+        LABPW=$1 SSH_ASKPASS=$ask SSH_ASKPASS_REQUIRE=force ssh -F /dev/null -b $3 -o NumberOfPasswordPrompts=$2 \
+          -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+          -o LogLevel=ERROR -o ConnectTimeout=5 $4@172.25.250.10 "$5" </dev/null
+      }
+      me=172.25.250.11
+      # The weekly rotation is often due soon after the start. It must not take
+      # the entries away between the setup and the learner's first look.
+      s redhat 1 $me root 'systemctl start logrotate.service' || true
+      {{if eq .kind "ssh"}}
+      {{if eq .who "real"}}s redhat 1 $me root 'id @t@ >/dev/null 2>&1 || useradd @t@'{{else}}s redhat 1 $me root true{{end}}
+      dev=$(ip -o -4 addr show to $me/32 | awk '{print $2; exit}')
+      a1=172.25.250.@a1@ a2=172.25.250.@a2@
+      ip addr add $a1/24 dev $dev; ip addr add $a2/24 dev $dev
+      try() { s wrong-$RANDOM $1 $2 $3 true >/dev/null 2>&1 || true; }
+      {{if eq .who "most"}}
+      try 5 $a1 @t@ & try @rest@ $a1 @t@ & try @few@ $a2 @d1@ &
+      {{else}}
+      try 5 $a2 @d1@ & try @rest@ $a2 @d1@ & try @few@ $a1 @t@ &
+      {{end}}
+      try 1 $a1 @d2@ & try 2 $me root &
+      wait
+      ip addr del $a1/24 dev $dev; ip addr del $a2/24 dev $dev
+      {{else}}
+      # A real boot with a real failure in it, then the repair and a reboot.
+      s redhat 1 $me root "$(cat <<'EOF'
+      set -e
+      mkdir -p /var/log/journal /var/lib/@svc@ /var/lib/@svc2@
+      systemctl restart systemd-journald; journalctl --flush
+      cat > /usr/local/bin/@svc@d <<'X'
+      #!/bin/bash
+      echo "<6>starting"
+      echo "<4>old lock file removed (@NONCE@-w1)"
+      [ -e /var/lib/@svc@/@obj@ ] || { echo "<3>@err@ (@NONCE@-e1)"; exit 1; }
+      echo "<6>ready"
+      X
+      printf '#!/bin/bash\necho "<6>starting"\necho "<3>peer does not answer, using the copy (@NONCE@-x1)"\necho "<6>ready"\n' > /usr/local/bin/@svc2@d
+      chmod 755 /usr/local/bin/@svc@d /usr/local/bin/@svc2@d
+      for x in @svc@ @svc2@; do
+        printf '[Unit]\nDescription=%s service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/bin/%sd\n[Install]\nWantedBy=multi-user.target\n' $x $x > /etc/systemd/system/$x.service
+      done
+      systemctl daemon-reload
+      systemctl enable @svc@ @svc2@ 2>/dev/null
+      systemctl start @svc2@
+      ! systemctl start @svc@ 2>/dev/null
+      sleep 1
+      touch /var/lib/@svc@/@obj@
+      journalctl --sync; sync
+      EOF
+      )"
+      old=$(s redhat 1 $me root 'cat /proc/sys/kernel/random/boot_id')
+      s redhat 1 $me root 'systemctl reboot' || true
+      for i in $(seq 1 90); do
+        sleep 2
+        new=$(s redhat 1 $me root 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) || continue
+        [ "$new" = "$old" ] || break
+      done
+      [ -n "$new" ] && [ "$new" != "$old" ]
+      s redhat 1 $me root 'timeout 120 systemctl is-system-running --wait' || true
+      {{end}}
+      rm -f $ask
+    node1: |
+      rm -f /root/@file@.txt
+      {{if eq .kind "ssh"}}
+      mkdir -p /var/log/journal
+      systemctl restart systemd-journald
+      journalctl --flush
+      for i in $(seq 1 20); do
+        n=$(grep -cE 'Failed password for (invalid user )?@t@ from 172.25.250.@a1@ ' /var/log/secure || true)
+        [ "$n" = {{if eq .who "most"}}@big@{{else}}@few@{{end}} ] && break
+        sleep 0.5
+      done
+      [ "$n" = {{if eq .who "most"}}@big@{{else}}@few@{{end}} ]
+      {{else}}
+      journalctl -q -b -1 -u @svc@ -p err -o cat | grep -q '@NONCE@-e1'
+      systemctl is-active -q @svc@ @svc2@
+      {{end}}
+      sync
+  checks:
+    - name: the first word in /root/@file@.txt is the right user name
+      when: kind=ssh
+      run: |
+        read -r u a n < <(grep . /root/@file@.txt 2>/dev/null) || fail "/root/@file@.txt does not exist or is empty"
+        [ "$u" = @t@ ] || fail "it says '$u'"
+      why: |
+        {{if eq .who "most" -}}
+        sshd logs every wrong password with the name that was tried, so count the lines
+        per name instead of trusting the first or the last one. sort and uniq -c do
+        that. Failed logins are in /var/log/secure and in the journal of sshd.
+        {{- else -}}
+        sshd words its message differently for a name that the system does not know. The
+        name that was tried most often is not the one asked for. `getent passwd NAME` tells
+        whether a user exists. The messages are in /var/log/secure and in the journal.
+        {{- end}}
+    - name: the second word is the address the attempts came from
+      when: kind=ssh
+      run: |
+        read -r u a n < <(grep . /root/@file@.txt 2>/dev/null) || fail "/root/@file@.txt does not exist or is empty"
+        [ "$a" = 172.25.250.@a1@ ] || fail "it says '$a'"
+      why: |
+        The address stands in the same line as the name: "from ADDRESS port N". Other
+        names were tried from other addresses, so look only at the lines of the name you
+        found. The port belongs to the connection and says nothing about the origin.
+    - name: the third word is the number of wrong passwords for that name
+      when: kind=ssh
+      run: |
+        read -r u a n < <(grep . /root/@file@.txt 2>/dev/null) || fail "/root/@file@.txt does not exist or is empty"
+        [ "$n" = {{if eq .who "most"}}@big@{{else}}@few@{{end}} ] || fail "it says '$n'"
+      why: |
+        One attempt leaves several lines: from PAM, from sshd when the password is wrong,
+        and one more when the connection ends. Several attempts can share a connection.
+        Count only the message that appears once for each wrong password (lastb shows
+        more). Look at all lines with the name first, then choose the pattern for grep -c.
+    - name: line 1 names the service that failed
+      when: kind=boot
+      run: |
+        got=$(head -1 /root/@file@.txt 2>/dev/null | tr -d '[:space:]')
+        [ -n "$got" ] || fail "/root/@file@.txt does not exist or its first line is empty"
+        [ "${got%.service}" = @svc@ ] || fail "it says '$got'"
+      why: |
+        `systemctl --failed` only knows the current boot. The journal on the disk keeps
+        earlier ones: journalctl --list-boots lists them, -b chooses one. A service that
+        logs an error has not failed yet: systemd writes a line of its own when a
+        unit fails. See -b and -p in journalctl(1).
+    - name: line 2 is the message with the reason
+      when: kind=boot
+      run: |
+        got=$(sed 1d /root/@file@.txt 2>/dev/null | grep .) || fail "/root/@file@.txt has no second line"
+        echo "$got" | grep -q '@NONCE@-e1' || fail "it says '$(echo "$got" | head -2)'"
+        [ "$(echo "$got" | wc -l)" = 1 ] || fail "there is more than that one message: $(echo "$got" | wc -l) lines after the first"
+      why: |
+        systemd only reports that the process ended with an error status. Why it did
+        is in what the program itself wrote just before. Show all messages of that
+        one unit in that boot, with -u and -b together: see journalctl(1).
+  hints:
+    - "{{if eq .kind \"ssh\"}}Logins are logged by sshd: /var/log/secure, or journalctl -t sshd-session. Look for 'Failed password'.{{else}}journalctl --list-boots shows the boots in the journal; journalctl -b -1 shows the one before the current.{{end}}"
+    - "{{if eq .kind \"ssh\"}}In 'Failed password for invalid user NAME from ADDRESS' the name does not exist on the system. For an existing user the words 'invalid user' are missing.{{else}}journalctl -b -1 -p err shows only errors. Then journalctl -b -1 -u NAME for everything of one service.{{end}}"
+    - "{{if eq .kind \"ssh\"}}grep 'Failed password' /var/log/secure | sed 's/.*for //; s/ port.*//' | sort | uniq -c{{else}}journalctl -b -1 | grep -i 'failed' finds the line of systemd that names the unit.{{end}}"
+  solve:
+    node1: |
+      {{if eq .kind "ssh"}}
+      # How often, which name (invalid = unknown to the system), from where:
+      grep 'Failed password' /var/log/secure | sed 's/.*for //; s/ port.*//' | sort | uniq -c | sort -rn
+      {{if eq .who "most"}}
+      grep 'Failed password' /var/log/secure | sed 's/.*for //; s/invalid user //; s/ port.*//' |
+        sort | uniq -c | sort -rn | awk 'NR==1{print $2, $4, $1}' > /root/@file@.txt
+      {{else}}
+      grep 'Failed password' /var/log/secure | grep -v -e 'invalid user' -e 'for root' | sed 's/.*for //; s/ port.*//' |
+        sort | uniq -c | awk '{print $2, $4, $1}' > /root/@file@.txt
+      {{end}}
+      cat /root/@file@.txt
+      {{else}}
+      journalctl -b -1 -p err -o short       # who logged errors, and what failed
+      echo @svc@ > /root/@file@.txt
+      journalctl -q -b -1 -u @svc@ -p err -o cat _TRANSPORT=stdout >> /root/@file@.txt
+      cat /root/@file@.txt
+      {{end}}
+  explain: |
+    {{if eq .kind "ssh" -}}
+    Everything about logins goes to the facility authpriv: rsyslog writes it to
+    /var/log/secure, and the journal has it too:
+      journalctl -t sshd-session -g 'Failed password'
+    To summarise a log, cut each line down to the part that matters, then
+    sort | uniq -c | sort -rn. "invalid user" marks names that do not exist.
+    logrotate starts new text files every week; older lines are then in
+    /var/log/secure-DATE.
+    lastb lists failed logins too, from /var/log/btmp, but sshd adds an entry
+    there when a connection ends: it shows more than there were passwords.
+    {{- else -}}
+    journalctl -b is the current boot, -b -1 the one before, --list-boots lists
+    them all. That only works while the journal is kept on the disk, in
+    /var/log/journal. Without that directory it is lost at every reboot, and
+    only the text files of rsyslog (/var/log/messages) are left.
+    Read it in two steps: which unit failed (the lines of systemd), then what
+    that unit said before it failed (-u NAME).
+    {{- end}}
+  also:
+    - name: "{{if eq .kind \"ssh\"}}from the journal{{else}}from /var/log/messages, with the full unit name{{end}}"
+      do:
+        node1: |
+          {{if eq .kind "ssh"}}
+          journalctl -t sshd-session -o cat -g 'Failed password' | grep -w @t@ > /root/list
+          echo "@t@ $(grep -o 'from [0-9.]*' /root/list | sort -u | cut -d' ' -f2) $(wc -l < /root/list)" > /root/@file@.txt
+          {{else}}
+          { echo @svc@.service; grep '@svc@d.*@NONCE@-e1' /var/log/messages; } > /root/@file@.txt
+          {{end}}
+  mistakes:
+    - name: every line with the name counted
+      when: kind=ssh
+      do:
+        node1: |
+          echo "@t@ 172.25.250.@a1@ $(grep -cw @t@ /var/log/secure)" > /root/@file@.txt
+      fails: [the number of wrong passwords]
+    - name: "{{if eq .who \"most\"}}the last name in the log{{else}}the name with the most attempts{{end}}"
+      when: kind=ssh
+      do:
+        node1: |
+          echo "@d1@ 172.25.250.@a2@ {{if eq .who "most"}}@few@{{else}}@big@{{end}}" > /root/@file@.txt
+      fails: [the right user name, the address, the number of wrong passwords]
+    - name: the service that logged an error but did not fail
+      when: kind=boot
+      do:
+        node1: |
+          echo @svc2@ > /root/@file@.txt
+          journalctl -q -b -1 -u @svc2@ -p err -o cat >> /root/@file@.txt
+      fails: [names the service that failed, the message with the reason]
+    - name: the message of systemd instead of the one of the service
+      when: kind=boot
+      do:
+        node1: |
+          echo @svc@ > /root/@file@.txt
+          journalctl -q -b -1 -u @svc@ -o cat -g 'Failed with result' >> /root/@file@.txt
+      fails: [the message with the reason]
 
 - id: ops-services
   domain: operate
   title: Start, enable and mask services
   minutes: 4
+  uses: ["@upuse@", "@downuse@"]
+  vars:
+    pair:
+      rows:
+        - {up: rsyslog, upuse: "", down: atd, downuse: cron-access}
+        - {up: rsyslog, upuse: "", down: irqbalance, downuse: ""}
+        - {up: atd, upuse: cron-access, down: irqbalance, downuse: ""}
+        - {up: atd, upuse: cron-access, down: chronyd, downuse: chrony}
+        - {up: tuned, upuse: tuned, down: atd, downuse: cron-access}
+        - {up: tuned, upuse: tuned, down: irqbalance, downuse: ""}
+        - {up: chronyd, upuse: chrony, down: atd, downuse: cron-access}
+        - {up: chronyd, upuse: chrony, down: irqbalance, downuse: ""}
+    start: [disabled, masked]
+    how: [mask, disable]
   text: |
     On node1:
 
-    1. The rsyslog service is stopped and does not start at boot. Make it run
+    1. The @up@ service is stopped and does not start at boot. Make it run
        now and at every boot.
-    2. The atd service must be stopped, and it must be impossible to start,
+    {{- if eq .how "mask"}}
+    2. The @down@ service must be stopped, and it must be impossible to start,
        even by hand, until someone deliberately undoes that.
+    {{- else}}
+    2. The @down@ service must be stopped and must not start at boot any more.
+       It must still be possible to start it by hand.
+    {{- end}}
   setup:
     node1: |
-      systemctl disable --now rsyslog >/dev/null 2>&1
-      systemctl unmask atd >/dev/null 2>&1
-      systemctl enable --now atd >/dev/null 2>&1
+      systemctl disable --now @up@ >/dev/null
+      {{if eq .start "masked"}}systemctl mask @up@ >/dev/null{{end}}
+      systemctl unmask @down@ >/dev/null
+      systemctl enable --now @down@ >/dev/null
   checks:
-    - name: rsyslog is running
+    - name: "@up@ is running"
       run: |
-        systemctl is-active -q rsyslog || fail "rsyslog is $(systemctl is-active rsyslog)"
-    - name: rsyslog is enabled at boot
+        systemctl is-active -q @up@ || fail "@up@ is $(systemctl is-active @up@)"
+      why: |
+        `systemctl status @up@` shows the state and the last log lines. If start is
+        refused, read the message: a masked unit cannot be started until the mask is
+        removed.
+    - name: "@up@ is enabled at boot"
       run: |
-        [ "$(systemctl is-enabled rsyslog 2>/dev/null)" = enabled ] || fail "rsyslog is $(systemctl is-enabled rsyslog 2>&1)"
-    - name: atd is stopped
+        [ "$(systemctl is-enabled @up@ 2>/dev/null)" = enabled ] || fail "@up@ is $(systemctl is-enabled @up@ 2>&1)"
+      why: |
+        Running now and starting at boot are two separate facts, each with its own verb.
+        `systemctl is-enabled @up@` shows the second one. systemctl(1) has an option that
+        does both at once.
+    - name: "@down@ is stopped"
       run: |
-        ! systemctl is-active -q atd || fail "atd is running"
-    - name: atd is masked
+        ! systemctl is-active -q @down@ || fail "@down@ is running"
+      why: |
+        disable and mask only change what happens at the next start; a service that is
+        running keeps running. It has to be stopped as well.
+    - name: "@down@ is masked"
+      when: how=mask
       run: |
-        [ "$(systemctl is-enabled atd 2>/dev/null)" = masked ] || fail "atd is $(systemctl is-enabled atd 2>&1), not masked"
+        [ "$(systemctl is-enabled @down@ 2>/dev/null)" = masked ] || fail "@down@ is $(systemctl is-enabled @down@ 2>&1), not masked"
+      why: |
+        A disabled service can still be started by hand or by another unit that needs it.
+        "Impossible to start" is a stronger state: the unit name is linked to /dev/null.
+        Compare the verbs under "Unit File Commands" in systemctl(1).
+    - name: "@down@ does not start at boot, but can be started by hand"
+      when: how=disable
+      run: |
+        s=$(systemctl is-enabled @down@ 2>/dev/null)
+        [ "$s" = disabled ] || fail "@down@ is $s"
+      why: |
+        There are three states: enabled (starts at boot), disabled (only when someone
+        starts it) and masked (cannot be started at all). Which one does the task ask
+        for? `systemctl is-enabled @down@` shows which one it is in.
   hints:
     - "enable --now does both halves at once: start it and make it start at boot."
-    - "disable only stops it starting at boot; someone can still `systemctl start` it. There is a stronger verb."
+    - "disable only stops it starting at boot; someone can still `systemctl start` it. There is a stronger verb, and one that undoes it."
   solve:
     node1: |
-      systemctl enable --now rsyslog
-      systemctl disable --now atd
-      systemctl mask atd
+      {{if eq .start "masked"}}systemctl unmask @up@{{end}}
+      systemctl enable --now @up@
+      systemctl disable --now @down@
+      {{if eq .how "mask"}}systemctl mask @down@{{end}}
   explain: |
     start/stop: now. enable/disable: at boot. They are independent, so check
     both: `systemctl is-active X` and `systemctl is-enabled X`. mask links the
     unit to /dev/null so nothing can start it; unmask undoes it. On the exam,
     "starts at boot" is graded after the reboot, so a service you started but
     did not enable scores nothing.
+  also:
+    - name: one step at a time, mask --now
+      do:
+        node1: |
+          systemctl unmask @up@
+          systemctl enable @up@
+          systemctl start @up@
+          {{if eq .how "mask"}}systemctl mask --now @down@.service{{else}}systemctl stop @down@; systemctl disable @down@{{end}}
+  mistakes:
+    - name: started but not enabled, and disabled where it should be masked
+      when: how=mask
+      do:
+        node1: |
+          systemctl unmask @up@; systemctl start @up@
+          systemctl disable --now @down@
+      fails: ["@up@ is running", "@up@ is enabled", is masked]
+    - name: masked where it should only be disabled, enabled in spite of a mask
+      when: how=disable,start=masked
+      do:
+        node1: |
+          systemctl enable --now @up@
+          systemctl mask --now @down@
+      fails: ["@up@ is running", does not start at boot]
+
+- id: ops-service-repair
+  domain: operate
+  title: Repair a service that does not work
+  minutes: 8
+  exam_when: fault!=label   # the relabel that ends a root password reset would repair it
+  vars:
+    w: {pool: word}
+    user: {pool: user}
+    fault: [path, exec, user, label, workdir, interpreter, install]
+  text: |
+    {{if eq .fault "install" -}}
+    On node1, @w@.service works when an administrator starts it, but it is
+    never running after a reboot.
+    {{- else -}}
+    On node1, @w@.service does not start.
+    {{- end}}
+
+    Repair it. It has to run the program /usr/local/bin/@w@d as the user
+    @user@, now and after every boot. SELinux stays enforcing.
+  setup:
+    node1: |
+      id @user@ >/dev/null 2>&1 || useradd @user@
+      cat > /root/.@w@d.tmp <<'EOF'
+      #!/usr/bin/bash
+      # @w@: writes a status file every few seconds
+      while :; do
+        echo "@NONCE@ $(id -un)" > /run/@w@/status
+        sleep 5
+      done
+      EOF
+      cp /root/.@w@d.tmp /usr/local/bin/@w@d
+      chmod 755 /usr/local/bin/@w@d
+      restorecon /usr/local/bin/@w@d
+      cat > /etc/systemd/system/@w@.service <<'EOF'
+      [Unit]
+      Description=@w@ status writer
+      After=network.target
+
+      [Service]
+      User=@user@
+      RuntimeDirectory=@w@
+      WorkingDirectory=/var/tmp
+      ExecStart=/usr/local/bin/@w@d
+
+      [Install]
+      WantedBy=multi-user.target
+      EOF
+      u=/etc/systemd/system/@w@.service
+      {{if eq .fault "path"}}
+      sed -i 's|^ExecStart=.*|ExecStart=/usr/local/sbin/@w@d|' $u
+      {{else if eq .fault "exec"}}
+      chmod 644 /usr/local/bin/@w@d
+      {{else if eq .fault "user"}}
+      sed -i 's|^User=.*|User=@user@s|' $u
+      {{else if eq .fault "label"}}
+      mv -f /root/.@w@d.tmp /usr/local/bin/@w@d; chmod 755 /usr/local/bin/@w@d
+      chcon -t admin_home_t /usr/local/bin/@w@d
+      {{else if eq .fault "workdir"}}
+      sed -i 's|^WorkingDirectory=.*|WorkingDirectory=/var/lib/@w@|' $u
+      {{else if eq .fault "interpreter"}}
+      sed -i '1s|.*|#!/usr/bin/bahs|' /usr/local/bin/@w@d
+      {{else}}
+      sed -i '/^\[Install\]/,$d' $u
+      {{end}}
+      rm -f /root/.@w@d.tmp
+      systemctl daemon-reload
+      {{if ne .fault "install"}}
+      systemctl enable @w@ >/dev/null 2>&1
+      {{end}}
+      systemctl start @w@ >/dev/null 2>&1 || true
+      sleep 1
+      {{if eq .fault "install"}}
+      systemctl is-active -q @w@
+      {{else}}
+      ! systemctl is-active -q @w@
+      {{end}}
+  checks:
+    - name: "@w@.service is running"
+      run: |
+        systemctl is-active -q @w@ || fail "@w@ is $(systemctl is-active @w@): $(journalctl -q -u @w@ -n 4 -o cat --no-pager | tail -4)"
+        for i in $(seq 1 10); do grep -q '@NONCE@' /run/@w@/status 2>/dev/null && exit 0; sleep 1; done
+        fail "it runs, but does not write its status file /run/@w@/status"
+      why: |
+        systemd says at which step it failed: in `systemctl status @w@`, look at
+        code=exited, status=2xx/NAME, then at the lines of `journalctl -u @w@`. EXEC
+        is about the program file (is it there, may it be executed, by SELinux too,
+        does its first line name a real interpreter), USER about the account,
+        CHDIR about the directory. systemd.exec(5) has the full list.
+    - name: it runs /usr/local/bin/@w@d as @user@
+      run: |
+        pid=$(systemctl show -P MainPID @w@)
+        [ "${pid:-0}" -gt 0 ] || fail "it has no running process"
+        [ "$(ps -o user:32= -p $pid | tr -d ' ')" = @user@ ] || fail "it runs as $(ps -o user:32= -p $pid)"
+        tr '\0' ' ' < /proc/$pid/cmdline | grep -q '/usr/local/bin/@w@d' || fail "it runs: $(tr '\0' ' ' < /proc/$pid/cmdline)"
+      why: |
+        Without a User= line a system service runs as root: it starts, but not as asked.
+        `systemctl cat @w@` shows the unit with every drop-in, `ps -o user,args -C @w@d`
+        what is running.
+    - name: it is started at boot
+      run: |
+        [ -n "$(systemctl show -P WantedBy -P RequiredBy @w@ | tr -d '\n')" ] || fail "no target wants it; systemctl is-enabled: $(systemctl is-enabled @w@ 2>&1)"
+        [ "$(systemctl is-enabled @w@ 2>/dev/null)" != masked ] || fail "it is masked"
+      why: |
+        `systemctl enable` does what the [Install] section of the unit says: it links the
+        service to a target. No such section, no link, and enable tells you so. Look at
+        another service for the shape: systemctl cat crond.
+    - name: SELinux is enforcing
+      run: |
+        [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
+        grep -Eq '^SELINUX=enforcing' /etc/selinux/config || fail "/etc/selinux/config: $(grep ^SELINUX= /etc/selinux/config)"
+      why: |
+        With SELinux off a wrong label no longer matters, but the task rules that out.
+        Compare the label of the program with its neighbours: ls -Z /usr/local/bin.
+  hints:
+    - "systemctl status @w@, then journalctl -u @w@ -n 20. The status code names the step that failed (203/EXEC, 217/USER, 200/CHDIR)."
+    - "systemctl cat @w@ shows the unit. Compare each line with the facts: ls -lZ /usr/local/bin/@w@d, head -1 of the program, id @user@, the directories."
+    - "{{if eq .fault \"install\"}}The unit has no [Install] section, so enable has nothing to do. Add one with WantedBy=multi-user.target.{{else if eq .fault \"exec\"}}ls -l: the program is not executable.{{else if eq .fault \"label\"}}ls -Z: the program was moved here from root's home and kept its label. restorecon puts the right one back.{{else if eq .fault \"interpreter\"}}The first line of the program names an interpreter that does not exist.{{else if eq .fault \"path\"}}ExecStart= points to a file that does not exist.{{else if eq .fault \"user\"}}The account in User= does not exist.{{else}}The directory in WorkingDirectory= does not exist.{{end}}"
+    - "After editing a unit: systemctl daemon-reload, then systemctl enable --now @w@, or restart."
+  solve:
+    node1: |
+      {{if eq .fault "path"}}
+      sed -i 's|^ExecStart=.*|ExecStart=/usr/local/bin/@w@d|' /etc/systemd/system/@w@.service
+      {{else if eq .fault "exec"}}
+      chmod 755 /usr/local/bin/@w@d
+      {{else if eq .fault "user"}}
+      sed -i 's|^User=.*|User=@user@|' /etc/systemd/system/@w@.service
+      {{else if eq .fault "label"}}
+      restorecon -v /usr/local/bin/@w@d
+      {{else if eq .fault "workdir"}}
+      mkdir /var/lib/@w@
+      {{else if eq .fault "interpreter"}}
+      sed -i '1s|.*|#!/usr/bin/bash|' /usr/local/bin/@w@d
+      {{else}}
+      printf '\n[Install]\nWantedBy=multi-user.target\n' >> /etc/systemd/system/@w@.service
+      {{end}}
+      systemctl daemon-reload
+      systemctl enable @w@
+      systemctl restart @w@
+  explain: |
+    {{if eq .fault "path" -}}
+    203/EXEC with "No such file or directory": ExecStart= named a file in
+    /usr/local/sbin, the program is in /usr/local/bin.
+    {{- else if eq .fault "exec" -}}
+    203/EXEC with "Permission denied", and ls -l shows no x: systemd executes
+    the file itself, so it needs the execute bit.
+    {{- else if eq .fault "user" -}}
+    217/USER: the account in User= does not exist (id tells you).
+    {{- else if eq .fault "label" -}}
+    203/EXEC with "Permission denied" although the x bits are there: that is
+    SELinux. The program was moved here with mv from root's home directory and
+    kept the type admin_home_t, which systemd may not execute. cp would have
+    given it the label of the new directory; restorecon repairs it.
+    {{- else if eq .fault "workdir" -}}
+    200/CHDIR: the directory in WorkingDirectory= did not exist. Creating it
+    and pointing the unit to another directory are both fine.
+    {{- else if eq .fault "interpreter" -}}
+    203/EXEC with "No such file or directory" although the program is there: the
+    file that is missing is the interpreter in its first line.
+    {{- else -}}
+    enable reads the [Install] section. Without one it prints a long message
+    ("The unit files have no installation config...") and creates no link,
+    so nothing starts the service at boot.
+    {{- end}}
+    The way to work: systemctl status NAME (which step failed), journalctl -u
+    NAME (the message), systemctl cat NAME (what the unit says), then compare
+    with the facts on disk. After each edit: systemctl daemon-reload, restart,
+    status. systemd-analyze verify FILE checks a unit before you start it.
+  also:
+    - name: the unit left alone, a drop-in on top of it
+      do:
+        node1: |
+          mkdir -p /etc/systemd/system/@w@.service.d
+          cat > /etc/systemd/system/@w@.service.d/fix.conf <<'EOF'
+          [Service]
+          User=@user@
+          WorkingDirectory=/
+          ExecStart=
+          ExecStart=/usr/bin/bash /usr/local/bin/@w@d
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          restorecon /usr/local/bin/@w@d
+          systemctl daemon-reload
+          systemctl reset-failed @w@ || true
+          systemctl enable @w@ || systemctl add-wants multi-user.target @w@
+          systemctl restart @w@
+  mistakes:
+    - name: started again, but nothing links it to the boot
+      when: fault=install
+      do:
+        node1: |
+          systemctl enable @w@; systemctl restart @w@
+      fails: [is running, is started at boot]
+    - name: the User line removed instead of corrected
+      when: fault=user
+      do:
+        node1: |
+          sed -i '/^User=/d' /etc/systemd/system/@w@.service
+          systemctl daemon-reload; systemctl enable --now @w@
+      fails: ["as @user@"]
+    - name: SELinux switched off for the moment
+      when: fault=label
+      do:
+        node1: |
+          setenforce 0; systemctl restart @w@
+      fails: [is running]
 
 - id: ops-override
   domain: operate
@@ -345,65 +2151,139 @@
   watch: [override]
   extra: true
   exam: false
+  vars:
+    w: {pool: word}
+    when: [always, on-failure]
+    sec: {int: [3, 45]}
+    m:
+      rows:
+        - {more: nice, val: 5}
+        - {more: nice, val: 12}
+        - {more: memory, val: 64}
+        - {more: memory, val: 128}
   text: |
-    On node1 there is a service, lab-worker.service. It exits now and then and
-    stays down.
+    On node1 there is a service, @w@.service. It exits now and then and stays
+    down.
 
-    Without editing /etc/systemd/system/lab-worker.service itself, make
-    systemd restart it whenever it stops, 5 seconds after it stopped. Make
-    sure the service is running and enabled.
+    Without editing /etc/systemd/system/@w@.service itself, change these
+    settings of the service:
+    {{- if eq .when "always"}}
+      - systemd restarts it whenever it stops, @sec@ seconds after it stopped
+    {{- else}}
+      - systemd restarts it @sec@ seconds after it stopped, but only if it
+        failed (non-zero exit code, killed by a signal, timeout), not when
+        it ended successfully
+    {{- end}}
+    {{- if eq .more "nice"}}
+      - it runs at nice value @val@
+    {{- else}}
+      - it may use at most @val@M of memory
+    {{- end}}
+
+    Make sure the service is running and enabled.
   setup:
     node1: |
-      printf '#!/bin/bash\nsleep 20\nexit 1\n' > /usr/local/bin/lab-worker
-      chmod 755 /usr/local/bin/lab-worker
-      cat > /etc/systemd/system/lab-worker.service <<'EOF'
+      printf '#!/bin/bash\nsleep 20\nexit 1\n' > /usr/local/bin/@w@-worker
+      chmod 755 /usr/local/bin/@w@-worker
+      cat > /etc/systemd/system/@w@.service <<'EOF'
       [Unit]
       Description=Lab worker that keeps falling over
 
       [Service]
-      ExecStart=/usr/local/bin/lab-worker
+      ExecStart=/usr/local/bin/@w@-worker
 
       [Install]
       WantedBy=multi-user.target
       EOF
-      sha256sum /etc/systemd/system/lab-worker.service > /run/lab-worker.sum
-      cp /run/lab-worker.sum /etc/lab-agent/lab-worker.sum
-      rm -rf /etc/systemd/system/lab-worker.service.d
+      sha256sum /etc/systemd/system/@w@.service > /etc/lab-agent/@w@.sum
+      rm -rf /etc/systemd/system/@w@.service.d
       systemctl daemon-reload
-      systemctl disable --now lab-worker >/dev/null 2>&1 || true
+      systemctl disable --now @w@ >/dev/null 2>&1 || true
   checks:
     - name: the unit file itself is unchanged
       run: |
-        sha256sum -c --status /etc/lab-agent/lab-worker.sum || fail "/etc/systemd/system/lab-worker.service was edited"
-    - name: Restart=always is in effect
+        sha256sum -c --status /etc/lab-agent/@w@.sum || fail "/etc/systemd/system/@w@.service was edited"
+      why: |
+        A drop-in is a small extra file next to the unit that holds only the lines you
+        change. The unit stays as its author wrote it, and an update of it does not undo
+        your setting. See "edit" in systemctl(1).
+    - name: Restart=@when@ is in effect
       run: |
-        [ "$(systemctl show -P Restart lab-worker)" = always ] || fail "Restart=$(systemctl show -P Restart lab-worker)"
-    - name: RestartSec is 5 seconds
+        [ "$(systemctl show -P Restart @w@)" = @when@ ] || fail "Restart=$(systemctl show -P Restart @w@)"
+      why: |
+        systemd.service(5) has a table of the values of Restart= and the kinds of exit
+        each one covers. If your value is in the file but not in effect, look at
+        `systemctl cat @w@`: a setting without its section header above it is ignored.
+    - name: RestartSec is @sec@ seconds
       run: |
-        [ "$(systemctl show -P RestartUSec lab-worker)" = 5s ] || fail "RestartSec=$(systemctl show -P RestartUSec lab-worker)"
+        [ "$(systemctl show -P RestartUSec @w@)" = @sec@s ] || fail "RestartSec=$(systemctl show -P RestartUSec @w@)"
+      why: |
+        The pause before a restart is a setting of its own (the default is 100 ms), in the
+        same section as Restart=. A number without a unit means seconds.
+    - name: the {{if eq .more "nice"}}nice value is @val@{{else}}memory limit is @val@M{{end}}
+      run: |
+        {{if eq .more "nice"}}
+        [ "$(systemctl show -P Nice @w@)" = @val@ ] || fail "Nice=$(systemctl show -P Nice @w@)"
+        {{else}}
+        [ "$(systemctl show -P MemoryMax @w@)" = $(( @val@ * 1048576 )) ] || fail "MemoryMax=$(systemctl show -P MemoryMax @w@)"
+        {{end}}
+      why: |
+        {{if eq .more "nice" -}}
+        systemd starts the service, so systemd has to set its priority; renice would only
+        last until the next restart. systemd.exec(5) describes the scheduling settings.
+        {{- else -}}
+        systemd puts each service in a control group and can limit it there. The hard limit
+        and the soft one have different names: see systemd.resource-control(5).
+        {{- end}}
     - name: the service is enabled and running
       run: |
-        systemctl is-enabled -q lab-worker || fail "not enabled"
-        s=$(systemctl show -P ActiveState lab-worker)
+        systemctl is-enabled -q @w@ || fail "not enabled"
+        s=$(systemctl show -P ActiveState @w@)
         [ "$s" = active ] || [ "$s" = activating ] || fail "ActiveState=$s"
+      why: |
+        The drop-in changes how the service runs, not whether it runs. It was stopped and
+        disabled when you found it: `systemctl status @w@` shows both.
   hints:
     - "systemctl edit UNIT opens an empty override file and reloads systemd when you save."
-    - "The override needs the section header too: [Service], then Restart= and RestartSec=. `man systemd.service` lists the values."
+    - "The override needs the section header too: [Service], then Restart=, RestartSec= and {{if eq .more \"nice\"}}Nice={{else}}MemoryMax={{end}}. `man systemd.directives` says in which man page each one is."
   solve:
     node1: |
-      mkdir -p /etc/systemd/system/lab-worker.service.d
-      cat > /etc/systemd/system/lab-worker.service.d/override.conf <<'EOF'
+      mkdir -p /etc/systemd/system/@w@.service.d
+      cat > /etc/systemd/system/@w@.service.d/override.conf <<'EOF'
       [Service]
-      Restart=always
-      RestartSec=5
+      Restart=@when@
+      RestartSec=@sec@
+      {{if eq .more "nice"}}Nice=@val@{{else}}MemoryMax=@val@M{{end}}
       EOF
       systemctl daemon-reload
-      systemctl enable --now lab-worker
+      systemctl enable --now @w@
   explain: |
-    `systemctl edit lab-worker` creates
-    /etc/systemd/system/lab-worker.service.d/override.conf for you.
-    `systemctl cat lab-worker` shows the unit with its drop-ins, and
-    `systemctl show -p Restart,RestartUSec lab-worker` the values in effect.
+    `systemctl edit @w@` creates
+    /etc/systemd/system/@w@.service.d/override.conf for you.
+    `systemctl cat @w@` shows the unit with its drop-ins, and
+    `systemctl show -p Restart,RestartUSec @w@` the values in effect.
     If you write the file by hand, run `systemctl daemon-reload` afterwards.
     Drop-ins are the right way to change a packaged unit: an update will not
     overwrite them.
+  also:
+    - name: systemctl edit --stdin and systemctl set-property
+      do:
+        node1: |
+          printf '[Service]\nRestart=@when@\nRestartSec=@sec@s\n{{if eq .more "nice"}}Nice=@val@\n{{end}}' | systemctl edit --stdin --drop-in=10-restart.conf @w@.service
+          {{if eq .more "memory"}}systemctl set-property @w@.service MemoryMax=@val@M{{end}}
+          systemctl enable @w@
+          systemctl start @w@
+  mistakes:
+    - name: drop-in without the section header, service not enabled
+      do:
+        node1: |
+          mkdir -p /etc/systemd/system/@w@.service.d
+          printf 'Restart=@when@\nRestartSec=@sec@\n' > /etc/systemd/system/@w@.service.d/override.conf
+          systemctl daemon-reload; systemctl start @w@
+      fails: ["Restart=@when@ is in effect", RestartSec is, enabled and running]
+    - name: the unit file edited directly
+      do:
+        node1: |
+          sed -i '/^ExecStart/a Restart=@when@\nRestartSec=@sec@' /etc/systemd/system/@w@.service
+          systemctl daemon-reload; systemctl enable --now @w@
+      fails: [the unit file itself is unchanged]

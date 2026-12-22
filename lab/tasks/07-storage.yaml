@@ -5,253 +5,1609 @@
   title: Create a partition, format and mount it
   minutes: 8
   watch: [partitions, filesystems]
+  vars:
+    dir: {pool: dir}
+    s: {rows: [{size: 600 MiB, mib: 600}, {size: 700 MiB, mib: 700}, {size: 800 MiB, mib: 800}, {size: 900 MiB, mib: 900}, {size: 1 GiB, mib: 1024}]}
+    lo: {calc: "@mib@ * 98 / 100"}
+    hi: {calc: "@mib@ * 102 / 100"}
+    fs: [xfs, ext4]
+    mode: [uuid, label]
+    lab: {pool: word}
+    old: ["yes", "no"]
   text: |
     On node1 the disk /dev/vdb has spare space. It uses (or should get) a GPT
-    partition table; do not destroy partitions that are already on it.
+    partition table. Partitions that are already on it, and their data, must
+    survive.
 
-    1. Create a new partition of 800 MiB on /dev/vdb.
-    2. Format it with XFS.
-    3. Mount it at /mnt/reports, by UUID, so that it is mounted after every
-       reboot.
+    1. Create a new partition of @size@ on /dev/vdb.
+    2. Format it with {{if eq .fs "xfs"}}XFS{{else}}ext4{{end}}{{if eq .mode "label"}} and give the file system the label "@lab@"{{end}}.
+    3. Mount it at /mnt/@dir@, by {{if eq .mode "label"}}that label{{else}}the UUID of the file system{{end}}, so that it is
+       mounted after every reboot.
+  setup:
+    node1: |
+      {{if eq .old "yes" -}}
+      [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
+      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{print int(s)+1}')
+      parted -s /dev/vdb mkpart old-@dir@ ext4 ${start}MiB $((start + 200))MiB
+      udevadm settle
+      d=$(mktemp -d); echo "keep me @NONCE@" > $d/keep.txt
+      mkfs.ext4 -q -F -d $d /dev/disk/by-partlabel/old-@dir@
+      rm -rf $d
+      {{end -}}
   checks:
     - name: /dev/vdb has a GPT partition table
       run: |
         t=$(blkid -o value -s PTTYPE /dev/vdb)
         [ "$t" = gpt ] || fail "partition table type: '${t:-none}'"
-    - name: /mnt/reports is a mounted XFS file system on a /dev/vdb partition
+      why: |
+        A disk needs a partition table before it can have partitions, and there are
+        two kinds: the old MBR ("dos") and GPT. `fdisk -l /dev/vdb` prints "Disklabel
+        type", parted prints "Partition Table". Some tools make a dos table on a
+        blank disk unless told otherwise. See the Help (m) in fdisk.
+    - name: the partition that was already there is intact
+      when: "old=yes"
       run: |
-        src=$(findmnt -n -o SOURCE /mnt/reports) || fail "/mnt/reports is not mounted"
+        [ -b /dev/disk/by-partlabel/old-@dir@ ] || fail "the 200 MiB partition that was on /dev/vdb is gone"
+        debugfs -R 'cat /keep.txt' /dev/disk/by-partlabel/old-@dir@ 2>/dev/null | grep -q '@NONCE@' || fail "the partition is there, but its data is gone"
+      why: |
+        Look before you write: `lsblk -f /dev/vdb` and `parted /dev/vdb print` show
+        what is on the disk. Making a new partition table on a disk that has one
+        throws every partition away; formatting the wrong partition destroys its
+        data. On the exam this can cost you other tasks as well.
+    - name: /mnt/@dir@ is a mounted @fs@ file system on a /dev/vdb partition, read-write
+      run: |
+        src=$(findmnt -n -o SOURCE /mnt/@dir@ | tail -1); [ -n "$src" ] || fail "/mnt/@dir@ is not mounted"
         [[ "$src" =~ ^/dev/vdb[0-9]+$ ]] || fail "mounted from $src"
-        [ "$(findmnt -n -o FSTYPE /mnt/reports)" = xfs ] || fail "file system is $(findmnt -n -o FSTYPE /mnt/reports)"
-    - name: the partition is 800 MiB (760 to 840 accepted)
+        t=$(findmnt -n -o FSTYPE /mnt/@dir@ | tail -1); [ "$t" = @fs@ ] || fail "file system is $t"
+        findmnt -n -o OPTIONS /mnt/@dir@ | tail -1 | tr ',' '\n' | grep -qx rw || fail "it is mounted read-only: nothing can be written there"
+      why: |
+        A chain with four links: partition, file system, mount point, fstab line.
+        `lsblk -f` shows how far you got. mount only lasts until the reboot; what is
+        mounted at boot is in /etc/fstab (`man 5 fstab`). After an edit there,
+        mount everything in it as a test and look with `findmnt /mnt/@dir@`.
+    - name: the partition is @size@ (@lo@ to @hi@ MiB accepted)
       run: |
-        src=$(findmnt -n -o SOURCE /mnt/reports) || fail "/mnt/reports is not mounted"
-        s=$(mib "$src"); (( s >= 760 && s <= 840 )) || fail "$src is $s MiB"
-    - name: /etc/fstab mounts it by UUID
+        src=$(findmnt -n -o SOURCE /mnt/@dir@ | tail -1); [ -n "$src" ] || fail "/mnt/@dir@ is not mounted"
+        s=$(mib "$src"); (( s >= @lo@ && s <= @hi@ )) || fail "$src is $s MiB"
+      why: |
+        MiB and GiB are powers of two, MB and GB powers of ten: 800 MB is only
+        763 MiB. In fdisk and gdisk +800M means MiB; in parted "800M" and "800MB"
+        mean MB, and you have to write MiB. Also, parted wants the END of the
+        partition, not its size. `lsblk` shows sizes in powers of two.
+    - name: the file system has the label @lab@
+      when: mode=label
       run: |
-        line=$(grep -E '^[^#]*\s/mnt/reports/?\s' /etc/fstab) || fail "no fstab line for /mnt/reports"
-        [[ "$line" =~ ^UUID= ]] || fail "the fstab line does not start with UUID=: $line"
+        src=$(findmnt -n -o SOURCE /mnt/@dir@ | tail -1); [ -n "$src" ] || fail "/mnt/@dir@ is not mounted"
+        l=$(blkid -p -o value -s LABEL "$src"); [ "$l" = @lab@ ] || fail "the label of the file system on $src is '$l'"
+      why: |
+        Two things look alike: the name of a GPT partition (PARTLABEL, set in parted
+        or gdisk) and the label of the file system (LABEL). The task wants the
+        second. It is set when formatting or later with a tool of the file system.
+        `blkid` shows both, `lsblk -f` the LABEL. See `man mkfs.@fs@`.
+    - name: it is mounted by {{if eq .mode "label"}}label{{else}}UUID{{end}}
+      run: |
+        s=$(findmnt -sno SOURCE /mnt/@dir@ | tail -1)
+        [ -n "$s" ] || s=$(systemctl cat mnt-@dir@.mount 2>/dev/null | sed -n 's/^What=//p')
+        [ -n "$s" ] || fail "no fstab line for /mnt/@dir@"
+        {{if eq .mode "label" -}}
+        [[ "$s" == LABEL=* || "$s" == /dev/disk/by-label/* ]] || fail "/etc/fstab mounts it from: $s"
+        {{else -}}
+        [[ "$s" == UUID=* || "$s" == /dev/disk/by-uuid/* ]] || fail "/etc/fstab mounts it from: $s"
+        {{end -}}
+      why: |
+        The first field of an fstab line says what to mount. A name like /dev/vdb1
+        depends on the order in which disks are found; the UUID and the label are
+        stored in the file system itself and move with it. `man 5 fstab` lists the
+        forms for the first field. PARTUUID is the partition's, not the file
+        system's.
   hints:
-    - "fdisk /dev/vdb: g creates a GPT label (only on a blank disk!), n a new partition, +800M as the last sector, w writes. parted and cfdisk work too."
-    - "After mkfs.xfs, `blkid /dev/vdbN` or `lsblk -f` shows the UUID for /etc/fstab."
-    - "fstab fields: UUID=...  /mnt/reports  xfs  defaults  0 0. Then `systemctl daemon-reload` and `mount -a` to test it before you reboot."
+    - "fdisk /dev/vdb: g creates a GPT label (only on a blank disk!), n a new partition, +800M as the last sector makes it 800 MiB, w writes. parted and cfdisk work too."
+    - "{{if eq .mode \"label\"}}Both mkfs.xfs and mkfs.ext4 set a label with -L. `lsblk -f` shows it. In fstab the first field is then LABEL=@lab@.{{else}}After mkfs.@fs@, `blkid /dev/vdbN` or `lsblk -f` shows the UUID for /etc/fstab.{{end}}"
+    - "fstab fields: {{if eq .mode \"label\"}}LABEL=@lab@{{else}}UUID=...{{end}}  /mnt/@dir@  @fs@  defaults  0 0. Then `systemctl daemon-reload` and `mount -a` to test it before you reboot."
   solve:
     node1: |
       [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
-      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{sub("MiB","",s); print int(s)+1}')
-      parted -s /dev/vdb mkpart reports xfs ${start}MiB $((start + 800))MiB
+      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{print int(s)+1}')
+      parted -s /dev/vdb mkpart @dir@ @fs@ ${start}MiB $((start + @mib@))MiB
       udevadm settle
-      part=$(lsblk -nrpo NAME /dev/vdb | tail -1)
-      mkfs.xfs -q "$part"
-      mkdir -p /mnt/reports
-      echo "UUID=$(blkid -o value -s UUID "$part") /mnt/reports xfs defaults 0 0" >> /etc/fstab
+      part=$(readlink -f /dev/disk/by-partlabel/@dir@)
+      mkfs.@fs@ -q {{if eq .mode "label"}}-L @lab@ {{end}}"$part"
+      mkdir -p /mnt/@dir@
+      echo "{{if eq .mode "label"}}LABEL=@lab@{{else}}UUID=$(blkid -o value -s UUID "$part"){{end}} /mnt/@dir@ @fs@ defaults 0 0" >> /etc/fstab
       systemctl daemon-reload
-      mount -a
+      mount /mnt/@dir@
   explain: |
-    By hand it is: fdisk /dev/vdb (g if the disk is blank, n, Enter, Enter,
-    +800M, w), mkfs.xfs /dev/vdb1, mkdir /mnt/reports, add the UUID line to
-    /etc/fstab, systemctl daemon-reload, mount -a, then findmnt /mnt/reports.
+    By hand it is: lsblk (what is there?), fdisk /dev/vdb (g only if the disk
+    is blank, n, Enter, Enter, +@mib@M, w), mkfs.@fs@{{if eq .mode "label"}} -L @lab@{{end}} /dev/vdbN,
+    mkdir /mnt/@dir@, add the line to /etc/fstab, systemctl daemon-reload,
+    mount -a, then findmnt /mnt/@dir@.
     Always test with `mount -a` (and `findmnt --verify`): a wrong fstab line
     is found now instead of at the reboot, when it would stop the boot.
-    Device names like /dev/vdb1 can change between boots; UUIDs do not.
+    Device names like /dev/vdb1 can change between boots; UUIDs and labels do
+    not.
+  also:
+    - name: with fdisk, and the /dev/disk path in fstab
+      do:
+        node1: |
+          g=; [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || g='g\n'
+          printf "${g}n\n\n\n+@mib@M\nw\n" | fdisk /dev/vdb
+          udevadm settle
+          part=$(lsblk -nrpo NAME /dev/vdb | sort -V | tail -1)
+          mkfs -t @fs@ "$part"
+          {{if eq .mode "label"}}{{if eq .fs "xfs"}}xfs_admin -L @lab@{{else}}e2label{{end}} "$part"{{if eq .fs "ext4"}} @lab@{{end}}{{end}}
+          udevadm trigger --settle "$part"
+          mkdir /mnt/@dir@
+          printf '%s\t/mnt/@dir@/\t@fs@\tdefaults,noatime\t0\t2\n' /dev/disk/by-{{if eq .mode "label"}}label/@lab@{{else}}uuid/$(blkid -o value -s UUID "$part"){{end}} >> /etc/fstab
+          mount -a
+  mistakes:
+    - name: mounted read-only
+      do:
+        node1: |
+          g=; [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || g='g\n'
+          printf "${g}n\n\n\n+@mib@M\nw\n" | fdisk /dev/vdb; udevadm settle
+          part=$(lsblk -nrpo NAME /dev/vdb | sort -V | tail -1)
+          mkfs.@fs@ -L @lab@ "$part"; udevadm trigger --settle "$part"; mkdir -p /mnt/@dir@
+          echo "{{if eq .mode "label"}}LABEL=@lab@{{else}}UUID=$(blkid -o value -s UUID "$part"){{end}} /mnt/@dir@ @fs@ ro 0 0" >> /etc/fstab; mount -a
+      fails: [is a mounted]
+    - name: a new partition table over the old one, and MB instead of MiB
+      when: "old=yes"
+      do:
+        node1: |
+          parted -s /dev/vdb mklabel gpt mkpart p1 1MiB $((@mib@ + 1))MB
+          udevadm settle
+          mkfs.@fs@ {{if eq .fs "xfs"}}-f{{else}}-F{{end}} -L @lab@ /dev/vdb1
+          mkdir -p /mnt/@dir@
+          echo "{{if eq .mode "label"}}LABEL=@lab@{{else}}UUID=$(blkid -o value -s UUID /dev/vdb1){{end}} /mnt/@dir@ @fs@ defaults 0 0" >> /etc/fstab
+          mount -a
+      fails: [already there is intact, the partition is]
+    - name: the partition got the name, not the file system, and fstab uses that
+      when: "mode=label"
+      do:
+        node1: |
+          [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
+          start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{print int(s)+1}')
+          parted -s /dev/vdb mkpart @lab@ ${start}MiB $((start + @mib@))MiB; udevadm settle
+          mkfs.@fs@ /dev/disk/by-partlabel/@lab@
+          mkdir -p /mnt/@dir@
+          echo "PARTLABEL=@lab@ /mnt/@dir@ @fs@ defaults 0 0" >> /etc/fstab
+          mount -a
+      fails: [has the label, it is mounted by]
+    - name: mounted by hand only
+      when: "mode=uuid"
+      do:
+        node1: |
+          printf "g\nn\n\n\n+@mib@M\nw\n" | fdisk -w always /dev/vdb; udevadm settle
+          mkfs.@fs@ /dev/vdb1; mkdir -p /mnt/@dir@; mount /dev/vdb1 /mnt/@dir@
+      fails: [is a mounted, it is mounted by]
 
 - id: st-swap
   domain: storage
   title: Add swap space
   minutes: 7
   watch: [partitions]
+  vars:
+    mib: [400, 512, 600, 700, 768]
+    lo: {calc: "@mib@ * 98 / 100"}
+    hi: {calc: "@mib@ * 102 / 100"}
+    mode: [any, uuid, label, priority]
+    lab: {pool: word}
+    prio: {int: [5, 50, 5]}
+    id: {int: [100000, 999999], unique: partlabel}
+    old: ["yes", "no"]
   text: |
-    On node1, add 512 MiB of swap on a new partition of /dev/vdb (GPT; do not
+    On node1, add @mib@ MiB of swap on a new partition of /dev/vdb (GPT; do not
     destroy partitions that are already on it). The swap must be active after
     every reboot. Leave any existing swap as it is.
+
+    {{if eq .mode "uuid" -}}
+    Refer to the new swap space by its UUID in /etc/fstab.
+    {{else if eq .mode "label" -}}
+    Give the new swap space the label "@lab@" and refer to it by that label in
+    /etc/fstab.
+    {{else if eq .mode "priority" -}}
+    The new swap space has the priority @prio@.
+    {{end -}}
+  setup:
+    node1: |
+      {{if eq .old "yes" -}}
+      [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
+      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{print int(s)+1}')
+      parted -s /dev/vdb mkpart swap@id@ linux-swap ${start}MiB $((start + 128))MiB
+      udevadm settle
+      mkswap -q /dev/disk/by-partlabel/swap@id@
+      echo "UUID=$(blkid -p -o value -s UUID /dev/disk/by-partlabel/swap@id@) none swap defaults 0 0" >> /etc/fstab
+      systemctl daemon-reload
+      swapon /dev/disk/by-partlabel/swap@id@
+      {{end -}}
   checks:
-    - name: a swap area of about 512 MiB on a /dev/vdb partition is active
+    - name: a swap area of @mib@ MiB (@lo@ to @hi@) on a /dev/vdb partition is active
       run: |
-        dev=$(swapon --show=NAME --noheadings | grep -E '^/dev/vdb[0-9]+$' | head -1)
-        [ -n "$dev" ] || fail "swapon --show: $(swapon --show=NAME,SIZE --noheadings | tr '\n' ' ')"
-        s=$(mib "$dev"); (( s >= 480 && s <= 545 )) || fail "$dev is $s MiB"
-    - name: /etc/fstab has an entry for it
+        for dev in $(swapon --show=NAME --noheadings | grep -E '^/dev/vdb[0-9]+$'); do
+          s=$(mib "$dev"); (( s >= @lo@ && s <= @hi@ )) && exit 0
+        done
+        fail "swapon --show: $(swapon --show=NAME,SIZE --noheadings | tr -s ' ' | tr '\n' ';')"
+      why: |
+        Three steps: the partition, a swap signature on it, and activating it. swapon
+        by hand is gone after a reboot; what is activated at boot is in /etc/fstab.
+        Compare `swapon --show` (active now) with `lsblk -f` (what is formatted as
+        swap). If the size is off: MB is not MiB, see the units in `man parted`.
+    - name: the swap that was there is still active
+      when: "old=yes"
       run: |
-        grep -Eq '^[^#]+\s+(none|swap)\s+swap\s' /etc/fstab || fail "no swap line in /etc/fstab"
+        dev=$(readlink -e /dev/disk/by-partlabel/swap@id@) || fail "the 128 MiB swap partition is gone"
+        swapon --show=NAME --noheadings | grep -qx "$dev" || fail "$dev, the old swap, is not active"
+      why: |
+        "Leave any existing swap as it is" means that partition, its swap signature
+        and its fstab line. mkswap on it gives it a new UUID, and the old fstab line
+        no longer finds it. `swapon --show` before you start tells you what is in
+        use; the result must be that plus one.
+    - name: the new swap is in /etc/fstab by {{if eq .mode "label"}}the label @lab@{{else}}UUID{{end}}
+      when: mode=uuid|label
+      run: |
+        lines=$(awk '$1 !~ /^#/ && $3=="swap"{print $1}' /etc/fstab | tr -d '"')
+        [ -n "$lines" ] || fail "no swap line in /etc/fstab"
+        for f in $lines; do
+          case $f in {{if eq .mode "label"}}LABEL=@lab@|/dev/disk/by-label/@lab@{{else}}UUID=*|/dev/disk/by-uuid/*{{end}}) ;; *) continue;; esac
+          dev=$(readlink -f "$(findfs "$f" 2>/dev/null || echo "$f")")
+          [[ "$dev" == /dev/vdb* ]] || continue
+          s=$(mib "$dev"); (( s >= @lo@ && s <= @hi@ )) && exit 0
+        done
+        fail "swap lines in /etc/fstab: $(echo $lines)"
+      why: |
+        A swap area has a UUID and, if you want, a label, just like a file system.
+        mkswap writes both; `lsblk -f` or `blkid` shows them. The first field of the
+        fstab line can name either (`man 5 fstab`). A partition name set in parted
+        is a PARTLABEL, something else.
+    - name: the new swap has priority @prio@
+      when: mode=priority
+      run: |
+        for dev in $(swapon --show=NAME --noheadings | grep -E '^/dev/vdb[0-9]+$'); do
+          s=$(mib "$dev"); (( s >= @lo@ && s <= @hi@ )) || continue
+          p=$(swapon --show=NAME,PRIO --noheadings | awk -v d="$dev" '$1==d{print $2}')
+          [ "$p" = @prio@ ] && exit 0
+          fail "$dev has priority $p"
+        done
+        fail "the new swap is not active"
+      why: |
+        The kernel fills the swap area with the highest priority first. `swapon
+        --show` has a PRIO column; negative means nobody chose one. An option in the
+        fourth field of the fstab line sets it: see "priority" in `man swapon`.
   hints:
     - "Create the partition as usual; in fdisk, t changes the type to Linux swap (not required, but tidy)."
-    - "mkswap formats it, swapon activates it now."
-    - "fstab line: UUID=...  none  swap  defaults  0 0. `swapon -a` activates everything in fstab, the swap equivalent of mount -a."
+    - "mkswap formats it, swapon activates it now.{{if eq .mode \"label\"}} mkswap -L sets a label.{{end}}"
+    - "fstab line: {{if eq .mode \"label\"}}LABEL=@lab@{{else}}UUID=...{{end}}  none  swap  {{if eq .mode \"priority\"}}pri=@prio@{{else}}defaults{{end}}  0 0. `swapon -a` activates everything in fstab, the swap equivalent of mount -a."
   solve:
     node1: |
       [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
-      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{sub("MiB","",s); print int(s)+1}')
-      parted -s /dev/vdb mkpart swap linux-swap ${start}MiB $((start + 512))MiB
+      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{print int(s)+1}')
+      parted -s /dev/vdb mkpart new@id@ linux-swap ${start}MiB $((start + @mib@))MiB
       udevadm settle
-      part=$(lsblk -nrpo NAME /dev/vdb | tail -1)
-      mkswap -q "$part"
-      echo "UUID=$(blkid -o value -s UUID "$part") none swap defaults 0 0" >> /etc/fstab
+      part=$(readlink -f /dev/disk/by-partlabel/new@id@)
+      mkswap -q {{if eq .mode "label"}}-L @lab@ {{end}}"$part"
+      echo "{{if eq .mode "label"}}LABEL=@lab@{{else}}UUID=$(blkid -o value -s UUID "$part"){{end}} none swap {{if eq .mode "priority"}}pri=@prio@{{else}}defaults{{end}} 0 0" >> /etc/fstab
+      systemctl daemon-reload
       swapon -a
   explain: |
-    By hand: fdisk /dev/vdb (n, +512M, t, swap, w), mkswap /dev/vdbN, add the
+    By hand: fdisk /dev/vdb (n, +@mib@M, t, swap, w), mkswap /dev/vdbN, add the
     line to /etc/fstab, swapon -a, then `swapon --show` or `free -m`.
     Swap on a logical volume is the same from mkswap onwards. The mount point
-    field for swap is the word none (or swap).
+    field for swap is the word none (or swap). The options field takes
+    pri=NUMBER; swap areas with a higher priority are used first.
+  also:
+    - name: with fdisk, /dev/disk paths or the plain device, and the word swap as mount point
+      do:
+        node1: |
+          g=; [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || g='g\n'
+          printf "${g}n\n\n\n+@mib@M\nw\n" | fdisk /dev/vdb
+          udevadm settle
+          part=$(lsblk -nrpo NAME /dev/vdb | sort -V | tail -1)
+          mkswap "$part"; {{if eq .mode "label"}}swaplabel -L @lab@ "$part"{{end}}
+          udevadm trigger --settle "$part"
+          dev=$part
+          {{if eq .mode "uuid"}}dev=/dev/disk/by-uuid/$(blkid -o value -s UUID "$part"){{else if eq .mode "label"}}dev=/dev/disk/by-label/@lab@{{end}}
+          printf '%s\tswap\tswap\t{{if eq .mode "priority"}}defaults,pri=@prio@{{else}}sw{{end}}\t0\t0\n' "$dev" >> /etc/fstab
+          swapon -a
+  mistakes:
+    - name: activated with swapon, not in fstab
+      do:
+        node1: |
+          g=; [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || g='g\n'
+          printf "${g}n\n\n\n+@mib@M\nw\n" | fdisk /dev/vdb; udevadm settle
+          part=$(lsblk -nrpo NAME /dev/vdb | sort -V | tail -1)
+          mkswap "$part"; swapon "$part"
+      fails: [a swap area of]
+    - name: MB instead of MiB, and the priority given to swapon only
+      when: mode=priority
+      do:
+        node1: |
+          [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
+          parted -s /dev/vdb mkpart new linux-swap 300MB $((300 + @mib@))MB; udevadm settle
+          part=/dev/disk/by-partlabel/new; mkswap $part; swapon -p @prio@ $part
+          echo "UUID=$(blkid -o value -s UUID $part) none swap defaults 0 0" >> /etc/fstab
+      fails: [a swap area of, has priority]
 
 - id: st-lvm-create
   domain: storage
   title: Create a volume group and a logical volume
   minutes: 10
   watch: [lvm]
+  uses: ["@disk@", "{{if eq .named \"no\"}}@other@{{end}}"]
+  vars:
+    disk: [vdc, vdd]
+    vg: {pool: vg}
+    lv: {pool: lv}
+    dir: {pool: dir}
+    fs: [xfs, ext4]
+    pe: [8, 16, 32]
+    n: {int: [40, 90, 5]}
+    mib: {calc: "@n@ * @pe@"}
+    pct: [40, 50, 60, 75]
+    ask: [extents, mib, percent]
+    named: ["yes", "no"]
+    other: {text: "{{if eq .disk \"vdc\"}}vdd{{else}}vdc{{end}}"}
+    occ: [lvm, raw]
+    d1: {pool: dir}
+    d2: {pool: dir}
+    vg2: {pool: vg}
+    lv2: {pool: lv}
   text: |
-    On node1, using the blank disk /dev/vdc:
-
-    1. Create a volume group "vgdata" with a physical extent size of 16 MiB.
-    2. Create a logical volume "lvdata" in it, 50 extents in size.
-    3. Format it with ext4 and mount it at /mnt/lvdata, persistently.
+    {{if eq .named "yes" -}}
+    On node1, using the blank disk /dev/@disk@:
+    {{else -}}
+    On node1, use the disk that is not in use yet. The other disks hold data
+    that must survive.
+    {{end}}
+    1. Create a volume group "@vg@" with a physical extent size of @pe@ MiB.
+    2. Create a logical volume "@lv@" in it, {{if eq .ask "extents"}}@n@ extents in size{{else if eq .ask "mib"}}@mib@ MiB in size{{else}}which takes @pct@% of the space in
+       the volume group{{end}}.
+    3. Format it with {{if eq .fs "xfs"}}XFS{{else}}ext4{{end}} and mount it at /mnt/@dir@, persistently.
+  setup:
+    node1: |
+      {{if eq .named "no" -}}
+      d=$(mktemp -d); echo "keep me @NONCE@" > $d/keep.txt
+      [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
+      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{print int(s)+1}')
+      parted -s /dev/vdb mkpart @d1@ ext4 ${start}MiB $((start + 300))MiB
+      udevadm settle
+      mkfs.ext4 -q -F -d $d /dev/disk/by-partlabel/@d1@
+      mkdir -p /srv/@d1@
+      echo "UUID=$(blkid -p -o value -s UUID /dev/disk/by-partlabel/@d1@) /srv/@d1@ ext4 defaults 0 0" >> /etc/fstab
+      {{if eq .occ "lvm" -}}
+      pvcreate -q -ff -y /dev/@other@
+      vgcreate -q @vg2@ /dev/@other@
+      lvcreate -q -y -n @lv2@ -L 600M @vg2@
+      mkfs.ext4 -q -F -d $d /dev/@vg2@/@lv2@
+      mkdir -p /srv/@d2@
+      echo "/dev/@vg2@/@lv2@ /srv/@d2@ ext4 defaults 0 0" >> /etc/fstab
+      {{else -}}
+      mkfs.ext4 -q -F -L @d2@ -d $d /dev/@other@
+      {{end -}}
+      rm -rf $d
+      udevadm trigger --settle /dev/vdb /dev/@other@
+      systemctl daemon-reload
+      mount /srv/@d1@
+      {{if eq .occ "lvm"}}mount /srv/@d2@{{end}}
+      {{end -}}
   checks:
-    - name: volume group vgdata exists with 16 MiB extents
+    - name: the data on the other disks is intact
+      when: "named=no"
       run: |
-        e=$(vgs --noheadings --units m -o vg_extent_size vgdata 2>/dev/null | tr -d ' ')
-        [ "$e" = 16.00m ] || fail "extent size: '${e:-no such volume group}'"
-    - name: vgdata is on /dev/vdc
+        debugfs -R 'cat /keep.txt' /dev/disk/by-partlabel/@d1@ 2>/dev/null | grep -q '@NONCE@' || fail "the file system on /dev/vdb is gone"
+        debugfs -R 'cat /keep.txt' {{if eq .occ "lvm"}}/dev/@vg2@/@lv2@{{else}}/dev/@other@{{end}} 2>/dev/null | grep -q '@NONCE@' || fail "the file system that was on {{if eq .occ "lvm"}}/dev/@vg2@/@lv2@{{else}}/dev/@other@{{end}} is gone"
+      why: |
+        A disk can be in use without a mount point and even without partitions: a file
+        system or an LVM label can sit on the whole disk. `lsblk -f` shows what is on
+        each one, mounted or not, and `blkid` says the same for one device. When a tool
+        reports a signature and asks whether to wipe it, that is the last warning.
+    - name: volume group @vg@ exists with @pe@ MiB extents
       run: |
-        pvs --noheadings -o pv_name,vg_name | awk '$2=="vgdata"{print $1}' | grep -q '^/dev/vdc' || fail "physical volumes of vgdata: $(pvs --noheadings -o pv_name,vg_name | awk '$2=="vgdata"{print $1}' | tr '\n' ' ')"
-    - name: logical volume lvdata is 50 extents (800 MiB)
+        e=$(vgs --noheadings --units m -o vg_extent_size @vg@ 2>/dev/null | tr -d ' ')
+        [ "$e" = @pe@.00m ] || fail "extent size: '${e:-no such volume group}'"
+      why: |
+        LVM hands out space in units of one physical extent, 4 MiB unless you say
+        otherwise. The size belongs to the volume group and is chosen when it is
+        created. `vgdisplay @vg@` shows it as PE Size; the option is in `man vgcreate`.
+    - name: "@vg@ is on {{if eq .named \"yes\"}}/dev/@disk@ only{{else}}the disk that was not in use, and only there{{end}}"
       run: |
-        s=$(lvs --noheadings --units m -o lv_size vgdata/lvdata 2>/dev/null | tr -d ' ')
-        [ "$s" = 800.00m ] || fail "lv size: '${s:-no such logical volume}'"
-    - name: it is mounted at /mnt/lvdata with ext4
+        p=$(vgs --noheadings -o pv_name @vg@ 2>/dev/null | tr -d ' '); [ -n "$p" ] || fail "no volume group @vg@"
+        ! echo "$p" | grep -qv '^/dev/@disk@' || fail "physical volumes of @vg@: "$p
+      why: |
+        A volume group is made of physical volumes: whole disks or partitions. `pvs`
+        shows which device belongs to which group, `lsblk -f` which disks are blank: no
+        partitions, no file system type, no mount point.{{if eq .named "yes"}} Read the name of the disk
+        in the task again.{{end}}
+    - name: "logical volume @lv@ is {{if eq .ask \"extents\"}}@n@ extents{{else if eq .ask \"mib\"}}@mib@ MiB{{else}}@pct@% of the volume group{{end}}"
       run: |
-        src=$(findmnt -n -o SOURCE /mnt/lvdata) || fail "/mnt/lvdata is not mounted"
-        [ "$src" = /dev/mapper/vgdata-lvdata ] || fail "mounted from $src"
-        [ "$(findmnt -n -o FSTYPE /mnt/lvdata)" = ext4 ] || fail "file system is $(findmnt -n -o FSTYPE /mnt/lvdata)"
-    - name: /etc/fstab has the entry
+        b=$(lvs --noheadings --nosuffix --units b -o lv_size @vg@/@lv@ 2>/dev/null | tr -d ' ')
+        [ -n "$b" ] || fail "there is no logical volume @lv@ in @vg@"
+        read -r e total < <(vgs --noheadings --nosuffix --units b -o vg_extent_size,vg_extent_count @vg@)
+        n=$((b / e))
+        {{if eq .ask "extents" -}}
+        [ $n = @n@ ] || fail "@lv@ is $n extents"
+        {{else if eq .ask "mib" -}}
+        [ $((b / 1048576)) = @mib@ ] || fail "@lv@ is $((b / 1048576)) MiB"
+        {{else -}}
+        want=$((total * @pct@ / 100)); (( n >= want - 1 && n <= want + 1 )) || fail "@lv@ is $n of $total extents, which is $((n * 100 / total))%"
+        {{end -}}
+      why: |
+        lvcreate has two size options that differ only in case: one takes a size with a
+        unit, the other a number of extents or a percentage of the group. A plain
+        number means something else in each. `lvs` shows the size, `lvdisplay` the
+        number of extents (Current LE). See -l and -L in `man lvcreate`.
+    - name: it is mounted at /mnt/@dir@ with @fs@, read-write
       run: |
-        grep -Eq '^[^#]+\s+/mnt/lvdata/?\s+ext4\s' /etc/fstab || fail "no ext4 line for /mnt/lvdata in /etc/fstab"
+        src=$(findmnt -n -o SOURCE /mnt/@dir@ | tail -1); [ -n "$src" ] || fail "/mnt/@dir@ is not mounted"
+        [ "$src" = /dev/mapper/@vg@-@lv@ ] || fail "mounted from $src"
+        t=$(findmnt -n -o FSTYPE /mnt/@dir@ | tail -1); [ "$t" = @fs@ ] || fail "file system is $t"
+        findmnt -n -o OPTIONS /mnt/@dir@ | tail -1 | tr ',' '\n' | grep -qx rw || fail "it is mounted read-only: nothing can be written there"
+      why: |
+        A logical volume is a block device like a partition: it needs a file system, a
+        mount point and a line in /etc/fstab. `lsblk -f /dev/@disk@` shows all of it at
+        once. If it was mounted before the reboot and not after, the fstab line is
+        missing or wrong.
   hints:
-    - "The order is pvcreate, vgcreate, lvcreate, mkfs, fstab. The extent size is an option of vgcreate (see `man vgcreate`, -s)."
-    - "lvcreate: -n names it, -L gives a size (-L 800M), -l gives a number of extents (-l 50)."
-    - "The device is /dev/vgdata/lvdata (also /dev/mapper/vgdata-lvdata). Either path is fine in fstab: LVM names are stable."
+    - "{{if eq .named \"no\"}}lsblk -f lists every disk with what is on it. Exactly one has nothing at all: no partition, no FSTYPE. {{end}}The order is pvcreate, vgcreate, lvcreate, mkfs, fstab. The extent size is an option of vgcreate (see `man vgcreate`, -s)."
+    - "lvcreate: -n names it, -L gives a size (-L 800M), -l gives a number of extents (-l 50) or a percentage (-l 30%VG)."
+    - "The device is /dev/@vg@/@lv@ (also /dev/mapper/@vg@-@lv@). Either path is fine in fstab: LVM names are stable."
   solve:
     node1: |
-      pvcreate -q /dev/vdc
-      vgcreate -q -s 16M vgdata /dev/vdc
-      lvcreate -q -n lvdata -l 50 vgdata
-      mkfs.ext4 -q /dev/vgdata/lvdata
-      mkdir -p /mnt/lvdata
-      echo "/dev/vgdata/lvdata /mnt/lvdata ext4 defaults 0 0" >> /etc/fstab
+      pvcreate -q /dev/@disk@
+      vgcreate -q -s @pe@M @vg@ /dev/@disk@
+      lvcreate -q -y -n @lv@ {{if eq .ask "extents"}}-l @n@{{else if eq .ask "mib"}}-L @mib@M{{else}}-l @pct@%VG{{end}} @vg@
+      mkfs.@fs@ -q /dev/@vg@/@lv@
+      mkdir -p /mnt/@dir@
+      echo "/dev/@vg@/@lv@ /mnt/@dir@ @fs@ defaults 0 0" >> /etc/fstab
       systemctl daemon-reload
-      mount -a
+      mount /mnt/@dir@
   explain: |
-    Read the task for the unit: "50 extents" is -l 50, "800 MiB" is -L 800M.
-    When the exam gives a size in extents it usually also sets a non-default
-    extent size, so you need both vgcreate -s and lvcreate -l. LVM sizes are
-    base 2: -L 800M means 800 MiB. Verify with vgs, lvs, vgdisplay (PE Size)
-    and lsblk. A partition can be the physical volume instead of the whole
-    disk; then its type should be Linux LVM.
+    {{if eq .named "no" -}}
+    lsblk -f comes first. /dev/vdb has a partition, /dev/@other@ {{if eq .occ "lvm"}}is a physical
+    volume of @vg2@{{else}}has a file system
+    without a partition table that is not even mounted{{end}}; /dev/@disk@ has nothing.
+    `wipefs /dev/@disk@` (without -a) confirms it: it only lists signatures.
+
+    {{end -}}
+    Read the task for the unit: "50 extents" is -l 50, "800 MiB" is -L 800M,
+    "60% of the volume group" is -l 60%VG (%FREE counts only what is still
+    free). When the exam gives a size in extents it usually also sets a
+    non-default extent size, so you need both vgcreate -s and lvcreate -l.
+    LVM sizes are base 2: -L 800M means 800 MiB. Verify with vgs, lvs,
+    vgdisplay (PE Size) and lsblk. A partition can be the physical volume
+    instead of the whole disk; then its type should be Linux LVM.
+  also:
+    - name: the other size option, a partition as physical volume, UUID in fstab
+      do:
+        node1: |
+          printf 'g\nn\n\n\n\nt\nlvm\nw\n' | fdisk /dev/@disk@; udevadm settle
+          vgcreate --physicalextentsize @pe@ @vg@ /dev/@disk@1
+          lvcreate -y {{if eq .ask "percent"}}-l @pct@%FREE{{else if eq .ask "extents"}}--size @mib@m{{else}}--extents @n@{{end}} --name @lv@ @vg@
+          mkfs -t @fs@ /dev/mapper/@vg@-@lv@
+          mkdir /mnt/@dir@
+          echo "UUID=$(blkid -o value -s UUID /dev/@vg@/@lv@) /mnt/@dir@ @fs@ defaults 0 0" >> /etc/fstab
+          mount -a
+  mistakes:
+    - name: the disk without partitions taken for the free one
+      when: "named=no, occ=raw"
+      do:
+        node1: |
+          vgcreate -y -s @pe@M @vg@ /dev/@other@
+          lvcreate -y -n @lv@ -l {{if eq .ask "percent"}}@pct@%VG{{else}}@n@{{end}} @vg@
+          mkfs.@fs@ /dev/@vg@/@lv@; mkdir -p /mnt/@dir@
+          echo "/dev/@vg@/@lv@ /mnt/@dir@ @fs@ defaults 0 0" >> /etc/fstab; mount -a
+      fails: [other disks is intact, the disk that was not in use]
+    - name: mounted read-only
+      do:
+        node1: |
+          vgcreate -s @pe@M @vg@ /dev/@disk@
+          lvcreate -y -n @lv@ -l {{if eq .ask "percent"}}@pct@%VG{{else}}@n@{{end}} @vg@
+          mkfs.@fs@ /dev/@vg@/@lv@; mkdir -p /mnt/@dir@
+          echo "/dev/@vg@/@lv@ /mnt/@dir@ @fs@ defaults,ro 0 0" >> /etc/fstab; mount -a
+      fails: [it is mounted at]
+    - name: default extent size
+      do:
+        node1: |
+          vgcreate @vg@ /dev/@disk@
+          lvcreate -y -n @lv@ -l {{if eq .ask "percent"}}@pct@{{else}}@n@{{end}} @vg@
+          mkfs.@fs@ /dev/@vg@/@lv@; mkdir -p /mnt/@dir@
+          echo "/dev/@vg@/@lv@ /mnt/@dir@ @fs@ defaults,nofail 0 0" >> /etc/fstab; mount -a
+      # A number of extents is right whatever their size.
+      fails: [exists with, '{{if eq .ask "extents"}}exists with{{else}}logical volume @lv@ is{{end}}']
+    - name: everything right but fstab
+      do:
+        node1: |
+          vgcreate -s @pe@M @vg@ /dev/@disk@
+          lvcreate -y -n @lv@ {{if eq .ask "percent"}}-l @pct@%VG{{else}}-l @n@{{end}} @vg@
+          mkfs.@fs@ /dev/@vg@/@lv@; mkdir -p /mnt/@dir@; mount /dev/@vg@/@lv@ /mnt/@dir@
+      fails: [it is mounted at]
 
 - id: st-lvm-extend
   domain: storage
   title: Grow a logical volume and its file system
   minutes: 10
   watch: [lvm]
+  uses: ["@disk@"]
+  vars:
+    disk: [vdd, vdc]
+    vg: {pool: vg}
+    lv: {pool: lv}
+    dir: {pool: dir}
+    fs: [xfs, ext4]
+    room: ["no", "yes"]
+    ask: [to, by]
+    cur: {int: [400, 600, 100]}
+    add: {int: [300, 700, 100]}
+    total: {calc: "@cur@ + @add@"}
+    lo: {calc: "@total@ - 16"}
+    hi: {calc: "@total@ + 16"}
+    grown: {calc: "@cur@ + @add@ / 2"}
+    p1: {calc: "@cur@ + 5"}
   text: |
-    On node1 the logical volume "lvapp" in volume group "vgapp" is mounted at
-    /srv/app and is nearly full. The volume group has no room left, but the
-    disk it lives on, /dev/vdd, has unpartitioned space.
+    On node1 the logical volume "@lv@" in volume group "@vg@" is mounted at
+    /srv/@dir@ and is running out of space.
 
-    Grow lvapp and its file system to 1 GiB (1000 to 1050 MiB accepted). The
-    file system stays mounted and the data in /srv/app must survive.
+    Grow @lv@ and its file system {{if eq .ask "to"}}to @total@ MiB{{else}}by @add@ MiB{{end}}. If the volume group has no
+    room for that, use the unpartitioned space on /dev/@disk@. The data in
+    /srv/@dir@ must survive, and the file system must be mounted there after
+    every reboot.
   setup:
     node1: |
-      parted -s /dev/vdd mklabel gpt mkpart appdata 1MiB 513MiB set 1 lvm on
+      parted -s /dev/@disk@ mklabel gpt mkpart data@vg@ 1MiB {{if eq .room "yes"}}3000MiB{{else}}@p1@MiB{{end}} set 1 lvm on
       udevadm settle
-      pvcreate -q -ff -y /dev/vdd1
-      vgcreate -q vgapp /dev/vdd1
-      lvcreate -q -y -n lvapp -l 100%FREE vgapp
-      mkfs.xfs -q -f /dev/vgapp/lvapp
-      mkdir -p /srv/app
-      echo "/dev/vgapp/lvapp /srv/app xfs defaults 0 0" >> /etc/fstab
+      pvcreate -q -ff -y /dev/@disk@1
+      vgcreate -q @vg@ /dev/@disk@1
+      lvcreate -q -y -n @lv@ -L @cur@M @vg@
+      mkfs.@fs@ -q /dev/@vg@/@lv@
+      mkdir -p /srv/@dir@
+      echo "/dev/@vg@/@lv@ /srv/@dir@ @fs@ defaults 0 0" >> /etc/fstab
       systemctl daemon-reload
-      mount /srv/app
-      echo "application data @NONCE@" > /srv/app/data.txt
-      head -c 300M /dev/zero > /srv/app/filler.bin
+      mount /srv/@dir@
+      echo "application data @NONCE@" > /srv/@dir@/data.txt
+      head -c 220M /dev/zero > /srv/@dir@/filler.bin
+      sync
   checks:
-    - name: lvapp is 1 GiB (1000 to 1050 MiB)
+    - name: "@lv@ is @total@ MiB (@lo@ to @hi@ accepted)"
       run: |
-        s=$(lvs --noheadings --units m --nosuffix -o lv_size vgapp/lvapp | tr -d ' '); s=${s%.*}
-        (( s >= 1000 && s <= 1050 )) || fail "lvapp is $s MiB"
-    - name: the file system on /srv/app grew with it
+        s=$(lvs --noheadings --units m --nosuffix -o lv_size @vg@/@lv@ 2>/dev/null | tr -d ' '); s=${s%.*}
+        [ -n "$s" ] || fail "there is no logical volume @lv@ in @vg@"
+        (( s >= @lo@ && s <= @hi@ )) || fail "@lv@ is $s MiB; it was @cur@ MiB"
+      why: |
+        "Grow to" gives the final size, "grow by" the difference, and the size option
+        of lvextend means one or the other depending on a sign in front of the number.
+        `lvs` shows the size now. If lvextend complains about insufficient free space,
+        look at VFree in `vgs`: the group needs more physical extents first.
+    - name: the file system on /srv/@dir@ grew with it
       run: |
-        s=$(df -BM --output=size /srv/app | tail -1 | tr -dc 0-9)
-        (( s >= 900 )) || fail "df shows $s MiB: the logical volume grew but the file system did not"
+        [ "$(findmnt -n -o SOURCE /srv/@dir@ | tail -1)" = /dev/mapper/@vg@-@lv@ ] || fail "@lv@ is not mounted at /srv/@dir@"
+        s=$(df -BM --output=size /srv/@dir@ | tail -1 | tr -dc 0-9)
+        (( s >= @grown@ )) || fail "df shows $s MiB on /srv/@dir@, and lvs $(lvs --noheadings --units m -o lv_size @vg@/@lv@ | tr -d ' ')"
+      why: |
+        The logical volume is the container, the file system what is in it, and each has
+        its own size: compare `lvs` with `df -h /srv/@dir@`. Growing the volume leaves
+        the file system as it was, unless you ask lvextend to resize both. Otherwise
+        each file system type has its own tool. See -r in `man lvextend`.
     - name: the data is still there
       run: |
-        grep -qx 'application data @NONCE@' /srv/app/data.txt 2>/dev/null || fail "/srv/app/data.txt is missing or changed"
-    - name: /srv/app is still mounted from lvapp
+        grep -qx 'application data @NONCE@' /srv/@dir@/data.txt 2>/dev/null || fail "/srv/@dir@/data.txt is missing or changed"
+      why: |
+        Growing never needs a new file system: mkfs, or removing and creating the
+        volume again, erases what was there. Both XFS and ext4 can grow while they are
+        mounted.
+    - name: /srv/@dir@ is mounted from @lv@
       run: |
-        [ "$(findmnt -n -o SOURCE /srv/app)" = /dev/mapper/vgapp-lvapp ] || fail "mounted from $(findmnt -n -o SOURCE /srv/app)"
+        s=$(findmnt -n -o SOURCE /srv/@dir@ | tail -1)
+        [ "$s" = /dev/mapper/@vg@-@lv@ ] || fail "mounted from '$s'"
+      why: |
+        The fstab line was right at the start: compare it with `lsblk -f` and `lvs`.
+        There is no need to unmount anything or to change /etc/fstab for this task.
   hints:
-    - "vgs shows the volume group has no free extents. It needs another physical volume first: a new partition on /dev/vdd."
+    - "Start with vgs: is VFree enough? If not, the volume group needs another physical volume: a new partition on /dev/@disk@."
     - "vgextend VG DEVICE adds a physical volume to a volume group (it runs pvcreate for you)."
-    - "lvextend -L 1G grows the volume. Without -r the file system keeps its old size: use -r, or run xfs_growfs /srv/app afterwards."
+    - "lvextend -L 900M sets the size, -L +300M adds to it. Without -r the file system keeps its old size: use -r, or run xfs_growfs MOUNTPOINT (XFS) or resize2fs DEVICE (ext4) afterwards."
   solve:
     node1: |
-      parted -s /dev/vdd mkpart more 513MiB 1200MiB set 2 lvm on
+      {{if eq .room "no" -}}
+      parted -s /dev/@disk@ mkpart more ext4 @p1@MiB $((@p1@ + @add@ + 8))MiB set 2 lvm on
       udevadm settle
-      vgextend -q vgapp /dev/vdd2
-      lvextend -q -r -L 1G vgapp/lvapp
+      vgextend -q @vg@ /dev/@disk@2
+      {{end -}}
+      lvextend -q -r -L {{if eq .ask "to"}}@total@M{{else}}+@add@M{{end}} @vg@/@lv@
   explain: |
-    The chain is: new partition, vgextend, lvextend -r. -L 1G sets the size,
-    -L +500M adds to it; mixing those up is the usual mistake. -r resizes the
-    file system in the same step (xfs_growfs for XFS, resize2fs for ext4).
-    XFS can only grow, and only while mounted. Check with `lvs` and `df -h`:
-    lvs showing 1 GiB while df still shows 500 MiB means the file system was
-    not grown.
+    vgs comes first: VFree tells whether the group has room.{{if eq .room "no"}} Here it had not,
+    so the chain is: new partition, vgextend, lvextend -r. Make the partition a
+    little larger than what you need, because LVM keeps some of it for itself.{{else}} Here it had, so
+    lvextend -r is all there is to do.{{end}}
+    -L 1000M sets the size, -L +300M adds to it; mixing those up is the usual
+    mistake. -r resizes the file system in the same step (xfs_growfs for XFS,
+    resize2fs for ext4). XFS can only grow, and only while mounted. Check with
+    `lvs` and `df -h`: if lvs shows the new size and df the old one, the file
+    system was not grown.
+  also:
+    - name: step by step, with extents, and the resize tool of the file system
+      do:
+        node1: |
+          {{if eq .room "no" -}}
+          printf 'n\n\n\n+1G\nw\n' | fdisk -w never /dev/@disk@; udevadm settle
+          pvcreate /dev/@disk@2; vgextend @vg@ /dev/@disk@2
+          {{end -}}
+          lvresize -l +$((@add@ / 4)) /dev/@vg@/@lv@
+          {{if eq .fs "xfs"}}xfs_growfs /srv/@dir@{{else}}resize2fs /dev/mapper/@vg@-@lv@{{end}}
+    - name: the partition itself enlarged, then pvresize
+      when: "room=no"
+      do:
+        node1: |
+          growpart /dev/@disk@ 1
+          pvresize /dev/@disk@1
+          lvextend -r -L @total@M /dev/@vg@/@lv@
+  mistakes:
+    - name: the volume grown without its file system
+      when: "room=yes"
+      do:
+        node1: |
+          lvextend -L @total@M @vg@/@lv@
+      fails: [grew with it]
+    - name: grow to and grow by mixed up
+      when: "room=yes, ask=to"
+      do:
+        node1: |
+          lvextend -r -L +@total@M @vg@/@lv@
+      fails: ["@lv@ is @total@ MiB"]
 
 - id: st-vfat
   domain: storage
   title: Create a labelled vfat file system
   minutes: 7
   watch: [filesystems]
+  vars:
+    dir: {pool: dir}
+    mib: [200, 256, 300, 400]
+    lo: {calc: "@mib@ * 98 / 100"}
+    hi: {calc: "@mib@ * 102 / 100"}
+    lab: {pick: [DOCS, EXCHANGE, FIRMWARE, CAMERA, STICK, TRANSFER, PORTABLE, SHARED], unique: fatlabel}
+    mode: [label, uuid]
+    own: ["no", "yes"]
+    user: {pool: user}
   text: |
-    On node1, create a new 256 MiB partition on /dev/vdb (GPT; do not destroy
+    On node1, create a new @mib@ MiB partition on /dev/vdb (GPT; do not destroy
     partitions that are already on it).
 
-    Format it as vfat with the label DOCS and mount it at /mnt/docs, by label,
-    persistently.
+    Format it as vfat with the label @lab@ and mount it at /mnt/@dir@, by
+    {{if eq .mode "label"}}label{{else}}UUID{{end}}, persistently.
+
+    {{if eq .own "yes" -}}
+    All files on it must belong to the user @user@, who has to be able to
+    create files there.
+    {{end -}}
+  setup:
+    node1: |
+      {{if eq .own "yes" -}}
+      id @user@ >/dev/null 2>&1 || useradd @user@
+      {{end -}}
   checks:
-    - name: /mnt/docs is a mounted vfat file system on a /dev/vdb partition
+    - name: /mnt/@dir@ is a mounted vfat file system on a /dev/vdb partition, read-write
       run: |
-        src=$(findmnt -n -o SOURCE /mnt/docs) || fail "/mnt/docs is not mounted"
+        src=$(findmnt -n -o SOURCE /mnt/@dir@ | tail -1); [ -n "$src" ] || fail "/mnt/@dir@ is not mounted"
         [[ "$src" =~ ^/dev/vdb[0-9]+$ ]] || fail "mounted from $src"
-        [ "$(findmnt -n -o FSTYPE /mnt/docs)" = vfat ] || fail "file system is $(findmnt -n -o FSTYPE /mnt/docs)"
-    - name: the partition is 256 MiB (240 to 275 accepted)
+        t=$(findmnt -n -o FSTYPE /mnt/@dir@ | tail -1); [ "$t" = vfat ] || fail "file system is $t"
+        findmnt -n -o OPTIONS /mnt/@dir@ | tail -1 | tr ',' '\n' | grep -qx rw || fail "it is mounted read-only: nothing can be written there"
+      why: |
+        vfat works like any other type: format the partition, then a line in /etc/fstab
+        with vfat as the third field. `lsblk -f` shows the type of each partition and
+        where it is mounted. If mount refuses, `dmesg | tail` says which option or
+        type it did not like.
+    - name: the partition is @mib@ MiB (@lo@ to @hi@ accepted)
       run: |
-        src=$(findmnt -n -o SOURCE /mnt/docs) || fail "/mnt/docs is not mounted"
-        s=$(mib "$src"); (( s >= 240 && s <= 275 )) || fail "$src is $s MiB"
-    - name: the file system label is DOCS
+        src=$(findmnt -n -o SOURCE /mnt/@dir@ | tail -1); [ -n "$src" ] || fail "/mnt/@dir@ is not mounted"
+        s=$(mib "$src"); (( s >= @lo@ && s <= @hi@ )) || fail "$src is $s MiB"
+      why: |
+        fdisk and gdisk take +NUMBERM as MiB; parted takes MB and M as millions of bytes and
+        needs MiB spelled out, and it asks for the end of the partition rather than
+        its size. `lsblk` shows the result in powers of two.
+    - name: the file system label is @lab@
       run: |
-        src=$(findmnt -n -o SOURCE /mnt/docs) || fail "/mnt/docs is not mounted"
-        [ "$(blkid -o value -s LABEL "$src")" = DOCS ] || fail "label is '$(blkid -o value -s LABEL "$src")'"
-    - name: /etc/fstab mounts it by label
+        src=$(findmnt -n -o SOURCE /mnt/@dir@ | tail -1); [ -n "$src" ] || fail "/mnt/@dir@ is not mounted"
+        l=$(blkid -p -o value -s LABEL "$src"); [ "$l" != @lab@ ] || exit 0
+        [ "${l^^}" != @lab@ ] || fail "the label is '$l', in lower case; the task has '@lab@'"
+        fail "label is '$l'"
+      why: |
+        Compare `lsblk -f` with the task letter by letter: labels are case-sensitive, and
+        a wrong one can be changed without formatting (`man fatlabel`). If there is no
+        label at all: mkfs.vfat has its own option for it, not the one of mkfs.xfs and
+        mkfs.ext4, and the name of the partition (PARTLABEL) is something else.
+    - name: it is mounted by {{if eq .mode "label"}}label{{else}}UUID{{end}}
       run: |
-        line=$(grep -E '^[^#]*\s/mnt/docs/?\s' /etc/fstab) || fail "no fstab line for /mnt/docs"
-        [[ "$line" =~ ^LABEL=DOCS ]] || fail "the fstab line does not start with LABEL=DOCS: $line"
+        s=$(findmnt -sno SOURCE /mnt/@dir@ | tail -1)
+        [ -n "$s" ] || s=$(systemctl cat mnt-@dir@.mount 2>/dev/null | sed -n 's/^What=//p')
+        [ -n "$s" ] || fail "no fstab line for /mnt/@dir@"
+        {{if eq .mode "label" -}}
+        [[ "$s" == LABEL=* || "$s" == /dev/disk/by-label/* ]] || fail "/etc/fstab mounts it from: $s"
+        {{else -}}
+        [[ "$s" == UUID=* || "$s" == /dev/disk/by-uuid/* ]] || fail "/etc/fstab mounts it from: $s"
+        {{end -}}
+      why: |
+        The first field of the fstab line names the file system: by device, by UUID or
+        by label. The task says which. `lsblk -f` shows both; the UUID of a vfat file
+        system is short, like 1A2B-3C4D. `man 5 fstab` has the forms.
+    - name: files on it belong to @user@, who can write there
+      when: "own=yes"
+      run: |
+        findmnt -n /mnt/@dir@ >/dev/null || fail "/mnt/@dir@ is not mounted"
+        f=/mnt/@dir@/.lab-$$
+        runuser -u @user@ -- touch $f 2>/dev/null || fail "@user@ cannot create a file; /mnt/@dir@ is $(stat -c '%A, owner %U' /mnt/@dir@)"
+        rm -f $f; touch $f; o=$(stat -c %U $f); rm -f $f
+        [ "$o" = @user@ ] || fail "files on /mnt/@dir@ belong to $o"
+      why: |
+        vfat stores no owner and no permissions, so chown and chmod cannot help: the
+        kernel makes them up from the mount options, for the whole file system at once.
+        See the vfat section "Mount options for fat" in `man 8 mount`. Options go in the
+        fourth field of the fstab line.
   hints:
     - "mkfs.vfat -n LABEL sets the label when formatting. Each file system has its own way: mkfs.xfs -L, mkfs.ext4 -L."
-    - "In fstab the first field can be LABEL=DOCS instead of UUID=..."
+    - "In fstab the first field can be {{if eq .mode \"label\"}}LABEL=@lab@ instead of UUID=...{{else}}UUID=XXXX-XXXX; blkid shows it.{{end}}{{if eq .own \"yes\"}} vfat has no owners: the mount option uid= decides who owns everything.{{end}}"
   solve:
     node1: |
       [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
-      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{sub("MiB","",s); print int(s)+1}')
-      parted -s /dev/vdb mkpart docs fat32 ${start}MiB $((start + 256))MiB
+      start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{print int(s)+1}')
+      parted -s /dev/vdb mkpart @dir@ fat32 ${start}MiB $((start + @mib@))MiB
       udevadm settle
-      part=$(lsblk -nrpo NAME /dev/vdb | tail -1)
-      mkfs.vfat -n DOCS "$part" >/dev/null
-      mkdir -p /mnt/docs
-      echo "LABEL=DOCS /mnt/docs vfat defaults 0 0" >> /etc/fstab
+      part=$(readlink -f /dev/disk/by-partlabel/@dir@)
+      mkfs.vfat -n @lab@ "$part" >/dev/null
+      mkdir -p /mnt/@dir@
+      echo "{{if eq .mode "label"}}LABEL=@lab@{{else}}UUID=$(blkid -o value -s UUID "$part"){{end}} /mnt/@dir@ vfat {{if eq .own "yes"}}uid=@user@{{else}}defaults{{end}} 0 0" >> /etc/fstab
       systemctl daemon-reload
-      mount -a
+      mount /mnt/@dir@
   explain: |
     Labels after the fact: fatlabel DEV NAME (vfat), e2label DEV NAME (ext4),
     xfs_admin -L NAME DEV (xfs, unmounted). `lsblk -f` shows file system type,
     label and UUID for every device in one view. vfat has no Unix ownership or
     permissions; who may write is decided by mount options (uid=, gid=,
     umask=).
+  also:
+    - name: with fdisk, the label set afterwards, /dev/disk path and a numeric uid
+      do:
+        node1: |
+          g=; [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || g='g\n'
+          printf "${g}n\n\n\n+@mib@M\nw\n" | fdisk /dev/vdb; udevadm settle
+          part=$(lsblk -nrpo NAME /dev/vdb | sort -V | tail -1)
+          mkfs -t vfat "$part"; fatlabel "$part" @lab@; udevadm trigger --settle "$part"
+          mkdir /mnt/@dir@
+          echo "/dev/disk/by-{{if eq .mode "label"}}label/@lab@{{else}}uuid/$(blkid -o value -s UUID "$part"){{end}} /mnt/@dir@ vfat {{if eq .own "yes"}}rw,uid=$(id -u @user@),umask=077{{else}}rw{{end}} 0 0" >> /etc/fstab
+          mount -a
+  mistakes:
+    - name: label in lower case, mounted read-only
+      do:
+        node1: |
+          l=$(echo @lab@ | tr A-Z a-z)
+          parted -s /dev/vdb mklabel gpt mkpart p fat32 1MiB $((@mib@ + 1))MiB; udevadm settle
+          mkfs.vfat -n $l /dev/vdb1; udevadm trigger --settle /dev/vdb1; mkdir -p /mnt/@dir@
+          echo "{{if eq .mode "label"}}LABEL=$l{{else}}UUID=$(blkid -o value -s UUID /dev/vdb1){{end}} /mnt/@dir@ vfat ro 0 0" >> /etc/fstab; mount -a
+      fails: [is a mounted vfat, file system label is @lab@]
+    - name: chown on a vfat mount point, and the partition named instead of the file system
+      when: "own=yes"
+      do:
+        node1: |
+          parted -s /dev/vdb mklabel gpt mkpart @lab@ fat32 1MiB $((@mib@ + 1))MiB; udevadm settle
+          mkfs.vfat /dev/vdb1; mkdir -p /mnt/@dir@; chown @user@: /mnt/@dir@
+          echo "/dev/vdb1 /mnt/@dir@ vfat defaults 0 0" >> /etc/fstab
+          mount -a; chown @user@: /mnt/@dir@
+      fails: [label is @lab@, it is mounted by, files on it belong]
+    - name: size given to parted in MB
+      do:
+        node1: |
+          parted -s /dev/vdb mklabel gpt mkpart p fat32 1MB $((@mib@ + 1))MB; udevadm settle
+          mkfs.vfat -n @lab@ /dev/vdb1; mkdir -p /mnt/@dir@
+          echo "{{if eq .mode "label"}}LABEL=@lab@{{else}}UUID=$(blkid -o value -s UUID /dev/vdb1){{end}} /mnt/@dir@ vfat {{if eq .own "yes"}}uid=@user@{{else}}defaults{{end}} 0 0" >> /etc/fstab
+          mount -a
+      fails: [the partition is]
+
+- id: st-partition-delete
+  domain: storage
+  title: Delete a partition that is no longer needed
+  minutes: 7
+  watch: [partitions]
+  vars:
+    pos: [first, middle, last]
+    kind: [fs, swap]
+    ref: [uuid, path]
+    gone: {pool: dir}
+    a: {pool: dir}
+    b: {pool: dir}
+    lab: {pool: word}
+  text: |
+    On node1, the {{if eq .kind "fs"}}file system mounted at /srv/@gone@{{else}}swap space with the label "@lab@"{{end}} is no longer needed.
+
+    Take it out of use for good and delete its partition on /dev/vdb. The other
+    partitions of the disk must not be touched: /srv/@a@ and /srv/@b@ stay
+    mounted, also after a reboot, and keep their data.
+  setup:
+    node1: |
+      [ "$(blkid -o value -s PTTYPE /dev/vdb)" = gpt ] || parted -s /dev/vdb mklabel gpt
+      for d in {{if eq .pos "first"}}@gone@ @a@ @b@{{else if eq .pos "middle"}}@a@ @gone@ @b@{{else}}@a@ @b@ @gone@{{end}}; do
+        start=$(parted -sm /dev/vdb unit MiB print free | awk -F: '$5=="free;"{s=$2} END{print int(s)+1}')
+        parted -s /dev/vdb mkpart $d ${start}MiB $((start + 320))MiB
+        udevadm settle
+        part=$(readlink -f /dev/disk/by-partlabel/$d)
+        case $d in
+          @a@) type=xfs; mkfs.xfs -q -f $part;;
+          @b@) type=ext4; mkfs.ext4 -q -F $part;;
+          @gone@) type={{if eq .kind "fs"}}ext4; mkfs.ext4 -q -F $part{{else}}swap; mkswap -q -L @lab@ $part{{end}};;
+        esac
+        [ $d != @gone@ ] || blkid -p -o value -s PART_ENTRY_UUID $part > /etc/lab-agent/part-@gone@
+        ref={{if eq .ref "uuid"}}UUID=$(blkid -p -o value -s UUID $part){{else}}$part{{end}}
+        if [ $type = swap ]; then
+          echo "$(blkid -p -o value -s UUID $part) $part" > /etc/lab-agent/swap-@gone@
+          echo "$ref none swap defaults 0 0" >> /etc/fstab
+          swapon $part
+        else
+          mkdir -p /srv/$d
+          echo "$ref /srv/$d $type defaults 0 0" >> /etc/fstab
+          mount $part /srv/$d
+          echo "$d @NONCE@" > /srv/$d/data.txt
+        fi
+      done
+      udevadm trigger --settle /dev/vdb
+      systemctl daemon-reload
+  checks:
+    - name: the partition is gone
+      run: |
+        id=$(cat /etc/lab-agent/part-@gone@); [ -n "$id" ] || fail "the lab has lost its note of the partition; restart the task"
+        p=$(sfdisk -d /dev/vdb | grep -i "uuid=$id" | cut -d' ' -f1); [ -z "$p" ] || fail "$p is still in the partition table"
+      why: |
+        Unmounting stops the use of a partition, but it keeps its place on the disk.
+        Deleting it is a job for the partitioning tool, which writes the table again
+        without that entry. Find the right number first: `lsblk -f /dev/vdb` puts
+        numbers, types, labels and mount points side by side.
+    - name: "{{if eq .kind \"fs\"}}/srv/@gone@ is not mounted, now or at boot{{else}}the swap space is not used, now or at boot{{end}}"
+      run: |
+        {{if eq .kind "fs" -}}
+        ! findmnt -n /srv/@gone@ >/dev/null || fail "still mounted: $(findmnt -n -o SOURCE,TARGET /srv/@gone@)"
+        s=$(findmnt -sno SOURCE,TARGET /srv/@gone@); [ -z "$s" ] || fail "/etc/fstab still has: $s"
+        {{else -}}
+        swapon --show=LABEL --noheadings | grep -qx @lab@ && fail "it is still active: $(swapon --show=NAME,LABEL --noheadings | grep @lab@)"
+        read -r uuid part < /etc/lab-agent/swap-@gone@
+        for f in $(awk '$1 !~ /^#/ && $3=="swap"{print $1}' /etc/fstab | tr -d '"'); do
+          case $f in
+            UUID=$uuid|*/by-uuid/$uuid|LABEL=@lab@|*/by-label/@lab@) fail "/etc/fstab still has a swap line for $f";;
+            $part) [ -b $part ] || fail "/etc/fstab still has a swap line for $f";;
+          esac
+        done
+        {{end -}}
+      why: |
+        /etc/fstab is a promise that the device will be there. A line for something you
+        deleted makes the boot wait for it, and for a file system without nofail the
+        machine ends in emergency mode. Take the line out in the same step as the
+        partition. `findmnt --verify` checks the file.
+    - name: /srv/@a@ and /srv/@b@ are still mounted, with their data
+      run: |
+        for d in @a@ @b@; do
+          s=$(findmnt -n -o SOURCE /srv/$d | tail -1); [[ "$s" == /dev/vdb* ]] || fail "/srv/$d is not mounted"
+          grep -qx "$d @NONCE@" /srv/$d/data.txt 2>/dev/null || fail "the data in /srv/$d is gone"
+        done
+      why: |
+        Only one partition was to go. With GPT the others keep their numbers when one
+        is deleted, so nothing else in /etc/fstab has to change. If one is missing you
+        took out the wrong number or the wrong line: match them by UUID and size with
+        `lsblk -f` before you write the partition table.
+  hints:
+    - "lsblk -f /dev/vdb shows which partition it is. Three things have to go, in this order: the use, the fstab line, the partition."
+    - "{{if eq .kind \"fs\"}}umount /srv/@gone@{{else}}swapoff DEVICE{{end}}, then edit /etc/fstab, then d in fdisk (or `parted /dev/vdb rm N`)."
+  solve:
+    node1: |
+      part=$({{if eq .kind "fs"}}findmnt -n -o SOURCE /srv/@gone@{{else}}blkid -L @lab@{{end}})
+      uuid=$(blkid -o value -s UUID $part)
+      {{if eq .kind "fs"}}umount /srv/@gone@{{else}}swapoff $part{{end}}
+      sed -i -e "\|^$part |d" -e "/^UUID=$uuid /d" /etc/fstab
+      systemctl daemon-reload
+      parted -s /dev/vdb rm ${part#/dev/vdb}
+  explain: |
+    By hand: lsblk -f to find the number, {{if eq .kind "fs"}}umount /srv/@gone@{{else}}swapoff /dev/vdbN{{end}}, delete
+    the line in /etc/fstab, systemctl daemon-reload, then fdisk /dev/vdb (d,
+    the number, w). If the kernel still shows the old partition, `partprobe`.
+    Forgetting the fstab line is what hurts: the next boot waits 90 seconds
+    for the missing device{{if eq .kind "fs"}} and stops in emergency mode{{end}}.
+    GPT partitions keep their numbers: after deleting vdb2, vdb3 is still
+    vdb3.
+  also:
+    - name: fstab line commented out, partition deleted with fdisk
+      do:
+        node1: |
+          n=$(lsblk -nro PARTN,PARTLABEL /dev/vdb | awk '$2=="@gone@"{print $1}'); part=/dev/vdb$n
+          sed -i -e "s|^$part |#&|" -e "s|^UUID=$(blkid -o value -s UUID $part) |#&|" /etc/fstab
+          {{if eq .kind "fs"}}umount $part; rmdir /srv/@gone@{{else}}swapoff -L @lab@{{end}}
+          printf "d\n$n\nw\n" | fdisk -w never /dev/vdb
+          partprobe /dev/vdb
+  mistakes:
+    - name: unmounted and out of fstab, but the partition is still there
+      do:
+        node1: |
+          part=$(readlink -f /dev/disk/by-partlabel/@gone@)
+          {{if eq .kind "fs"}}umount $part{{else}}swapoff $part{{end}}
+          sed -i -e "\|^$part |d" -e "/^UUID=$(blkid -o value -s UUID $part) /d" /etc/fstab
+      fails: [the partition is gone]
+    - name: the partition renamed instead of deleted
+      do:
+        node1: |
+          part=$(readlink -f /dev/disk/by-partlabel/@gone@)
+          {{if eq .kind "fs"}}umount $part{{else}}swapoff $part{{end}}
+          sed -i -e "\|^$part |d" -e "/^UUID=$(blkid -o value -s UUID $part) /d" /etc/fstab
+          parted -s /dev/vdb name ${part#/dev/vdb} unused
+      fails: [the partition is gone]
+    - name: deleted, but the fstab line stays (with nofail, so that it still boots)
+      do:
+        node1: |
+          part=$(readlink -f /dev/disk/by-partlabel/@gone@)
+          {{if eq .kind "fs"}}umount $part{{else}}swapoff $part{{end}}
+          sed -i 's/ defaults 0 0/ defaults,nofail 0 0/' /etc/fstab
+          parted -s /dev/vdb rm ${part#/dev/vdb}
+      fails: [now or at boot]
+    - name: the wrong partition deleted
+      do:
+        node1: |
+          part=$(readlink -f /dev/disk/by-partlabel/@a@)
+          umount $part; sed -i '\| /srv/@a@ |d' /etc/fstab
+          parted -s /dev/vdb rm ${part#/dev/vdb}
+      fails: [the partition is gone, still mounted]
+
+- id: st-lvm-swap
+  domain: storage
+  title: Swap on a logical volume
+  minutes: 8
+  watch: [lvm]
+  uses: ["@disk@"]
+  vars:
+    disk: [vdc, vdd]
+    vg: {pool: vg}
+    lv: {pool: lv}
+    mode: [grow, new]
+    ref: [uuid, path]
+    ask: [to, by]
+    cur: {int: [200, 400, 100]}
+    add: {int: [200, 500, 100]}
+    total: {calc: "@cur@ + @add@"}
+  text: |
+    {{if eq .mode "new" -}}
+    On node1, the volume group "@vg@" has free space. Create a logical volume
+    "@lv@" of @total@ MiB in it and add it to the swap space of the machine, so
+    that it is in use after every reboot. Leave any existing swap as it is.
+    {{else -}}
+    On node1, the logical volume "@lv@" in the volume group "@vg@" is used as
+    swap space, and there is too little of it.
+
+    Enlarge this swap space {{if eq .ask "to"}}to @total@ MiB{{else}}by @add@ MiB{{end}}. It must be in use, at its new size,
+    after every reboot.
+    {{end -}}
+  setup:
+    node1: |
+      pvcreate -q -ff -y /dev/@disk@
+      vgcreate -q @vg@ /dev/@disk@
+      {{if eq .mode "grow" -}}
+      lvcreate -q -y -n @lv@ -L @cur@M @vg@
+      mkswap -q /dev/@vg@/@lv@
+      echo "{{if eq .ref "uuid"}}UUID=$(blkid -p -o value -s UUID /dev/@vg@/@lv@){{else}}/dev/@vg@/@lv@{{end}} none swap defaults 0 0" >> /etc/fstab
+      udevadm trigger --settle /dev/@vg@/@lv@
+      # With a swap unit for a UUID that is gone, systemd never finishes the
+      # shutdown. Do not wait half an hour for it to give up.
+      mkdir -p /etc/systemd/system/reboot.target.d
+      printf '[Unit]\nJobTimeoutSec=45s\nJobTimeoutAction=reboot-force\n' > /etc/systemd/system/reboot.target.d/lab-swap.conf
+      systemctl daemon-reload
+      swapon /dev/@vg@/@lv@
+      {{end -}}
+  checks:
+    - name: logical volume @lv@ is @total@ MiB
+      run: |
+        s=$(lvs --noheadings --units m --nosuffix -o lv_size @vg@/@lv@ 2>/dev/null | tr -d ' '); s=${s%.*}
+        [ -n "$s" ] || fail "there is no logical volume @lv@ in @vg@"
+        (( s >= @total@ - 4 && s <= @total@ + 4 )) || fail "@lv@ is $s MiB"
+      why: |
+        {{if eq .mode "new"}}lvcreate has one option for a size with a unit and one, in the other case, for a
+        number of extents. `lvs` shows what you got; LVM units are powers of two.{{else}}"To" is the final size, "by" the difference: a plus sign in front of the number
+        makes lvextend add. `lvs` shows the size of the volume now.{{end}}
+    - name: all of @lv@ is active as swap
+      run: |
+        dev=$(readlink -e /dev/@vg@/@lv@) || fail "there is no logical volume @lv@ in @vg@"
+        b=$(swapon --show=NAME,SIZE --bytes --noheadings | awk -v d="$dev" '$1==d{print $2}')
+        [ -n "$b" ] || fail "@lv@ is not active as swap: $(swapon --show=NAME,SIZE --noheadings | tr -s ' ' | tr '\n' ';')"
+        (( b / 1048576 >= @total@ - 6 )) || fail "the active swap on @lv@ is $((b / 1048576)) MiB"
+      why: |
+        {{if eq .mode "new"}}The volume needs a swap signature, and a line in /etc/fstab so that it is
+        activated at boot. `swapon --show` lists what is in use now, `lsblk -f` what is
+        formatted as swap. If it was there before the reboot only, look at fstab.{{else}}The size of a swap area is written in its header when it is formatted, so a
+        larger volume does not make larger swap by itself: compare `swapon --show` with
+        `lvs`. There is no resize tool for swap. And a header that is written again
+        gets a new UUID: does the line in /etc/fstab still match `blkid`?{{end}}
+  hints:
+    - "{{if eq .mode \"new\"}}lvcreate, mkswap, a line in /etc/fstab, swapon -a. Swap needs no mount point.{{else}}Swap cannot be resized while it is in use, and there is no tool that grows it. But it holds nothing worth keeping: take it out of use and format it again.{{end}}"
+    - "{{if eq .mode \"new\"}}fstab line: /dev/@vg@/@lv@  none  swap  defaults  0 0{{else}}swapoff, lvextend, mkswap, swapon. mkswap makes a new UUID (or keeps the old one with -U): check /etc/fstab.{{end}}"
+  solve:
+    node1: |
+      {{if eq .mode "new" -}}
+      lvcreate -q -y -n @lv@ -L @total@M @vg@
+      mkswap -q /dev/@vg@/@lv@
+      echo "/dev/@vg@/@lv@ none swap defaults 0 0" >> /etc/fstab
+      systemctl daemon-reload
+      swapon -a
+      {{else -}}
+      uuid=$(blkid -o value -s UUID /dev/@vg@/@lv@)
+      swapoff /dev/@vg@/@lv@
+      lvextend -q -L {{if eq .ask "to"}}@total@M{{else}}+@add@M{{end}} @vg@/@lv@
+      mkswap -q -U $uuid /dev/@vg@/@lv@
+      swapon /dev/@vg@/@lv@
+      {{end -}}
+  explain: |
+    {{if eq .mode "new" -}}
+    A logical volume is formatted and used like a partition: mkswap, a line in
+    /etc/fstab, swapon -a, and `swapon --show` to check. The path
+    /dev/@vg@/@lv@ is stable, so it is fine in fstab, and so is the UUID.
+    {{else -}}
+    Swap cannot grow in place: swapoff, lvextend, mkswap, swapon. lvextend -r
+    does not help, there is no file system. mkswap writes a new UUID; when
+    fstab refers to the swap by UUID, either keep the old one (mkswap -U) or
+    correct the line and run systemctl daemon-reload. Otherwise the swap is
+    there today and missing after the reboot, and the shutdown itself can hang
+    on the old UUID. Test with swapoff -a; swapon -a; swapon --show.
+    {{end -}}
+  also:
+    - name: "{{if eq .mode \"new\"}}size in extents, UUID in fstab{{else}}formatted with a new UUID and fstab corrected, but no daemon-reload{{end}}"
+      do:
+        node1: |
+          {{if eq .mode "new" -}}
+          lvcreate -y -l $((@total@ / 4)) -n @lv@ @vg@; mkswap -L more /dev/mapper/@vg@-@lv@
+          echo "UUID=$(blkid -o value -s UUID /dev/@vg@/@lv@) swap swap sw 0 0" >> /etc/fstab; swapon -a
+          {{else -}}
+          swapoff -a
+          old=$(blkid -o value -s UUID /dev/@vg@/@lv@)
+          lvresize -L @total@M /dev/@vg@/@lv@; mkswap /dev/@vg@/@lv@
+          sed -i "s/$old/$(blkid -p -o value -s UUID /dev/@vg@/@lv@)/" /etc/fstab
+          swapon -a
+          {{end -}}
+  mistakes:
+    - name: volume extended, swap not formatted again
+      when: mode=grow
+      do:
+        node1: |
+          swapoff /dev/@vg@/@lv@; lvextend -L @total@M @vg@/@lv@; swapon /dev/@vg@/@lv@
+      fails: ["all of @lv@ is active"]
+    - name: a new UUID, and the old one still in fstab
+      when: mode=grow, ref=uuid
+      do:
+        node1: |
+          swapoff /dev/@vg@/@lv@; lvextend -L @total@M @vg@/@lv@; mkswap /dev/@vg@/@lv@; swapon /dev/@vg@/@lv@
+      fails: ["all of @lv@ is active"]
+    - name: activated by hand only
+      when: mode=new
+      do:
+        node1: |
+          lvcreate -y -n @lv@ -L @total@M @vg@; mkswap /dev/@vg@/@lv@; swapon /dev/@vg@/@lv@
+      fails: ["all of @lv@ is active"]
+
+- id: st-lvm-remove
+  domain: storage
+  title: Take storage out of LVM
+  minutes: 8
+  watch: [lvm]
+  uses: ["@disk@"]
+  vars:
+    disk: [vdc, vdd]
+    mode: [lv, pv]
+    vg: {pool: vg}
+    lv: {pool: lv}
+    dir: {pool: dir}
+    gone: {pool: lv}
+    gdir: {pool: dir}
+    num: [1, 2]
+    fs: [xfs, ext4]
+  text: |
+    {{if eq .mode "lv" -}}
+    On node1, the logical volume "@gone@" in the volume group "@vg@", mounted at
+    /srv/@gdir@, is no longer needed.
+
+    Remove it completely, so that its space is free again in @vg@. The logical
+    volume "@lv@", mounted at /srv/@dir@, stays as it is with its data, also
+    after a reboot.
+    {{else -}}
+    On node1, the volume group "@vg@" consists of two partitions of /dev/@disk@.
+    /dev/@disk@@num@ is needed for something else.
+
+    Take /dev/@disk@@num@ out of LVM completely: it is neither part of @vg@ nor a
+    physical volume any more. The logical volume "@lv@", mounted at /srv/@dir@,
+    keeps its size and its data and is mounted there after every reboot.
+    {{end -}}
+  setup:
+    node1: |
+      {{if eq .mode "lv" -}}
+      pvcreate -q -ff -y /dev/@disk@
+      vgcreate -q @vg@ /dev/@disk@
+      lvcreate -q -y -n @lv@ -L 400M @vg@
+      lvcreate -q -y -n @gone@ -L 500M @vg@
+      {{else -}}
+      parted -s /dev/@disk@ mklabel gpt mkpart p1 1MiB 1025MiB set 1 lvm on mkpart p2 1025MiB 2049MiB set 2 lvm on
+      udevadm settle
+      pvcreate -q -ff -y /dev/@disk@1 /dev/@disk@2
+      vgcreate -q @vg@ /dev/@disk@1 /dev/@disk@2
+      lvcreate -q -y -n @lv@ -L 400M @vg@ /dev/@disk@@num@
+      {{end -}}
+      mkfs.@fs@ -q /dev/@vg@/@lv@
+      mkdir -p /srv/@dir@
+      echo "/dev/@vg@/@lv@ /srv/@dir@ @fs@ defaults 0 0" >> /etc/fstab
+      {{if eq .mode "lv" -}}
+      mkfs.ext4 -q /dev/@vg@/@gone@
+      mkdir -p /srv/@gdir@
+      echo "/dev/@vg@/@gone@ /srv/@gdir@ ext4 defaults 0 0" >> /etc/fstab
+      {{end -}}
+      systemctl daemon-reload
+      mount /srv/@dir@
+      {{if eq .mode "lv"}}mount /srv/@gdir@{{end}}
+      echo "keep this @NONCE@" > /srv/@dir@/data.txt
+      sync
+  checks:
+    - name: the logical volume @gone@ is gone, and its space is free
+      when: mode=lv
+      run: |
+        vgs @vg@ >/dev/null 2>&1 || fail "the volume group @vg@ is gone"
+        ! lvs @vg@/@gone@ >/dev/null 2>&1 || fail "lvs still shows @vg@/@gone@"
+        o=$(lvs --noheadings -o lv_name,lv_size @vg@ | awk '$1!="@lv@"{print $1 " (" $2 ")"}'); [ -z "$o" ] || fail "the space is still in use in @vg@, by: "$o
+      why: |
+        Unmounting a logical volume does not free its space: it stays in the volume
+        group until it is removed there. `lvs` lists the volumes, VFree in `vgs` the
+        free space. Another name does not free anything either. LVM refuses to remove a
+        volume that is in use; `findmnt` tells you where.
+    - name: nothing mounts it at boot any more
+      when: mode=lv
+      run: |
+        s=$(findmnt -sno SOURCE,TARGET /srv/@gdir@); [ -z "$s" ] || fail "/etc/fstab still has: $s"
+      why: |
+        A line in /etc/fstab for a device that no longer exists stops the next boot in
+        emergency mode. Whoever removes a volume removes its line too. `findmnt
+        --verify` finds such lines before the reboot does.
+    - name: /dev/@disk@@num@ is not in @vg@
+      when: mode=pv
+      run: |
+        p=$(vgs --noheadings -o pv_name @vg@ 2>/dev/null | tr -d ' '); [ -n "$p" ] || fail "the volume group @vg@ is gone"
+        ! echo "$p" | grep -qx /dev/@disk@@num@ || fail "physical volumes of @vg@: "$p
+        m=$(vgs --noheadings -o vg_missing_pv_count @vg@ | tr -d ' '); [ "$m" = 0 ] || fail "@vg@ is missing $m physical volume"
+      why: |
+        A physical volume can only leave its group when no logical volume has extents on
+        it. `pvs -o+pv_used` or `lsblk` shows whether it is empty. The data has to move
+        to the other physical volumes first, and there is a command that does that
+        while everything stays mounted: see `man lvm` for the list.
+    - name: /dev/@disk@@num@ is no longer a physical volume
+      when: mode=pv
+      run: |
+        [ -b /dev/@disk@@num@ ] || exit 0
+        t=$(blkid -p -o value -s TYPE /dev/@disk@@num@); [ "$t" != LVM2_member ] || fail "/dev/@disk@@num@ still has an LVM label (see pvs)"
+      why: |
+        Leaving the group and being a physical volume are two things: a device that is in
+        no group is still listed by `pvs`, with an empty VG column, because the LVM
+        label is still on it. One more command wipes that; it is the opposite of the
+        one that made it.
+    - name: "@lv@ is still mounted at /srv/@dir@, with its data"
+      run: |
+        s=$(findmnt -n -o SOURCE /srv/@dir@ | tail -1); [ "$s" = /dev/mapper/@vg@-@lv@ ] || fail "/srv/@dir@ is mounted from '$s'"
+        grep -qx 'keep this @NONCE@' /srv/@dir@/data.txt 2>/dev/null || fail "/srv/@dir@/data.txt is gone"
+        z=$(lvs --noheadings --units m --nosuffix -o lv_size @vg@/@lv@ | tr -d ' '); [ "${z%.*}" = 400 ] || fail "@lv@ is $z MiB; it was 400"
+      why: |
+        @lv@ had to stay, with its size, its data and its line in /etc/fstab. Check
+        with `lvs`, `findmnt /srv/@dir@` and `findmnt --verify` before you reboot, and
+        look twice at the name before you confirm a removal.
+  hints:
+    - "{{if eq .mode \"lv\"}}In the order in which it was built, backwards: unmount, fstab line, logical volume.{{else}}Look at pvs: @disk@@num@ is in use. Its extents have to move to the other partition before it can leave.{{end}}"
+    - "{{if eq .mode \"lv\"}}umount /srv/@gdir@, delete its line in /etc/fstab, lvremove @vg@/@gone@.{{else}}pvmove empties a physical volume, vgreduce takes it out of the group, pvremove wipes the LVM label.{{end}}"
+  solve:
+    node1: |
+      {{if eq .mode "lv" -}}
+      umount /srv/@gdir@
+      sed -i '\| /srv/@gdir@ |d' /etc/fstab
+      systemctl daemon-reload
+      lvremove -q -y @vg@/@gone@
+      {{else -}}
+      pvmove -q /dev/@disk@@num@
+      vgreduce -q @vg@ /dev/@disk@@num@
+      pvremove -q /dev/@disk@@num@
+      {{end -}}
+  explain: |
+    {{if eq .mode "lv" -}}
+    Backwards through the layers: umount, the fstab line, lvremove. The volume
+    group keeps the space: `vgs` shows it under VFree. If a whole volume group
+    has to go, vgremove and pvremove follow. The forgotten fstab line is the
+    mistake that costs the machine: it does not boot without help.
+    {{else -}}
+    pvmove /dev/@disk@@num@ copies the extents to the other physical volumes in the
+    group while the file system is in use. Then vgreduce @vg@ /dev/@disk@@num@, and
+    pvremove /dev/@disk@@num@ removes the label. pvmove needs enough free extents
+    elsewhere (`pvs`, PFree); if there are not enough, vgextend with a new one
+    first.
+    {{end -}}
+  also:
+    - name: "{{if eq .mode \"lv\"}}fstab line commented out, lvremove by device path{{else}}one volume moved by name, destination given{{end}}"
+      do:
+        node1: |
+          {{if eq .mode "lv" -}}
+          sed -i 's|^/dev/@vg@/@gone@ |# &|' /etc/fstab
+          umount /dev/@vg@/@gone@; rmdir /srv/@gdir@
+          lvremove -f /dev/mapper/@vg@-@gone@
+          {{else -}}
+          pvmove -n @lv@ /dev/@disk@@num@ /dev/@disk@$((3 - @num@))
+          vgreduce @vg@ /dev/@disk@@num@
+          pvremove /dev/@disk@@num@
+          parted -s /dev/@disk@ rm @num@
+          {{end -}}
+  mistakes:
+    - name: unmounted and out of fstab, but the volume is still there
+      when: mode=lv
+      do:
+        node1: |
+          umount /srv/@gdir@; sed -i '\| /srv/@gdir@ |d' /etc/fstab
+      fails: ["volume @gone@ is gone"]
+    - name: renamed instead of removed
+      when: mode=lv
+      do:
+        node1: |
+          umount /srv/@gdir@; sed -i '\| /srv/@gdir@ |d' /etc/fstab
+          lvrename @vg@ @gone@ old_@gone@
+      fails: ["volume @gone@ is gone"]
+    - name: volume removed, fstab line left (with nofail, so that it still boots)
+      when: mode=lv
+      do:
+        node1: |
+          umount /srv/@gdir@; sed -i '\| /srv/@gdir@ |s/defaults/defaults,nofail/' /etc/fstab
+          lvremove -y @vg@/@gone@
+      fails: [nothing mounts it at boot]
+    - name: out of the group, but the LVM label is still on it
+      when: mode=pv
+      do:
+        node1: |
+          pvmove /dev/@disk@@num@; vgreduce @vg@ /dev/@disk@@num@
+      fails: [no longer a physical volume]
+    - name: taken out without moving the data first
+      when: mode=pv
+      do:
+        node1: |
+          vgreduce @vg@ /dev/@disk@@num@; pvremove -y /dev/@disk@@num@
+      fails: [is not in @vg@, no longer a physical volume]
+
+- id: st-vg-multi
+  domain: storage
+  title: Create a volume group from two partitions
+  minutes: 12
+  watch: [partitions, lvm]
+  uses: ["@disk@"]
+  vars:
+    disk: [vdd, vdc]
+    s1: [600, 700, 800]
+    s2: [900, 1000, 1200]
+    vg: {pool: vg}
+    lv: {pool: lv}
+    dir: {pool: dir}
+    fs: [xfs, ext4]
+    e: {rows: [{pe: 8, n: 95}, {pe: 8, n: 120}, {pe: 16, n: 50}, {pe: 16, n: 65}, {pe: 32, n: 25}, {pe: 32, n: 35}]}
+    ask: [percent, extents]
+    pct: [50, 60, 75, 80]
+  text: |
+    On node1, using the blank disk /dev/@disk@:
+
+    1. Create two partitions, one of @s1@ MiB and one of @s2@ MiB (GPT).
+    2. Create a volume group "@vg@" from both, with a physical extent size of
+       @pe@ MiB.
+    3. Create a logical volume "@lv@" in it that {{if eq .ask "percent"}}takes @pct@% of the volume group{{else}}is @n@ extents in size{{end}}.
+    4. Format it with {{if eq .fs "xfs"}}XFS{{else}}ext4{{end}} and mount it at /mnt/@dir@, persistently.
+  checks:
+    - name: /dev/@disk@ has partitions of @s1@ and @s2@ MiB (2% off accepted)
+      run: |
+        t=$(blkid -o value -s PTTYPE /dev/@disk@); [ "$t" = gpt ] || fail "partition table type: '${t:-none}'"
+        set -- $(lsblk -nrbo TYPE,SIZE /dev/@disk@ | awk '$1=="part"{print int($2/1048576)}' | sort -n)
+        [ $# = 2 ] || fail "$# partitions on /dev/@disk@"
+        (( $1 * 100 >= @s1@ * 98 && $1 * 100 <= @s1@ * 102 && $2 * 100 >= @s2@ * 98 && $2 * 100 <= @s2@ * 102 )) || fail "the partitions are $1 and $2 MiB"
+      why: |
+        MiB are powers of two: +700M in fdisk is 700 MiB, but 700MB in parted is 668.
+        parted also wants start and end instead of a size, so the second partition ends
+        at the sum of both. `lsblk /dev/@disk@` shows the sizes, `fdisk -l` the
+        partition table type.
+    - name: volume group @vg@ is made of both partitions
+      run: |
+        p=$(vgs --noheadings -o pv_name @vg@ 2>/dev/null | tr -d ' ' | sort); [ -n "$p" ] || fail "no volume group @vg@"
+        [ "$(echo $p)" = "$(echo $(lsblk -nrpo TYPE,NAME /dev/@disk@ | awk '$1=="part"{print $2}' | sort -u))" ] || fail "physical volumes of @vg@: "$p
+      why: |
+        A volume group pools the space of all its physical volumes, and you name them
+        all when you create it, or add one later. `pvs` shows the group of each device:
+        a partition with an empty VG column, or none at all, was left out.
+    - name: the extent size of @vg@ is @pe@ MiB
+      run: |
+        e=$(vgs --noheadings --units m -o vg_extent_size @vg@ 2>/dev/null | tr -d ' ')
+        [ "$e" = @pe@.00m ] || fail "extent size: '${e:-no such volume group}'"
+      why: |
+        The physical extent size is a property of the volume group, 4 MiB unless
+        another is given at its creation. `vgdisplay` shows it as PE Size. See
+        `man vgcreate`.
+    - name: "logical volume @lv@ is {{if eq .ask \"percent\"}}@pct@% of the volume group{{else}}@n@ extents{{end}}"
+      run: |
+        b=$(lvs --noheadings --nosuffix --units b -o lv_size @vg@/@lv@ 2>/dev/null | tr -d ' ')
+        [ -n "$b" ] || fail "there is no logical volume @lv@ in @vg@"
+        read -r e total < <(vgs --noheadings --nosuffix --units b -o vg_extent_size,vg_extent_count @vg@)
+        n=$((b / e))
+        {{if eq .ask "percent" -}}
+        want=$((total * @pct@ / 100)); (( n >= want - 1 && n <= want + 1 )) || fail "@lv@ is $n of $total extents, which is $((n * 100 / total))%"
+        {{else -}}
+        [ $n = @n@ ] || fail "@lv@ is $n extents"
+        {{end -}}
+      why: |
+        One option of lvcreate takes a size with a unit, the other a number of extents
+        or a percentage, and there the percent sign needs a word after it: percent of
+        what? `vgdisplay @vg@` shows Total PE and Alloc PE. See -l in `man lvcreate`.
+    - name: it is mounted at /mnt/@dir@ with @fs@, read-write
+      run: |
+        src=$(findmnt -n -o SOURCE /mnt/@dir@ | tail -1); [ -n "$src" ] || fail "/mnt/@dir@ is not mounted"
+        [ "$src" = /dev/mapper/@vg@-@lv@ ] || fail "mounted from $src"
+        t=$(findmnt -n -o FSTYPE /mnt/@dir@ | tail -1); [ "$t" = @fs@ ] || fail "file system is $t"
+        findmnt -n -o OPTIONS /mnt/@dir@ | tail -1 | tr ',' '\n' | grep -qx rw || fail "it is mounted read-only: nothing can be written there"
+      why: |
+        The last two steps are the same as for a partition: a file system on
+        the logical volume, and a line in /etc/fstab so that it is there after a reboot.
+        `lsblk -f /dev/@disk@` shows the whole stack, `findmnt --verify` checks fstab.
+  hints:
+    - "Partitions first (fdisk: g, n, +@s1@M, n, +@s2@M, w), then one vgcreate that names both. vgcreate runs pvcreate for you."
+    - "vgcreate -s sets the extent size. lvcreate -l takes a number of extents, or a percentage such as 30%VG."
+    - "Then mkfs.@fs@ /dev/@vg@/@lv@, mkdir, the fstab line and mount -a."
+  solve:
+    node1: |
+      parted -s /dev/@disk@ mklabel gpt \
+        mkpart pv1 1MiB $((1 + @s1@))MiB set 1 lvm on \
+        mkpart pv2 $((1 + @s1@))MiB $((1 + @s1@ + @s2@))MiB set 2 lvm on
+      udevadm settle
+      vgcreate -q -s @pe@M @vg@ /dev/@disk@1 /dev/@disk@2
+      lvcreate -q -y -n @lv@ -l {{if eq .ask "percent"}}@pct@%VG{{else}}@n@{{end}} @vg@
+      mkfs.@fs@ -q /dev/@vg@/@lv@
+      mkdir -p /mnt/@dir@
+      echo "/dev/@vg@/@lv@ /mnt/@dir@ @fs@ defaults 0 0" >> /etc/fstab
+      systemctl daemon-reload
+      mount /mnt/@dir@
+  explain: |
+    vgcreate -s @pe@M @vg@ PV1 PV2 does three things at once: it makes the
+    physical volumes, sets the extent size and builds the group. The logical
+    volume may be larger than either partition; `lsblk` then shows it under
+    both. -l 60%VG is a share of the whole group, -l 60%FREE of what is still
+    free: the same in an empty group, not later. Set the partition type to
+    Linux LVM (t in fdisk) so that others see what it is for.
+  also:
+    - name: with fdisk, the second partition added with vgextend, percentage of the free space
+      do:
+        node1: |
+          printf 'g\nn\n\n\n+@s2@M\nn\n\n\n+@s1@M\nw\n' | fdisk /dev/@disk@; udevadm settle
+          pvcreate /dev/@disk@1 /dev/@disk@2
+          vgcreate -s @pe@ @vg@ /dev/@disk@2; vgextend @vg@ /dev/@disk@1
+          lvcreate -y {{if eq .ask "percent"}}-l @pct@%FREE{{else}}-L $((@n@ * @pe@))M{{end}} -n @lv@ @vg@
+          mkfs -t @fs@ /dev/@vg@/@lv@; mkdir /mnt/@dir@
+          echo "/dev/mapper/@vg@-@lv@ /mnt/@dir@ @fs@ defaults 0 0" >> /etc/fstab; mount -a
+  mistakes:
+    - name: mounted read-only
+      do:
+        node1: |
+          printf 'g\nn\n\n\n+@s1@M\nn\n\n\n+@s2@M\nw\n' | fdisk /dev/@disk@; udevadm settle
+          vgcreate -s @pe@M @vg@ /dev/@disk@1 /dev/@disk@2
+          lvcreate -y -n @lv@ -l {{if eq .ask "percent"}}@pct@%VG{{else}}@n@{{end}} @vg@
+          mkfs.@fs@ /dev/@vg@/@lv@; mkdir -p /mnt/@dir@
+          echo "/dev/@vg@/@lv@ /mnt/@dir@ @fs@ defaults,ro 0 0" >> /etc/fstab; mount -a
+      fails: [it is mounted at]
+    - name: only one partition in the group, default extent size
+      do:
+        node1: |
+          printf 'g\nn\n\n\n+@s1@M\nn\n\n\n+@s2@M\nw\n' | fdisk /dev/@disk@; udevadm settle
+          pvcreate /dev/@disk@1 /dev/@disk@2; vgcreate @vg@ /dev/@disk@2
+          lvcreate -y -n @lv@ -l {{if eq .ask "percent"}}@pct@%VG{{else}}@n@{{end}} @vg@
+          mkfs.@fs@ /dev/@vg@/@lv@; mkdir -p /mnt/@dir@
+          echo "/dev/@vg@/@lv@ /mnt/@dir@ @fs@ defaults,nofail 0 0" >> /etc/fstab; mount -a
+      fails: [made of both, the extent size]
+    - name: MB for MiB, a size in MiB where a share or extents were asked
+      do:
+        node1: |
+          parted -s /dev/@disk@ mklabel gpt mkpart p1 1MB @s1@MB mkpart p2 @s1@MB $((@s1@ + @s2@))MB; udevadm settle
+          vgcreate -s @pe@M @vg@ /dev/@disk@1 /dev/@disk@2
+          lvcreate -y -n @lv@ -L 400M @vg@
+          mkfs.@fs@ /dev/@vg@/@lv@; mkdir -p /mnt/@dir@
+          echo "/dev/@vg@/@lv@ /mnt/@dir@ @fs@ defaults 0 0" >> /etc/fstab; mount -a
+      fails: ["/dev/@disk@ has partitions", "logical volume @lv@ is"]
+
+- id: st-lvm-web
+  domain: storage
+  title: Give a web site a file system of its own
+  minutes: 14
+  watch: [lvm, selinux2]
+  uses: ["@disk@", httpd]
+  vars:
+    disk: [vdc, vdd]
+    have: [disk, vg]
+    vg: {pool: vg}
+    lv: {pool: lv}
+    dir: {pool: dir}
+    mib: [400, 500, 600, 800, 1000]
+    fs: [xfs, ext4]
+    where: [srv, html]
+    root: {text: "{{if eq .where \"srv\"}}/srv/@dir@{{else}}/var/www/html{{end}}"}
+    url: {text: "http://node1.lab.example.com/{{if eq .where \"srv\"}}@dir@/{{end}}"}
+  text: |
+    The Apache web server (httpd) is installed on node1. It is configured to
+    serve the directory @root@ as
+    @url@
+    but it is not running yet. The content is to get a file system of its own.
+
+    1. Create a logical volume "@lv@" of @mib@ MiB in {{if eq .have "vg"}}the existing volume group
+       "@vg@"{{else}}a new volume group
+       "@vg@" on the blank disk /dev/@disk@{{end}}.
+    2. Format it with {{if eq .fs "xfs"}}XFS{{else}}ext4{{end}} and mount it at @root@, persistently.
+    3. Copy /root/@dir@.html to @root@/index.html.
+    4. The page can be fetched from node2 at the address above.
+
+    SELinux stays enforcing, the firewall stays on, and the configuration of
+    httpd stays as it is. Everything must work after a reboot.
+  setup:
+    node1: |
+      rpm -q httpd >/dev/null 2>&1 || dnf -y -q install httpd
+      systemctl disable --now httpd >/dev/null 2>&1 || true
+      echo "<h1>@dir@</h1> <!-- @NONCE@ -->" > /root/@dir@.html
+      {{if eq .where "srv" -}}
+      mkdir -p @root@
+      cat > /etc/httpd/conf.d/@dir@.conf <<'EOF'
+      Alias /@dir@ @root@
+      <Directory @root@>
+          Require all granted
+      </Directory>
+      EOF
+      {{end -}}
+      find /etc/httpd/conf /etc/httpd/conf.d -type f | sort | xargs sha256sum > /etc/lab-agent/httpd-lvm.sum
+      {{if eq .have "vg" -}}
+      pvcreate -q -ff -y /dev/@disk@
+      vgcreate -q @vg@ /dev/@disk@
+      {{end -}}
+  checks:
+    - name: logical volume @lv@ in @vg@ is @mib@ MiB
+      run: |
+        s=$(lvs --noheadings --units m --nosuffix -o lv_size @vg@/@lv@ 2>/dev/null | tr -d ' '); s=${s%.*}
+        [ -n "$s" ] || fail "there is no logical volume @lv@ in a volume group @vg@"
+        (( s >= @mib@ - 4 && s <= @mib@ + 4 )) || fail "@lv@ is $s MiB"
+      why: |
+        `vgs` shows the volume groups and their free space, `lvs` the volumes in them
+        with their size. lvcreate has one option for a size with a unit and another for
+        a number of extents; LVM units are powers of two. See `man lvcreate`.
+    - name: it is mounted at @root@ with @fs@, read-write
+      run: |
+        src=$(findmnt -n -o SOURCE @root@ | tail -1); [ -n "$src" ] || fail "nothing is mounted at @root@"
+        [ "$src" = /dev/mapper/@vg@-@lv@ ] || fail "mounted from $src"
+        t=$(findmnt -n -o FSTYPE @root@ | tail -1); [ "$t" = @fs@ ] || fail "file system is $t"
+        findmnt -n -o OPTIONS @root@ | tail -1 | tr ',' '\n' | grep -qx rw || fail "it is mounted read-only"
+      why: |
+        A logical volume needs a file system, a mount point and a line in /etc/fstab
+        before it is there after every boot. `lsblk -f` shows how far you got. What was
+        mounted by hand is gone after the reboot: `findmnt --verify` and `mount -a` test
+        the line without one.
+    - name: the page is on the new file system
+      run: |
+        grep -q '@NONCE@' @root@/index.html 2>/dev/null || fail "@root@/index.html is missing or is not /root/@dir@.html"
+        [ "$(findmnt -n -o SOURCE -T @root@/index.html | tail -1)" = /dev/mapper/@vg@-@lv@ ] || fail "@root@/index.html is on $(findmnt -n -o SOURCE -T @root@/index.html | tail -1)"
+      why: |
+        A mount hides what was in the directory before. A file that was copied before the
+        file system was mounted is still in the directory underneath, out of sight.
+        `df @root@/index.html` tells which file system a file is on.
+    - name: SELinux is enforcing and the firewall is on
+      run: |
+        [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
+        grep -Eq '^SELINUX=enforcing' /etc/selinux/config || fail "/etc/selinux/config: $(grep ^SELINUX= /etc/selinux/config)"
+        systemctl is-active -q firewalld || fail "firewalld is $(systemctl is-active firewalld)"
+      why: |
+        Switching a protection off makes many problems disappear, and the task rules it
+        out. Both can do their job here: find out what exactly was refused, in
+        `journalctl -t setroubleshoot` or `ausearch -m avc -ts recent`, and in
+        `firewall-cmd --list-all`.
+    - name: the configuration of httpd is unchanged
+      run: |
+        sha256sum -c --status /etc/lab-agent/httpd-lvm.sum 2>/dev/null || fail "changed: $(sha256sum -c /etc/lab-agent/httpd-lvm.sum 2>/dev/null | grep -v ': OK' | cut -d: -f1 | tr '\n' ' ')"
+      why: |
+        httpd already serves the right directory at the right address, so the reason why
+        a page does not appear is somewhere else. `httpd -t` checks the syntax, and
+        `rpm -V httpd` lists the files of the package that were changed.
+    - name: httpd is enabled and running
+      run: |
+        systemctl is-enabled -q httpd || fail "httpd is $(systemctl is-enabled httpd 2>&1)"
+        systemctl is-active -q httpd || fail "httpd is $(systemctl is-active httpd)"
+      why: |
+        Running now and started at boot are two separate facts, and `systemctl status
+        httpd` shows both. Only the second one counts after the reboot.
+    - name: node1 itself gets the page
+      run: |
+        curl -s --max-time 5 @url@ | grep -q '@NONCE@' && exit 0
+        c=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' @url@)
+        fail "HTTP status $c for @url@; @root@ is $(stat -c '%A %U:%G %C' @root@ 2>&1), index.html $(stat -c '%A %U:%G %C' @root@/index.html 2>&1)"
+      why: |
+        Status 000 means nothing answers: look at the service. 403 means httpd answers
+        but may not read the file. Then compare the directory and the file with
+        a place httpd can read, with everything `ls -lZ` shows, not only the mode: a new
+        file system starts without anything the old directory had. /var/log/httpd/error_log
+        and `ausearch -m avc -ts recent` name the file. See `man httpd_selinux`.
+    - name: node2 gets the page
+      node: node2
+      run: |
+        curl -s --max-time 5 @url@ | grep -q '@NONCE@' || fail "from node2: $(curl -sS --max-time 5 -o /dev/null -w 'HTTP status %{http_code}' @url@ 2>&1 | tail -1)"
+      why: |
+        If node1 gets the page and node2 does not, the firewall of node1 is in between.
+        `firewall-cmd --list-all` shows what is open now, the same with --permanent what
+        will be open after the reboot.
+  hints:
+    - "Storage first: {{if eq .have \"vg\"}}vgs, lvcreate{{else}}vgcreate, lvcreate{{end}}, mkfs, fstab, mount. Copy the page only when the file system is mounted. Then the service, then a test from node2 with curl."
+    - "A 403 from httpd with correct permissions: compare `ls -dZ @root@` with `ls -Z /var/www`. A new file system has no SELinux labels of its own."
+    - "{{if eq .where \"srv\"}}semanage fcontext -a -t httpd_sys_content_t '@root@(/.*)?', then restorecon -Rv @root@.{{else}}The policy already knows /var/www/html: restorecon -Rv @root@ is enough.{{end}} Firewall: the service http, permanent. And systemctl enable --now httpd."
+  solve:
+    node1: |
+      {{if eq .have "disk" -}}
+      vgcreate -q @vg@ /dev/@disk@
+      {{end -}}
+      lvcreate -q -y -n @lv@ -L @mib@M @vg@
+      mkfs.@fs@ -q /dev/@vg@/@lv@
+      echo "/dev/@vg@/@lv@ @root@ @fs@ defaults 0 0" >> /etc/fstab
+      systemctl daemon-reload
+      mount @root@
+      cp /root/@dir@.html @root@/index.html
+      {{if eq .where "srv" -}}
+      semanage fcontext -a -t httpd_sys_content_t '@root@(/.*)?'
+      {{end -}}
+      restorecon -R @root@
+      firewall-cmd --permanent --add-service=http
+      firewall-cmd --reload
+      systemctl enable --now httpd
+  explain: |
+    Four layers, each with its own test: the volume (lvs), the mount
+    (findmnt), the page on node1 (curl), the page from node2 (curl there).
+    SELinux labels are stored in the file system, so a directory that had the
+    right label loses it when an empty file system is mounted on top: the new
+    root directory is unlabeled_t, and what is copied into it as well. httpd
+    may not read that and answers 403, although the permissions are fine.
+    {{if eq .where "srv" -}}
+    The policy has no rule for web content in @root@, so there are two steps:
+    semanage fcontext adds the rule, restorecon applies it. chcon alone
+    survives a reboot, but not a relabel.
+    {{else -}}
+    The policy already has a rule for /var/www/html, so restorecon after
+    mounting is enough.
+    {{end -}}
+    Look at labels with ls -Z after mounting, not before.
+  also:
+    - name: label given as a mount option, port instead of service, everything in another order
+      do:
+        node1: |
+          systemctl enable --now httpd
+          firewall-cmd --add-port=80/tcp; firewall-cmd --runtime-to-permanent
+          {{if eq .have "disk"}}pvcreate /dev/@disk@; vgcreate @vg@ /dev/@disk@{{end}}
+          lvcreate -y -l $((@mib@ / 4)) -n @lv@ @vg@
+          mkfs -t @fs@ /dev/@vg@/@lv@
+          echo "UUID=$(blkid -p -o value -s UUID /dev/@vg@/@lv@) @root@ @fs@ defaults,context=system_u:object_r:httpd_sys_content_t:s0 0 0" >> /etc/fstab
+          mount -a
+          cat /root/@dir@.html > @root@/index.html
+  mistakes:
+    - name: everything but the labels of the new file system
+      do:
+        node1: |
+          {{if eq .have "disk"}}vgcreate @vg@ /dev/@disk@{{end}}
+          lvcreate -y -n @lv@ -L @mib@M @vg@; mkfs.@fs@ /dev/@vg@/@lv@
+          echo "/dev/@vg@/@lv@ @root@ @fs@ defaults 0 0" >> /etc/fstab; mount -a
+          cp /root/@dir@.html @root@/index.html
+          firewall-cmd --permanent --add-service=http; firewall-cmd --reload
+          systemctl enable --now httpd
+      fails: [node1 itself gets the page, node2 gets the page]
+    - name: labels set before mounting, page copied under the mount point, firewall at runtime only
+      do:
+        node1: |
+          cp /root/@dir@.html @root@/index.html
+          semanage fcontext -a -t httpd_sys_content_t '@root@(/.*)?'; restorecon -R @root@
+          {{if eq .have "disk"}}vgcreate @vg@ /dev/@disk@{{end}}
+          lvcreate -y -n @lv@ -L @mib@M @vg@; mkfs.@fs@ /dev/@vg@/@lv@
+          echo "/dev/@vg@/@lv@ @root@ @fs@ defaults 0 0" >> /etc/fstab; mount -a
+          firewall-cmd --add-service=http
+          systemctl enable --now httpd
+      fails: [the page is on the new file system, node1 itself gets the page, node2 gets the page]
+    - name: SELinux switched off, httpd not enabled
+      do:
+        node1: |
+          {{if eq .have "disk"}}vgcreate @vg@ /dev/@disk@{{end}}
+          lvcreate -y -n @lv@ -L @mib@M @vg@; mkfs.@fs@ /dev/@vg@/@lv@
+          echo "/dev/@vg@/@lv@ @root@ @fs@ defaults 0 0" >> /etc/fstab; mount -a
+          cp /root/@dir@.html @root@/index.html
+          setenforce 0; sed -i 's/^SELINUX=.*/SELINUX=permissive/' /etc/selinux/config
+          firewall-cmd --permanent --add-service=http; firewall-cmd --reload
+          systemctl start httpd
+      fails: [SELinux is enforcing, httpd is enabled]

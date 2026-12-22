@@ -4,47 +4,532 @@
   domain: deploy
   title: Schedule a cron job and restrict cron
   minutes: 5
+  uses: [cron-access]
+  vars:
+    u1: {pool: user}
+    u2: {pool: user}
+    u3: {pool: user}
+    w1: {pool: word}
+    w2: {pool: word}
+    access: [deny, allow]
+    h: {int: [0, 23]}
+    m: {int: [1, 59]}
+    hh: {calc: "100 + @h@"}
+    mm: {calc: "100 + @m@"}
+    dom: {int: [2, 28]}
+    s:
+      rows:
+        - {when: "every day at {{slice .hh 1}}:{{slice .mm 1}}", cron: "@m@ @h@ * * *"}
+        - {when: "at {{slice .hh 1}}:{{slice .mm 1}} from Monday to Friday", cron: "@m@ @h@ * * 1-5"}
+        - {when: "every Sunday at {{slice .hh 1}}:{{slice .mm 1}}", cron: "@m@ @h@ * * 0"}
+        - {when: "at {{slice .hh 1}}:{{slice .mm 1}} on day @dom@ of every month", cron: "@m@ @h@ @dom@ * *"}
+        - {when: "@m@ minutes past every hour", cron: "@m@ * * * *"}
+        - {when: "every 5 minutes", cron: "*/5 * * * *"}
   text: |
-    On node1 the users olga and victor exist.
+    On node1 the users @u1@, @u2@ and @u3@ exist.
 
-    1. As olga, schedule this command to run every day at 14:23:
-           /usr/bin/logger "RHCSA practice"
-    2. victor must not be allowed to use crontab at all. Everyone else keeps
+    1. In @u1@'s own crontab, schedule this command to run @when@:
+           /usr/bin/logger "@w1@ @w2@"
+    {{- if eq .access "deny"}}
+    2. @u2@ must not be allowed to use crontab at all. Everyone else keeps
        their access.
+    {{- else}}
+    2. Apart from root, @u1@ must be the only user who may use crontab. That
+       also holds for users who are created later.
+    {{- end}}
   setup:
     node1: |
-      for u in olga victor; do id $u >/dev/null 2>&1 || useradd $u; done
-      crontab -r -u olga 2>/dev/null || true
+      for u in @u1@ @u2@ @u3@; do id $u >/dev/null 2>&1 || useradd $u; done
+      crontab -r -u @u1@ 2>/dev/null || true
       rm -f /etc/cron.allow; : > /etc/cron.deny
+      mkdir -p /etc/lab-agent
+      cat > /etc/lab-agent/cron-check.py <<'EOF'
+      # cron-check.py sched|run WANTED COMMAND USER crontab|cron.d
+      # sched compares when the matching lines fire, not how they are written.
+      # run runs their commands as crond would, with a stand-in for the program,
+      # and looks at who ran it and with which arguments.
+      import datetime, glob, os, pwd, re, subprocess, sys
+      mode, want, command, user, where = sys.argv[1:6]
+      prog, _, wantargs = command.partition(" ")
+      name = os.path.basename(prog)
+      MON = dict(zip("jan feb mar apr may jun jul aug sep oct nov dec".split(), range(1, 13)))
+      DAY = dict(zip("sun mon tue wed thu fri sat".split(), range(7)))
+      AT = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@weekly": "0 0 * * 0",
+            "@monthly": "0 0 1 * *", "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *"}
+      def field(f, lo, hi, names={}):
+          num = lambda s: names[s.lower()] if s.lower() in names else int(s)
+          out = set()
+          for part in f.split(","):
+              rng, _, step = part.partition("/")
+              if rng == "*": a, b = lo, hi
+              elif "-" in rng: a, b = map(num, rng.split("-"))
+              else: a = num(rng); b = hi if step else a
+              if a < lo or b > hi: raise ValueError(part)   # a > b, as in 22-5, is no error: it never matches
+              out |= set(range(a, b + 1, int(step or 1)))
+          return out
+      def fires(sched):
+          mi, ho, dom, mon, dow = sched.split()
+          t = frozenset(h * 60 + m for h in field(ho, 0, 23) for m in field(mi, 0, 59))
+          D, M, W = field(dom, 1, 31), field(mon, 1, 12, MON), {d % 7 for d in field(dow, 0, 7, DAY)}
+          days, d = {}, datetime.date(2028, 1, 1)
+          while d.year == 2028:
+              a, b = d.day in D, d.isoweekday() % 7 in W
+              if d.month in M and ((a and b) if "*" in (dom[0], dow[0]) else (a or b)): days[d] = t
+              d += datetime.timedelta(1)
+          return days
+      def matching(text):
+          env, found = {}, []
+          for line in text.split("\n"):
+              line = line.strip()
+              if not line or line[0] == "#": continue
+              v = re.match(r"([\w\"']+)\s*=\s*(.*)", line)
+              if v: env[v[1].strip("\"'")] = v[2].strip().strip("\"'"); continue
+              n = 1 if line[0] == "@" else 5
+              p = line.split(None, n + (where == "cron.d"))
+              if len(p) <= n or not re.search(r"(^|[\s/])" + re.escape(name) + r"\b", " ".join(p[n:])): continue
+              sched = AT.get(p[0].lower(), p[0]) if n == 1 else " ".join(p[:5])
+              found.append((sched, p[n] if where == "cron.d" else user, p[-1] if len(p) > n + (where == "cron.d") else "", dict(env)))
+          return found
+      if where == "crontab":
+          p = subprocess.run(["crontab", "-l", "-u", user], capture_output=True, text=True)
+          if p.returncode: sys.exit(p.stderr.strip())
+          found = matching(p.stdout)
+      else:
+          skipped = re.compile(r"(~|\.rpm(save|orig|new))$")   # crond does not read files with these names
+          read, unread = [], []
+          for f in sorted(glob.glob("/etc/cron.d/*")):
+              (unread if skipped.search(f) else read).extend(matching(open(f).read()))
+          found = read or unread
+      if not found: sys.exit("no line runs " + prog)
+      if mode == "sched":
+          have = {}
+          try:
+              for s, *_ in found:
+                  for d, t in fires(s).items(): have[d] = have.get(d, frozenset()) | t
+          except (ValueError, KeyError):
+              sys.exit("crond does not accept the time fields: " + s)
+          if have != fires(want): sys.exit("the time fields are: " + "; ".join(f[0] for f in found))
+          sys.exit()
+      tmp = "/run/lab-cron"
+      subprocess.run(["rm", "-rf", tmp]); os.mkdir(tmp)
+      with open(tmp + "/stub", "w") as f: f.write('#!/bin/sh\necho "$(id -un)|$*" >> %s/out\n' % tmp)
+      os.chmod(tmp + "/stub", 0o755)
+      for _, who, cmd, env in found:
+          try: pw = pwd.getpwnam(who)
+          except KeyError: sys.exit("the user field is '%s', and there is no such user" % who)
+          if who != user: sys.exit("the user field is '%s'" % who)
+          with open(tmp + "/out", "w"): pass
+          os.chmod(tmp + "/out", 0o666)
+          parts = re.split(r"(?<!\\)%", cmd)               # the first % ends the command
+          env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": "/bin/sh", **env, "HOME": env.get("HOME", pw.pw_dir), "LOGNAME": who, "USER": who}
+          try:
+              p = subprocess.run(["unshare", "-m", "sh", "-c", 'mount --bind "$1" "$2" && cd "$3" && shift 3 && exec "$@"', "sh", tmp + "/stub", prog, pw.pw_dir if os.path.isdir(pw.pw_dir) else "/",
+                                  "runuser", "-u", who, "--", env["SHELL"], "-c", parts[0].replace("\\%", "%")],
+                                 env=env, input="\n".join(parts[1:]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+              out = p.stdout
+          except (subprocess.TimeoutExpired, OSError) as e: out = str(e)
+          got = open(tmp + "/out").read().split("\n")[:-1]
+          if got != [who + "|" + wantargs]:
+              if len(got) == 1: sys.exit("'%s' passes these arguments: '%s'" % (cmd, got[0].split("|", 1)[1]))
+              sys.exit("run by crond, '%s' starts %s %s times. %s" % (cmd, prog, len(got) or "no", out.strip()[-200:]))
+      subprocess.run(["rm", "-rf", tmp])
+      EOF
   checks:
-    - name: olga has a job at 14:23 every day
+    - name: "@u1@ has a job that runs @when@"
       run: |
-        l=$(crontab -l -u olga 2>/dev/null | grep -v '^\s*#' | grep logger) || fail "olga's crontab: $(crontab -l -u olga 2>&1 | tail -2)"
-        set -f; set -- $l
-        [ "$1 $2 $3 $4 $5" = "23 14 * * *" ] || fail "schedule fields are: $1 $2 $3 $4 $5"
+        python3 /etc/lab-agent/cron-check.py sched '@cron@' '/usr/bin/logger @w1@ @w2@' @u1@ crontab 2>&1
+      why: |
+        The five fields are minute, hour, day of month, month and day of week, in that
+        order. A * in a field means "every", so a * in the minute field runs the job
+        sixty times an hour. crontab(5) has the ranges and the step notation, and
+        /etc/crontab shows the fields in a comment. Is it in the right user's table?
     - name: the job runs the logger command
       run: |
-        crontab -l -u olga 2>/dev/null | grep -v '^\s*#' | grep -Eq '/usr/bin/logger\s+["'"'"']?RHCSA practice' || fail "command: $(crontab -l -u olga | grep -v '^#' | tail -1)"
-    - name: victor is refused by crontab
+        python3 /etc/lab-agent/cron-check.py run '@cron@' '/usr/bin/logger @w1@ @w2@' @u1@ crontab 2>&1
+      why: |
+        In a user's crontab the command follows directly after the five time fields. A
+        sixth field with a user name belongs only in /etc/crontab and /etc/cron.d.
+    - name: crond is running and starts at boot
       run: |
-        runuser -u victor -- crontab -l 2>&1 | grep -qi 'not allowed' || fail "crontab -l as victor: $(runuser -u victor -- crontab -l 2>&1 | tail -1)"
-    - name: olga is still allowed
+        systemctl is-active -q crond || fail "crond is $(systemctl is-active crond): no job runs"
+        systemctl is-enabled -q crond || fail "crond is $(systemctl is-enabled crond): no job runs after the next boot"
+      why: |
+        A table is only a text. The service crond reads it and starts the jobs, so it has to
+        run now and after every boot: systemctl status crond. A job that ran leaves
+        a line in the log: journalctl -u crond.
+    - name: "@u2@ is refused by crontab"
       run: |
-        ! runuser -u olga -- crontab -l 2>&1 | grep -qi 'not allowed' || fail "olga is refused too"
+        runuser -u @u2@ -- crontab -l 2>&1 | grep -qi 'not allowed' || fail "crontab -l as @u2@: $(runuser -u @u2@ -- crontab -l 2>&1 | tail -1)"
+      why: |
+        Two files in /etc decide who may use crontab, one with the names that may and one
+        with the names that may not. crontab(1) says what each does and which one
+        counts when both exist. One name per line, nothing else on it.
+    - name: "{{if eq .access \"deny\"}}@u1@ and everyone else are still allowed{{else}}@u3@ and all others are refused, @u1@ is allowed{{end}}"
+      run: |
+        ! runuser -u @u1@ -- crontab -l 2>&1 | grep -qi 'not allowed' || fail "@u1@ is refused too"
+        useradd -M lab-probe 2>/dev/null
+        bad=""
+        for u in @u3@ lab-probe; do
+          if runuser -u $u -- crontab -l 2>&1 | grep -qi 'not allowed'; then r=refused; else r=allowed; fi
+          [ $r = {{if eq .access "deny"}}allowed{{else}}refused{{end}} ] || bad="$bad $u ($r)"
+        done
+        userdel lab-probe 2>/dev/null
+        [ -z "$bad" ] || fail "wrong for:$(echo "$bad" | sed 's/lab-probe/a newly created user/')"
+      why: |
+        A list of who may shuts out everyone who is not on it, including users created
+        later. A list of who may not lets everyone else in. Which of the two does
+        the task ask for? Test it with `su - USER -c 'crontab -l'` for more than one user.
   hints:
-    - "crontab -e -u olga edits her table. Five time fields, then the command: minute hour day-of-month month day-of-week."
-    - "/etc/cron.deny lists users who may not use crontab, one name per line."
+    - "crontab -e -u @u1@ edits that user's table. Five time fields, then the command: minute hour day-of-month month day-of-week."
+    - "/etc/cron.deny lists users who may not use crontab, /etc/cron.allow those who may, one name per line. If cron.allow exists, cron.deny is ignored."
   solve:
     node1: |
-      echo '23 14 * * * /usr/bin/logger "RHCSA practice"' | crontab -u olga -
-      echo victor >> /etc/cron.deny
+      echo '@cron@ /usr/bin/logger "@w1@ @w2@"' | crontab -u @u1@ -
+      {{if eq .access "deny"}}
+      echo @u2@ >> /etc/cron.deny
+      {{else}}
+      echo @u1@ > /etc/cron.allow
+      {{end}}
   explain: |
     The field order is in /etc/crontab as a comment, and in `man 5 crontab`,
     so you never have to remember it. */5 in the minute field means every 5
     minutes; 1-5 in the last field means Monday to Friday.
-    If /etc/cron.allow exists, only the users in it may use crontab and
-    cron.deny is ignored. System-wide jobs go in /etc/cron.d/ with an extra
-    user field after the time.
+    If /etc/cron.allow exists, only the users in it may use crontab (root
+    always may) and cron.deny is ignored. System-wide jobs go in /etc/cron.d/
+    with an extra user field after the time.
+  also:
+    - name: installed by the user, times written another way, other list where possible
+      do:
+        node1: |
+          printf 'MAILTO=""\n# practice\n%s /usr/bin/logger @w1@\\ @w2@ >/dev/null 2>&1\n' '{{if eq .cron "*/5 * * * *"}}0-59/5 * * * *{{else}}@cron@{{end}}' > /tmp/@w1@.tab
+          chmod 644 /tmp/@w1@.tab
+          runuser -u @u1@ -- crontab /tmp/@w1@.tab
+          {{if eq .access "deny"}}
+          printf '@u2@\n' > /etc/cron.deny
+          {{else}}
+          printf 'root\n@u1@\n' > /etc/cron.allow
+          {{end}}
+  mistakes:
+    - name: in root's crontab instead of the user's
+      do:
+        node1: |
+          echo '@cron@ /usr/bin/logger "@w1@ @w2@"' | crontab -
+          echo @u2@ >> /etc/cron.deny
+      fails: ["@u1@ has a job", the job runs the logger]
+    - name: the minute left as a star, and cron.allow used to keep one user out
+      when: access=deny
+      do:
+        node1: |
+          echo "* $(echo '@cron@' | cut -d' ' -f2-) /usr/bin/logger '@w1@ @w2@'" | crontab -u @u1@ -
+          echo @u1@ > /etc/cron.allow
+      fails: ["@u1@ has a job", everyone else are still allowed]
+    - name: names denied one by one instead of a list of who may
+      when: access=allow
+      do:
+        node1: |
+          echo '@cron@ /usr/bin/logger "@w1@ @w2@"' | crontab -u @u1@ -
+          printf '@u2@\n@u3@\n' >> /etc/cron.deny
+      fails: [all others are refused]
+    - name: the job is right, but crond is switched off
+      do:
+        node1: |
+          echo '@cron@ /usr/bin/logger "@w1@ @w2@"' | crontab -u @u1@ -
+          systemctl disable --now crond
+      fails: [crond is running]
+
+- id: dep-cron-system
+  domain: deploy
+  title: Schedule a job with a complicated time in cron
+  minutes: 6
+  uses: [cron-access]
+  vars:
+    where: [crond, crond, user]
+    w: {pool: word}
+    user: {pool: user}
+    h: {int: [2, 9]}
+    h0: {calc: "@h@ - 1"}
+    h2: {int: [13, 21]}
+    h2b: {calc: "@h2@ - 1"}
+    m: {int: [1, 59]}
+    step: [5, 10, 15, 20]
+    hstep: [2, 3, 4, 6]
+    d1: {int: [2, 13]}
+    d2: {int: [15, 28]}
+    hh: {calc: "100 + @h@"}
+    hh2: {calc: "100 + @h2@"}
+    mm: {calc: "100 + @m@"}
+    s:
+      rows:
+        - {when: "every @step@ minutes from {{slice .hh 1}}:00 until just before @h2@:00, Monday to Friday", cron: "*/@step@ @h@-@h2b@ * * 1-5"}
+        - {when: "at {{slice .hh 1}}:{{slice .mm 1}} and at @h2@:{{slice .mm 1}} on Mondays, Wednesdays and Fridays", cron: "@m@ @h@,@h2@ * * 1,3,5"}
+        - {when: "at {{slice .hh 1}}:{{slice .mm 1}} on days @d1@ and @d2@ of every month", cron: "@m@ @h@ @d1@,@d2@ * *"}
+        - {when: "every @hstep@ hours, the first at 00:{{slice .mm 1}}", cron: "@m@ */@hstep@ * * *"}
+        - {when: "every @step@ minutes on Saturdays and Sundays", cron: "*/@step@ * * * 6,0"}
+        - {when: "every @step@ minutes during the night, from 22:00 until just before 0@h@:00", cron: "*/@step@ 22,23,0-@h0@ * * *"}
+        - {when: "at @h2@:{{slice .mm 1}} on the first day of January, April, July and October", cron: "@m@ @h2@ 1 1,4,7,10 *"}
+        - {when: "at {{slice .hh 1}}:{{slice .mm 1}} from Tuesday to Saturday, from June to September", cron: "@m@ @h@ * 6-9 2-6"}
+  text: |
+    On node1, the program /usr/local/bin/@w@-job has to run as the user @user@
+    @when@.
+
+    {{if eq .where "crond" -}}
+    Schedule it with cron, system-wide: in a file of its own in /etc/cron.d,
+    not in anybody's personal crontab.
+    {{- else -}}
+    Schedule it with cron, in @user@'s own crontab.
+    {{- end}}
+  setup:
+    node1: |
+      id @user@ >/dev/null 2>&1 || useradd @user@
+      printf '#!/bin/bash\necho "$(date) $(id -un)" >> /var/tmp/@w@-job.$(id -un).log\n' > /usr/local/bin/@w@-job
+      chmod 755 /usr/local/bin/@w@-job
+      crontab -r -u @user@ 2>/dev/null || true
+      mkdir -p /etc/lab-agent
+      cat > /etc/lab-agent/cron-check.py <<'EOF'
+      # cron-check.py sched|run WANTED COMMAND USER crontab|cron.d
+      # sched compares when the matching lines fire, not how they are written.
+      # run runs their commands as crond would, with a stand-in for the program,
+      # and looks at who ran it and with which arguments.
+      import datetime, glob, os, pwd, re, subprocess, sys
+      mode, want, command, user, where = sys.argv[1:6]
+      prog, _, wantargs = command.partition(" ")
+      name = os.path.basename(prog)
+      MON = dict(zip("jan feb mar apr may jun jul aug sep oct nov dec".split(), range(1, 13)))
+      DAY = dict(zip("sun mon tue wed thu fri sat".split(), range(7)))
+      AT = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@weekly": "0 0 * * 0",
+            "@monthly": "0 0 1 * *", "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *"}
+      def field(f, lo, hi, names={}):
+          num = lambda s: names[s.lower()] if s.lower() in names else int(s)
+          out = set()
+          for part in f.split(","):
+              rng, _, step = part.partition("/")
+              if rng == "*": a, b = lo, hi
+              elif "-" in rng: a, b = map(num, rng.split("-"))
+              else: a = num(rng); b = hi if step else a
+              if a < lo or b > hi: raise ValueError(part)   # a > b, as in 22-5, is no error: it never matches
+              out |= set(range(a, b + 1, int(step or 1)))
+          return out
+      def fires(sched):
+          mi, ho, dom, mon, dow = sched.split()
+          t = frozenset(h * 60 + m for h in field(ho, 0, 23) for m in field(mi, 0, 59))
+          D, M, W = field(dom, 1, 31), field(mon, 1, 12, MON), {d % 7 for d in field(dow, 0, 7, DAY)}
+          days, d = {}, datetime.date(2028, 1, 1)
+          while d.year == 2028:
+              a, b = d.day in D, d.isoweekday() % 7 in W
+              if d.month in M and ((a and b) if "*" in (dom[0], dow[0]) else (a or b)): days[d] = t
+              d += datetime.timedelta(1)
+          return days
+      def matching(text):
+          env, found = {}, []
+          for line in text.split("\n"):
+              line = line.strip()
+              if not line or line[0] == "#": continue
+              v = re.match(r"([\w\"']+)\s*=\s*(.*)", line)
+              if v: env[v[1].strip("\"'")] = v[2].strip().strip("\"'"); continue
+              n = 1 if line[0] == "@" else 5
+              p = line.split(None, n + (where == "cron.d"))
+              if len(p) <= n or not re.search(r"(^|[\s/])" + re.escape(name) + r"\b", " ".join(p[n:])): continue
+              sched = AT.get(p[0].lower(), p[0]) if n == 1 else " ".join(p[:5])
+              found.append((sched, p[n] if where == "cron.d" else user, p[-1] if len(p) > n + (where == "cron.d") else "", dict(env)))
+          return found
+      if where == "crontab":
+          p = subprocess.run(["crontab", "-l", "-u", user], capture_output=True, text=True)
+          if p.returncode: sys.exit(p.stderr.strip())
+          found = matching(p.stdout)
+      else:
+          skipped = re.compile(r"(~|\.rpm(save|orig|new))$")   # crond does not read files with these names
+          read, unread = [], []
+          for f in sorted(glob.glob("/etc/cron.d/*")):
+              (unread if skipped.search(f) else read).extend(matching(open(f).read()))
+          found = read or unread
+      if not found: sys.exit("no line runs " + prog)
+      if mode == "sched":
+          have = {}
+          try:
+              for s, *_ in found:
+                  for d, t in fires(s).items(): have[d] = have.get(d, frozenset()) | t
+          except (ValueError, KeyError):
+              sys.exit("crond does not accept the time fields: " + s)
+          if have != fires(want): sys.exit("the time fields are: " + "; ".join(f[0] for f in found))
+          sys.exit()
+      tmp = "/run/lab-cron"
+      subprocess.run(["rm", "-rf", tmp]); os.mkdir(tmp)
+      with open(tmp + "/stub", "w") as f: f.write('#!/bin/sh\necho "$(id -un)|$*" >> %s/out\n' % tmp)
+      os.chmod(tmp + "/stub", 0o755)
+      for _, who, cmd, env in found:
+          try: pw = pwd.getpwnam(who)
+          except KeyError: sys.exit("the user field is '%s', and there is no such user" % who)
+          if who != user: sys.exit("the user field is '%s'" % who)
+          with open(tmp + "/out", "w"): pass
+          os.chmod(tmp + "/out", 0o666)
+          parts = re.split(r"(?<!\\)%", cmd)               # the first % ends the command
+          env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": "/bin/sh", **env, "HOME": env.get("HOME", pw.pw_dir), "LOGNAME": who, "USER": who}
+          try:
+              p = subprocess.run(["unshare", "-m", "sh", "-c", 'mount --bind "$1" "$2" && cd "$3" && shift 3 && exec "$@"', "sh", tmp + "/stub", prog, pw.pw_dir if os.path.isdir(pw.pw_dir) else "/",
+                                  "runuser", "-u", who, "--", env["SHELL"], "-c", parts[0].replace("\\%", "%")],
+                                 env=env, input="\n".join(parts[1:]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+              out = p.stdout
+          except (subprocess.TimeoutExpired, OSError) as e: out = str(e)
+          got = open(tmp + "/out").read().split("\n")[:-1]
+          if got != [who + "|" + wantargs]:
+              if len(got) == 1: sys.exit("'%s' passes these arguments: '%s'" % (cmd, got[0].split("|", 1)[1]))
+              sys.exit("run by crond, '%s' starts %s %s times. %s" % (cmd, prog, len(got) or "no", out.strip()[-200:]))
+      subprocess.run(["rm", "-rf", tmp])
+      EOF
+  checks:
+    - name: the job is in {{if eq .where "crond"}}a file in /etc/cron.d{{else}}@user@'s crontab{{end}}
+      run: |
+        {{if eq .where "crond"}}
+        f=$(grep -lE '^[^#]*/?@w@-job' /etc/cron.d/* 2>/dev/null) || fail "no file in /etc/cron.d runs @w@-job"
+        for u in root @user@; do ! crontab -l -u $u 2>/dev/null | grep -v '^\s*#' | grep -q @w@-job || fail "it is in $u's personal crontab"; done
+        {{else}}
+        crontab -l -u @user@ 2>/dev/null | grep -v '^\s*#' | grep -q @w@-job || fail "crontab -l -u @user@: $(crontab -l -u @user@ 2>&1 | tail -2)"
+        ! grep -hv '^\s*#' /etc/crontab /etc/cron.d/* | grep -q @w@-job || fail "it is in a system-wide table too: it would run twice"
+        {{end}}
+      why: |
+        crond reads two kinds of tables: each user's own, edited with the crontab command
+        and kept in /var/spool/cron, and the system-wide ones, plain files in
+        /etc/cron.d that root writes with an editor. cron(8) lists the places.
+    - name: "it runs @when@"
+      run: |
+        python3 /etc/lab-agent/cron-check.py sched '@cron@' /usr/local/bin/@w@-job @user@ {{if eq .where "crond"}}cron.d{{else}}crontab{{end}} 2>&1
+      why: |
+        Build it field by field: minute, hour, day of month, month, day of week. A list
+        has commas, a range a hyphen, a step a slash after a range or *. A range cannot
+        run past the end of its field (22-5 never matches), and an hour range includes its
+        last hour completely. crontab(5) has examples.
+    - name: it runs the program as @user@
+      run: |
+        python3 /etc/lab-agent/cron-check.py run '@cron@' /usr/local/bin/@w@-job @user@ {{if eq .where "crond"}}cron.d{{else}}crontab{{end}} 2>&1
+      why: |
+        A system-wide table has one field more than a personal one: the user, between the
+        times and the command. In a personal crontab the user is its owner. Copy
+        the shape from the comment in /etc/crontab. cron starts commands with a short
+        PATH (/usr/bin:/bin:/usr/sbin:/sbin), so give the full path.
+    - name: crond accepts the file
+      when: where=crond
+      run: |
+        f=$(grep -lE '^[^#]*/?@w@-job' /etc/cron.d/* 2>/dev/null) || fail "no file in /etc/cron.d runs @w@-job"
+        all=$f
+        f=$(echo "$all" | grep -Ev '(~|\.rpm(save|orig|new))$') || fail "crond does not read a file with this name: $all"
+        for x in $f; do
+          [ "$(stat -c %U $x)" = root ] || fail "$x belongs to $(stat -c %U $x), crond ignores it"
+          (( (0$(stat -c %a $x) & 07533) == 0400 )) || fail "$x has mode $(stat -c %a $x), crond ignores it"
+          [ -z "$(tail -c 1 $x)" ] || fail "$x has no newline at the end of its last line, crond ignores that line"
+          matchpathcon -V $x >/dev/null || fail "$x: $(matchpathcon -V $x)"
+        done
+      why: |
+        crond only trusts a table in /etc/cron.d that belongs to root, that nobody else
+        may write and that is not executable. It says in the log what it does not
+        like: journalctl -u crond. Names that look like leftovers (ending in ~, .rpmsave,
+        .rpmnew, .rpmorig) are skipped without a word.
+    - name: crond is running and starts at boot
+      run: |
+        systemctl is-active -q crond || fail "crond is $(systemctl is-active crond): no job runs"
+        systemctl is-enabled -q crond || fail "crond is $(systemctl is-enabled crond): no job runs after the next boot"
+      why: |
+        A table is only a text. The service crond reads it and starts the jobs, so it has to
+        run now and after every boot: systemctl status crond. A job that ran leaves
+        a line in the log: journalctl -u crond.
+  hints:
+    - "man 5 crontab explains the five time fields: 1,15 is a list, 8-17 a range, */10 every tenth value. Days of the week: 0 or 7 is Sunday, 1 Monday."
+    - "{{if eq .where \"crond\"}}Create any file in /etc/cron.d with one line: five time fields, the user, the command.{{else}}crontab -e -u @user@ edits that user's table: five time fields, then the command.{{end}}"
+    - "The time fields are: @cron@"
+  solve:
+    node1: |
+      {{if eq .where "crond"}}
+      echo '@cron@ @user@ /usr/local/bin/@w@-job' > /etc/cron.d/@w@
+      {{else}}
+      echo '@cron@ /usr/local/bin/@w@-job' | crontab -u @user@ -
+      {{end}}
+  explain: |
+    The fields: minute, hour, day of month, month, day of week. Here:
+      @cron@
+    A range of hours includes the last hour completely: 8-16 runs from 08:00
+    until 16:59. A night that passes midnight needs a list: 22,23,0-5.
+    When both the day of month and the day of week are restricted, the job runs
+    when either of them matches.
+    Personal tables (crontab -e) have no user field. /etc/crontab and the files
+    in /etc/cron.d do. crond notices changes by itself, no restart needed.
+    A % in the command means a new line to cron: write \% (date +\%F).
+  also:
+    - name: names of days and months, other notation, settings on top
+      do:
+        node1: |
+          s=$(python3 - '@cron@' <<'PY'
+          import sys
+          f = sys.argv[1].split()
+          f[0] = f[0].replace("*/", "0-59/")
+          f[1] = f[1].replace("22,23,0-", "0-").replace("*/", "0-23/") + (",22-23" if "22,23" in f[1] else "")
+          f[3] = f[3].replace("6-9", "jun-sep").replace("1,4,7,10", "*/3")
+          f[4] = {"1-5": "mon-fri", "1,3,5": "Mon,Wed,Fri", "6,0": "6-7", "2-6": "tue-sat"}.get(f[4], f[4])
+          print(" ".join(f))
+          PY
+          )
+          {{if eq .where "crond"}}
+          printf 'SHELL=/bin/bash\nMAILTO=root\n\n%s  @user@  /usr/local/bin/@w@-job > /dev/null 2>&1\n' "$s" > /etc/cron.d/practice-@w@
+          chmod 600 /etc/cron.d/practice-@w@
+          {{else}}
+          printf 'MAILTO=root\n\n%s   /usr/local/bin/@w@-job\n' "$s" | runuser -u @user@ -- crontab -
+          {{end}}
+    - name: changes the directory first
+      do:
+        node1: |
+          {{if eq .where "crond"}}
+          echo '@cron@ @user@ cd /tmp && /usr/local/bin/@w@-job' > /etc/cron.d/@w@.cron
+          echo 'old' > /etc/cron.d/@w@.rpmsave
+          {{else}}
+          echo '@cron@ cd /tmp && /usr/local/bin/@w@-job' | crontab -u @user@ -
+          {{end}}
+  mistakes:
+    - name: no user field, and the file made executable like a script
+      when: where=crond
+      do:
+        node1: |
+          echo '@cron@ /usr/local/bin/@w@-job' > /etc/cron.d/@w@
+          chmod 755 /etc/cron.d/@w@
+      fails: [as @user@, crond accepts the file]
+    - name: a user field in a personal crontab
+      when: where=user
+      do:
+        node1: |
+          echo '@cron@ @user@ /usr/local/bin/@w@-job' | crontab -u @user@ -
+      fails: [as @user@]
+    - name: the minute left as a star
+      do:
+        node1: |
+          f=$(echo '@cron@' | cut -d' ' -f2-)
+          {{if eq .where "crond"}}
+          echo "* $f @user@ /usr/local/bin/@w@-job" > /etc/cron.d/@w@
+          {{else}}
+          echo "* $f /usr/local/bin/@w@-job" | crontab -u @user@ -
+          {{end}}
+      fails: [it runs @when@]
+    - name: the job is right, but crond is switched off
+      do:
+        node1: |
+          {{if eq .where "crond"}}
+          echo '@cron@ @user@ /usr/local/bin/@w@-job' > /etc/cron.d/@w@
+          {{else}}
+          echo '@cron@ /usr/local/bin/@w@-job' | crontab -u @user@ -
+          {{end}}
+          systemctl disable --now crond
+      fails: [crond is running]
+    - name: a file name that crond skips
+      when: where=crond
+      do:
+        node1: |
+          echo '@cron@ @user@ /usr/local/bin/@w@-job' > /etc/cron.d/@w@.rpmsave
+      fails: [crond accepts the file]
+    - name: a program outside cron's PATH without its directory
+      do:
+        node1: |
+          {{if eq .where "crond"}}
+          echo '@cron@ @user@ @w@-job' > /etc/cron.d/@w@
+          {{else}}
+          echo '@cron@ @w@-job' | crontab -u @user@ -
+          {{end}}
+      fails: [it runs the program as]
 
 - id: dep-at
   domain: deploy
@@ -52,137 +537,1163 @@
   minutes: 3
   reboot: false
   exam: false
+  vars:
+    w: {pool: word}
+    who: [root, user]
+    user: {pool: user}
+    owner: {text: "{{if eq .who \"root\"}}root{{else}}@user@{{end}}"}
+    hour: {int: [6, 22]}
+    min: {int: [0, 55, 5]}
+    mm: {calc: "100 + @min@"}
+    hh: {calc: "100 + @hour@"}
+    inh: {int: [2, 9]}
+    inm: {int: [90, 400, 10]}
+    ind: {int: [2, 9]}
+    s:
+      rows:
+        - {when: "@inh@ hours from now", spec: "now + @inh@ hours", date: "now + @inh@ hours", slack: "900"}
+        - {when: "@inm@ minutes from now", spec: "now + @inm@ minutes", date: "now + @inm@ minutes", slack: "900"}
+        - {when: "tomorrow at {{slice .hh 1}}:{{slice .mm 1}}", spec: "{{slice .hh 1}}:{{slice .mm 1}} tomorrow", date: "tomorrow {{slice .hh 1}}:{{slice .mm 1}}", slack: "0"}
+        - {when: "@ind@ days from today at {{slice .hh 1}}:{{slice .mm 1}}", spec: "{{slice .hh 1}}:{{slice .mm 1}} + @ind@ days", date: "{{slice .hh 1}}:{{slice .mm 1}} @ind@ days", slack: "0"}
   text: |
-    On node1, as root, schedule a job with `at` that runs this command once,
-    two hours from now:
+    On node1, as {{if eq .who "root"}}root{{else}}the user @user@{{end}}, schedule a job with `at` that runs this command
+    once, @when@:
 
-        /usr/bin/touch /root/at-was-here
+        /usr/bin/touch /var/tmp/@w@-was-here
   setup:
     node1: |
       systemctl unmask atd >/dev/null 2>&1; systemctl enable --now atd >/dev/null 2>&1
+      id @owner@ >/dev/null 2>&1 || useradd @owner@
       for j in $(atq | awk '{print $1}'); do atrm $j; done
-      rm -f /root/at-was-here
+      rm -f /var/tmp/@w@-was-here
+      date -d '@date@' +%s > /etc/lab-agent/@w@.due
   checks:
-    - name: root has a pending at job that runs the command
+    - name: "@owner@ has a pending at job that runs the command"
       run: |
-        found=0
-        for j in $(atq | awk '{print $1}'); do
-          at -c $j | grep -q '^/usr/bin/touch /root/at-was-here' && found=1
+        [ -n "$(atq)" ] || fail "atq: no jobs are waiting"
+        for j in $(atq | awk '$NF=="@owner@"{print $1}'); do
+          at -c $j | tail -n +2 | grep -Eq '^([^#]*[;&|[:space:]])?((/usr)?/bin/)?touch\s+/var/tmp/@w@-was-here\s*($|[;&])' && exit 0
         done
-        [ $found = 1 ] || fail "atq: $(atq | tr '\n' ';') (no job contains the command)"
-    - name: it is due within the next three hours, not right away
+        fail "no job of @owner@ contains the command. atq: $(atq | tr '\n' ';')"
+      why: |
+        `atq`, run by root, lists the jobs of all users: number, time, queue and owner.
+        `at -c NUMBER` prints what a job will run; the command is at the very end. A job
+        belongs to the user who typed at.
+    - name: it is due @when@
       run: |
-        ok=0
-        for j in $(atq | awk '{print $1}'); do
-          at -c $j | grep -q '^/usr/bin/touch /root/at-was-here' || continue
-          when=$(date -d "$(atq | awk -v j=$j '$1==j{print $2,$3,$4,$5,$6}')" +%s)
-          d=$(( when - $(date +%s) ))
-          (( d > 3600 && d < 10800 )) && ok=1
+        jobs=$(for j in $(atq | awk '{print $1}'); do at -c $j | tail -n +2 | grep -q '/var/tmp/@w@-was-here' && echo $j; done)
+        [ "$(echo "$jobs" | wc -w)" -le 1 ] || fail "$(echo "$jobs" | wc -w) jobs would run the command, not one: $(atq | tr '\n' ';')"
+        for j in $jobs; do
+          due=$(date -d "$(atq | awk -v j=$j '$1==j{print $2,$3,$4,$5,$6}')" +%s)
+          {{if eq .slack "0"}}
+          # The day may have changed since the task was started.
+          for want in $(cat /etc/lab-agent/@w@.due) $(date -d '@date@' +%s); do (( due == want )) && exit 0; done
+          {{else}}
+          # Scheduled at some moment between the start of the task and now.
+          first=$(cat /etc/lab-agent/@w@.due); last=$(date -d '@date@' +%s)
+          (( due >= first - 60 && due <= last + 60 )) && exit 0
+          {{end}}
         done
-        [ $ok = 1 ] || fail "the job is not scheduled about two hours ahead: $(atq | tr '\n' ';')"
+        fail "atq: $(atq | tr '\n' ';' | grep . || echo 'no jobs')"
+      why: |
+        at understands a clock time, a date, and an offset with a plus sign; it prints the
+        time it understood when you create the job. The EXAMPLES in at(1) have all of
+        these forms. A job that is wrong stays in the queue until you remove it; making a
+        new one does not replace it.
+    - name: atd is running
+      run: |
+        systemctl is-active -q atd || fail "atd is $(systemctl is-active atd): no job runs"
+      why: |
+        at only puts the job in a queue. The service atd starts it when its time has come;
+        `systemctl status atd` shows whether it is there to do that.
     - name: the command has not been run by hand
       run: |
-        [ ! -e /root/at-was-here ] || fail "/root/at-was-here already exists"
+        [ ! -e /var/tmp/@w@-was-here ] || fail "/var/tmp/@w@-was-here already exists"
+      why: |
+        at reads the commands from its input and runs them later. If the file is there
+        now, the command ran directly in your shell, or the job was due at once.
   hints:
     - "at TIME reads the commands from standard input; end with Ctrl-d. Or pipe: echo 'command' | at TIME."
-    - "Time formats: `now + 2 hours`, `17:30`, `teatime tomorrow`. atq lists jobs, at -c N shows one, atrm N removes it."
+    - "Time formats: `now + 2 hours`, `17:30 tomorrow`, `17:30 + 3 days`. atq lists jobs, at -c N shows one, atrm N removes it."
   solve:
     node1: |
-      echo '/usr/bin/touch /root/at-was-here' | at now + 2 hours
+      {{if eq .who "root"}}
+      echo '/usr/bin/touch /var/tmp/@w@-was-here' | at @spec@
+      {{else}}
+      su - @user@ -c "echo '/usr/bin/touch /var/tmp/@w@-was-here' | at @spec@"
+      {{end}}
   explain: |
     at needs the atd service running. Jobs survive a reboot (they are files
     in /var/spool/at). /etc/at.allow and /etc/at.deny control who may use it,
     the same way as cron.allow and cron.deny.
+    An offset counts from the time given: "17:30 + 3 days", "now + 90 minutes".
+  also:
+    - name: from a file, with an absolute date
+      do:
+        node1: |
+          echo 'touch /var/tmp/@w@-was-here' > /tmp/@w@.job; chmod 644 /tmp/@w@.job
+          t=$(date -d '@date@' +%Y%m%d%H%M)
+          {{if eq .who "root"}}at -f /tmp/@w@.job -t $t{{else}}runuser -u @user@ -- at -f /tmp/@w@.job -t $t{{end}}
+  mistakes:
+    - name: created as the wrong user, at the wrong time
+      when: who=user
+      do:
+        node1: |
+          echo '/usr/bin/touch /var/tmp/@w@-was-here' | at now + 1 minute
+      fails: ["@owner@ has a pending at job", it is due]
+    - name: the command run at once instead of handed to at
+      do:
+        node1: |
+          /usr/bin/touch /var/tmp/@w@-was-here | at @spec@
+      fails: ["@owner@ has a pending at job", has not been run by hand]
+    - name: a first try on a wrong day left in the queue
+      do:
+        node1: |
+          echo '/usr/bin/touch /var/tmp/@w@-was-here' > /tmp/@w@.job; chmod 644 /tmp/@w@.job
+          runuser -u @owner@ -- at -f /tmp/@w@.job now + 12 days
+          runuser -u @owner@ -- at -f /tmp/@w@.job @spec@
+      fails: [it is due]
+    - name: atd switched off
+      do:
+        node1: |
+          echo '/usr/bin/touch /var/tmp/@w@-was-here' > /tmp/@w@.job; chmod 644 /tmp/@w@.job
+          runuser -u @owner@ -- at -f /tmp/@w@.job @spec@
+          systemctl disable --now atd
+      fails: [atd is running]
+
+- id: dep-at-access
+  domain: deploy
+  title: Restrict at and schedule a job as a user
+  minutes: 5
+  uses: [cron-access, timezone]
+  vars:
+    u1: {pool: user}
+    u2: {pool: user}
+    u3: {pool: user}
+    w: {pool: word}
+    access: [deny, allow]
+    hour: {int: [6, 22]}
+    min: {int: [0, 55, 5]}
+    ind: {int: [2, 6]}
+    hh: {calc: "100 + @hour@"}
+    mm: {calc: "100 + @min@"}
+    t: {text: "{{slice .hh 1}}:{{slice .mm 1}}"}
+  text: |
+    On node1 the users @u1@, @u2@ and @u3@ exist.
+
+    {{if eq .access "allow" -}}
+    1. Apart from root, @u1@ must be the only user who may use the `at`
+       command. That also holds for users who are created later.
+    {{- else -}}
+    1. @u2@ must not be allowed to use the `at` command. Everyone else may
+       use it, users who are created later too.
+    {{- end}}
+    2. As @u1@, schedule this command to run once, @ind@ days from today at
+       @t@:
+           /usr/local/bin/@w@-report
+  setup:
+    node1: |
+      for u in @u1@ @u2@ @u3@; do id $u >/dev/null 2>&1 || useradd $u; done
+      printf '#!/bin/bash\ndate > ~/@w@-report.txt\n' > /usr/local/bin/@w@-report
+      chmod 755 /usr/local/bin/@w@-report
+      systemctl unmask atd >/dev/null 2>&1; systemctl enable --now atd >/dev/null 2>&1
+      {{if eq .access "allow"}}
+      rm -f /etc/at.allow; : > /etc/at.deny
+      {{else}}
+      echo @u2@ > /etc/at.allow; : > /etc/at.deny
+      {{end}}
+      date -d '@t@ @ind@ days' +%s > /etc/lab-agent/@w@.due
+  checks:
+    - name: "@u1@ and root may use at"
+      run: |
+        for u in root @u1@; do
+          ! runuser -u $u -- at -l 2>&1 | grep -qi 'permission' || fail "$u: $(runuser -u $u -- at -l 2>&1 | tail -1)"
+        done
+      why: |
+        If a file with the names of those who may exists, only it counts, and everyone
+        who is not in it is refused (except root). at.allow(5) gives the exact rule for
+        every combination of the two files. Test as the user: su - @u1@ -c atq.
+    - name: "@u2@ may not use at"
+      run: |
+        runuser -u @u2@ -- at -l 2>&1 | grep -qi 'permission' || fail "@u2@ may use at"
+      why: |
+        The same idea as for cron, with files of its own: what is set in /etc/cron.allow
+        and /etc/cron.deny has no meaning for at. See at.allow(5).
+    - name: "{{if eq .access \"allow\"}}all other users are refused{{else}}all other users may use at{{end}}"
+      run: |
+        useradd -M lab-probe 2>/dev/null
+        bad=""
+        for u in @u3@ lab-probe; do
+          if runuser -u $u -- at -l 2>&1 | grep -qi 'permission'; then r=deny; else r=allow; fi
+          [ $r = {{if eq .access "allow"}}deny{{else}}allow{{end}} ] || bad="$bad $u"
+        done
+        userdel lab-probe 2>/dev/null
+        [ -z "$bad" ] || fail "wrong for:$(echo "$bad" | sed 's/lab-probe/a newly created user/')"
+      why: |
+        Think of a user who is created next week. One file names those who may and shuts
+        everyone else out; the other names those who may not and lets everyone else in.
+        If both exist, only one of them is read: at.allow(5).
+    - name: "@u1@ has a job that runs @w@-report"
+      run: |
+        for j in $(atq | awk '$NF=="@u1@"{print $1}'); do
+          at -c $j | tail -n +2 | grep -Eq '^([^#]*[;&|[:space:]])?(/usr/local/bin/)?@w@-report\s*($|[;&])' && exit 0
+        done
+        fail "no job of @u1@ contains the command. atq: $(atq | tr '\n' ';' | grep . || echo 'no jobs')"
+      why: |
+        A job belongs to the user who typed at, and runs as that user. `atq` as root shows
+        the owner in the last column; `at -c NUMBER` shows the commands at the end.
+    - name: it is due in @ind@ days at @t@
+      run: |
+        jobs=$(for j in $(atq | awk '{print $1}'); do at -c $j | tail -n +2 | grep -q '@w@-report' && echo $j; done)
+        [ "$(echo "$jobs" | wc -w)" -le 1 ] || fail "$(echo "$jobs" | wc -w) jobs would run the command, not one: $(atq | tr '\n' ';')"
+        for j in $jobs; do
+          due=$(date -d "$(atq | awk -v j=$j '$1==j{print $2,$3,$4,$5,$6}')" +%s)
+          for want in $(cat /etc/lab-agent/@w@.due) $(date -d '@t@ @ind@ days' +%s); do (( due == want )) && exit 0; done
+        done
+        fail "atq: $(atq | tr '\n' ';' | grep . || echo 'no jobs')"
+      why: |
+        at repeats the time it understood when the job is created. A clock time can be
+        followed by a date or by an offset in days: see the EXAMPLES in at(1).
+    - name: atd is running and starts at boot
+      run: |
+        systemctl is-active -q atd || fail "atd is $(systemctl is-active atd): no job runs"
+        systemctl is-enabled -q atd || fail "atd is $(systemctl is-enabled atd): no job runs after the next boot"
+      why: |
+        at only puts the job in a queue. The service atd starts it when its time has come;
+        `systemctl status atd` shows whether it is there to do that.
+  hints:
+    - "/etc/at.allow and /etc/at.deny, one user name per line. If at.allow exists, only the users in it may use at and at.deny is ignored."
+    - "su - @u1@, then: at @t@ + @ind@ days. Type the command, then Ctrl-d. atq shows the result."
+  solve:
+    node1: |
+      {{if eq .access "allow"}}
+      echo @u1@ > /etc/at.allow
+      {{else}}
+      rm -f /etc/at.allow
+      echo @u2@ >> /etc/at.deny
+      {{end}}
+      su - @u1@ -c "echo /usr/local/bin/@w@-report | at @t@ + @ind@ days"
+  explain: |
+    The rule: if /etc/at.allow exists, only the users in it may use at. If it
+    does not, everyone may who is not in /etc/at.deny. If neither exists, only
+    root may. root is never refused. crontab works the same way with
+    /etc/cron.allow and /etc/cron.deny.
+    {{- if eq .access "deny"}}
+    Here an at.allow was already there, so nothing written to at.deny had any
+    effect until it was removed.
+    {{- end}}
+    Test with the user itself: su - USER -c atq.
+  also:
+    - name: with an absolute time
+      do:
+        node1: |
+          {{if eq .access "allow"}}
+          rm -f /etc/at.deny; printf 'root\n@u1@\n' > /etc/at.allow
+          {{else}}
+          mv /etc/at.allow /etc/at.deny
+          {{end}}
+          echo '@w@-report' | runuser -u @u1@ -- at -t "$(date -d '@t@ @ind@ days' +%Y%m%d%H%M)"
+  mistakes:
+    - name: at.deny edited although at.allow exists
+      when: access=deny
+      do:
+        node1: |
+          echo @u2@ > /etc/at.deny
+          echo /usr/local/bin/@w@-report | runuser -u @u1@ -- at @t@ + @ind@ days
+      fails: ["@u1@ and root may use at", "@u2@ may not use at", all other users may, "@u1@ has a job"]
+    - name: the others denied by name, and the job created as root
+      when: access=allow
+      do:
+        node1: |
+          printf '@u2@\n@u3@\n' > /etc/at.deny
+          echo /usr/local/bin/@w@-report | at @t@ + @ind@ days
+      fails: [all other users are refused, "@u1@ has a job"]
+    - name: a wrong first try left in the queue, and atd switched off
+      do:
+        node1: |
+          {{if eq .access "allow"}}echo @u1@ > /etc/at.allow{{else}}rm -f /etc/at.allow; echo @u2@ > /etc/at.deny{{end}}
+          echo /usr/local/bin/@w@-report | runuser -u @u1@ -- at now + 12 days
+          echo /usr/local/bin/@w@-report | runuser -u @u1@ -- at @t@ + @ind@ days
+          systemctl disable --now atd
+      fails: [it is due, atd is running]
 
 - id: dep-timer
   domain: deploy
   title: Create a systemd timer
   minutes: 10
+  vars:
+    dir: {pool: dir}
+    w: {pool: word}
+    age: {int: [30, 240, 15]}
+    h: {int: [0, 23]}
+    m: {int: [1, 59]}
+    hh: {calc: "100 + @h@"}
+    mm: {calc: "100 + @m@"}
+    s:
+      rows:
+        - {when: "at minutes 0, 15, 30 and 45 of every hour", cal: "*:0/15", other: "*-*-* *:00,15,30,45:00", bad: "*:15"}
+        - {when: "every 10 minutes, starting on the hour", cal: "*:0/10", other: "*:00,10,20,30,40,50", bad: "*:10"}
+        - {when: "at {{slice .mm 1}} minutes past every hour", cal: "*:{{slice .mm 1}}", other: "*-*-* *:{{slice .mm 1}}:00", bad: "*:0/@m@"}
+        - {when: "every day at {{slice .hh 1}}:{{slice .mm 1}}", cal: "{{slice .hh 1}}:{{slice .mm 1}}", other: "*-*-* {{slice .hh 1}}:{{slice .mm 1}}:00", bad: "daily"}
+        - {when: "at {{slice .hh 1}}:{{slice .mm 1}} from Monday to Friday", cal: "Mon..Fri {{slice .hh 1}}:{{slice .mm 1}}", other: "Mon,Tue,Wed,Thu,Fri *-*-* {{slice .hh 1}}:{{slice .mm 1}}", bad: "{{slice .hh 1}}:{{slice .mm 1}}"}
+        - {when: "every Sunday at {{slice .hh 1}}:{{slice .mm 1}}", cal: "Sun {{slice .hh 1}}:{{slice .mm 1}}", other: "Sunday *-*-* {{slice .hh 1}}:{{slice .mm 1}}:00", bad: "weekly"}
+        - {when: "at {{slice .hh 1}}:{{slice .mm 1}} on the first day of every month", cal: "*-*-01 {{slice .hh 1}}:{{slice .mm 1}}", other: "*-1/1-1 {{slice .hh 1}}:{{slice .mm 1}}:00", bad: "monthly"}
   text: |
-    On node1, old files in /var/tmp/scratch should be cleaned up regularly.
+    On node1, old files in /var/tmp/@dir@ should be cleaned up regularly.
 
-    1. Create cleanup-scratch.service. When started, it runs
-           /usr/bin/find /var/tmp/scratch -type f -mmin +60 -delete
-    2. Create cleanup-scratch.timer that starts the service at minutes 0, 15,
-       30 and 45 of every hour.
-    3. The timer is active now and after a reboot.
+    1. Create @w@.service. When started, it runs
+           /usr/bin/find /var/tmp/@dir@ -type f -mmin +@age@ -delete
+    2. Create @w@.timer that starts the service @when@.
+    3. The timer is active now and after a reboot. The service is started by
+       the timer only, not at boot.
   setup:
     node1: |
-      mkdir -p /var/tmp/scratch
-      rm -f /etc/systemd/system/cleanup-scratch.*
+      mkdir -p /var/tmp/@dir@
+      rm -f /etc/systemd/system/@w@.service /etc/systemd/system/@w@.timer
       systemctl daemon-reload
   checks:
-    - name: cleanup-scratch.timer is enabled and active
+    - name: "@w@.timer is enabled and active"
       run: |
-        systemctl is-enabled -q cleanup-scratch.timer 2>/dev/null || fail "timer is $(systemctl is-enabled cleanup-scratch.timer 2>&1)"
-        systemctl is-active -q cleanup-scratch.timer || fail "timer is $(systemctl is-active cleanup-scratch.timer)"
-    - name: it fires on every quarter of an hour
+        systemctl is-enabled -q @w@.timer 2>/dev/null || fail "timer is $(systemctl is-enabled @w@.timer 2>&1)"
+        systemctl is-active -q @w@.timer || fail "timer is $(systemctl is-active @w@.timer)"
+      why: |
+        A timer is a unit like a service: it has to be started, and enabled for the boot.
+        enable needs an [Install] section in the timer; other timers show which target
+        belongs there (systemctl cat logrotate.timer). `systemctl list-timers --all`
+        shows whether yours is waiting.
+    - name: "it fires @when@"
       run: |
-        next=$(systemctl show -P NextElapseUSecRealtime cleanup-scratch.timer)
-        [ -n "$next" ] || fail "the timer has no next run time (no OnCalendar=?)"
-        t=$(date -d "$next" +%s); now=$(date +%s)
-        (( t % 900 == 0 )) || fail "next run is $next, not on a quarter hour"
-        (( t - now <= 900 )) || fail "next run is $next, more than 15 minutes away"
-    - name: the service runs the find command
-      run: |
-        systemctl cat cleanup-scratch.service 2>/dev/null | grep -Eq '^ExecStart=/usr/bin/find /var/tmp/scratch -type f -mmin \+60 -delete\s*$' || fail "ExecStart: $(systemctl cat cleanup-scratch.service 2>&1 | grep ExecStart || echo 'no such unit')"
+        have=$(systemctl show -P TimersCalendar @w@.timer 2>/dev/null | sed -n 's/^{ OnCalendar=\(.*\) ; next_elapse=.*/\1/p')
+        [ -n "$have" ] || fail "@w@.timer has no OnCalendar= in effect"
+        [ -z "$(systemctl show -P TimersMonotonic @w@.timer)" ] || fail "it also fires at other times: $(systemctl show -P TimersMonotonic @w@.timer | tr '\n' ' ')"
+        runs() { while read -r c; do systemd-analyze calendar --base-time='2027-02-03 00:00:00' --iterations=40 "$c"; done | sed -nE 's/^ *(Next elapse|Iteration #[0-9]+): +[A-Z][a-z]+ ([-0-9]+ [:0-9]+).*/\2/p' | sort -u | head -40; }
+        [ "$(echo "$have" | runs)" = "$(echo '@cal@' | runs)" ] || fail "OnCalendar=$(echo $have): the next runs after 2027-02-03 would be $(echo "$have" | runs | head -3 | paste -sd,)"
+        us() { systemd-analyze timespan "$1" 2>/dev/null | awk '/s: [0-9]+$/{print $2; exit}'; }
+        d=$(systemctl show -P RandomizedDelayUSec @w@.timer); a=$(systemctl show -P AccuracyUSec @w@.timer)
+        [ "$(us "${d:-0}")" -le 60000000 ] || fail "each run is put off by a random time of up to $d"
+        [ "$(us "${a:-0}")" -le 60000000 ] || fail "each run may be up to $a late (AccuracySec)"
+      why: |
+        The format is DAYOFWEEK YEAR-MONTH-DAY HOUR:MINUTE:SECOND, with * for "every", a
+        comma for a list, .. for a range of days and /N for steps; parts you leave
+        out get a default. `systemd-analyze calendar --iterations=5 'EXPRESSION'` shows
+        when it would run. The syntax is in systemd.time(7), "CALENDAR EVENTS".
+        Settings that let systemd shift a run (a random delay, a low accuracy) are common
+        in packaged timers; if you copied one, look at each line in systemd.timer(5).
     - name: starting the service deletes old files and keeps new ones
       run: |
-        touch -d '3 hours ago' /var/tmp/scratch/old.dat; touch /var/tmp/scratch/new.dat
-        systemctl start cleanup-scratch.service || fail "the service failed: $(systemctl status cleanup-scratch.service 2>&1 | tail -2)"
-        sleep 1
-        [ ! -e /var/tmp/scratch/old.dat ] || fail "old.dat was not deleted"
-        [ -e /var/tmp/scratch/new.dat ] || fail "new.dat was deleted"
-    - name: the service itself is not enabled (the timer starts it)
+        d=/var/tmp/@dir@
+        mkdir -p $d/sub
+        touch -d "$(( @age@ + 10 )) minutes ago" $d/old.dat $d/sub/old.dat
+        touch -d "$(( @age@ - 10 )) minutes ago" $d/new.dat
+        systemctl start @w@.service 2>/dev/null || fail "the service failed: $(systemctl status @w@.service 2>&1 | tail -2)"
+        for i in $(seq 1 20); do [ -e $d/old.dat ] || [ -e $d/sub/old.dat ] || break; sleep 0.5; done
+        [ ! -e $d/old.dat ] && [ ! -e $d/sub/old.dat ] || fail "a file that is $(( @age@ + 10 )) minutes old was not deleted; ExecStart: $(systemctl show -P ExecStart @w@.service | grep -o 'argv.*;' | cut -d';' -f1)"
+        [ -e $d/new.dat ] || fail "a file that is $(( @age@ - 10 )) minutes old was deleted"
+        [ -d $d/sub ] || fail "a directory was deleted"
+        rm -rf $d/new.dat $d/sub
+      why: |
+        Test the service without the timer: put an old file there (touch -d '5 hours ago'),
+        `systemctl start @w@.service`, look at `systemctl status` and at the
+        directory. ExecStart= needs the full path and does not go through a shell, so
+        shell syntax such as > or | does not work in it.
+    - name: the service itself is not started at boot
       run: |
-        s=$(systemctl is-enabled cleanup-scratch.service 2>/dev/null)
-        [ "$s" = static ] || [ "$s" = disabled ] || fail "service is '$s'"
+        systemctl cat @w@.service >/dev/null 2>&1 || fail "there is no @w@.service"
+        w=$(systemctl show -P WantedBy -P RequiredBy @w@.service | tr -d '\n')
+        [ -z "$w" ] || fail "@w@.service is enabled: $w starts it at boot"
+      why: |
+        Enabling the service means "run it once at every boot". The timer starts the
+        service of the same name, so only the timer is enabled, and the service needs no
+        [Install] section.
   hints:
-    - "Two unit files in /etc/systemd/system with the same base name. Copy the shape from existing ones: systemctl cat dnf-makecache.timer dnf-makecache.service"
+    - "Two unit files in /etc/systemd/system with the same base name. Copy the shape from existing ones: systemctl cat dnf-makecache.timer dnf-makecache.service. Leave out lines you do not need: RandomizedDelaySec= and AccuracySec= make the time inexact."
     - "The service needs [Service] with Type=oneshot and ExecStart=. The timer needs [Timer] with OnCalendar= and [Install] with WantedBy=timers.target."
-    - "OnCalendar=*:0/15 means every 15 minutes starting at minute 0. Test an expression with: systemd-analyze calendar '*:0/15'"
+    - "OnCalendar=*:0/5 means every 5 minutes starting at minute 0; Sat 04:30 every Saturday at 04:30. Test an expression with: systemd-analyze calendar '*:0/5'"
   solve:
     node1: |
-      cat > /etc/systemd/system/cleanup-scratch.service <<'EOF'
+      cat > /etc/systemd/system/@w@.service <<'EOF'
       [Unit]
-      Description=Delete old files in /var/tmp/scratch
+      Description=Delete old files in /var/tmp/@dir@
 
       [Service]
       Type=oneshot
-      ExecStart=/usr/bin/find /var/tmp/scratch -type f -mmin +60 -delete
+      ExecStart=/usr/bin/find /var/tmp/@dir@ -type f -mmin +@age@ -delete
       EOF
-      cat > /etc/systemd/system/cleanup-scratch.timer <<'EOF'
+      cat > /etc/systemd/system/@w@.timer <<'EOF'
       [Unit]
-      Description=Clean /var/tmp/scratch every 15 minutes
+      Description=Clean /var/tmp/@dir@
 
       [Timer]
-      OnCalendar=*:0/15
+      OnCalendar=@cal@
 
       [Install]
       WantedBy=timers.target
       EOF
       systemctl daemon-reload
-      systemctl enable --now cleanup-scratch.timer
+      systemctl enable --now @w@.timer
   explain: |
     You enable the timer, never the service: the service has no [Install]
     section and is started by the timer of the same name. Verify with
-    `systemctl list-timers cleanup-scratch.timer` (NEXT column) and by
+    `systemctl list-timers @w@.timer` (NEXT column) and by
     starting the service once by hand. `man systemd.timer` and
     `man systemd.time` (calendar syntax) are the references; OnBootSec= and
     OnUnitActiveSec= give "N minutes after boot / after the last run"
     instead of wall-clock times.
+  also:
+    - name: another spelling of the time, Type=simple, Unit= given
+      do:
+        node1: |
+          printf '[Service]\nExecStart=find /var/tmp/@dir@ -type f -mmin +@age@ -delete\n' > /etc/systemd/system/@w@.service
+          printf '[Timer]\nUnit=@w@.service\nOnCalendar=@other@\nPersistent=true\nAccuracySec=1s\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/@w@.timer
+          systemctl daemon-reload
+          systemctl enable @w@.timer; systemctl start @w@.timer
+  mistakes:
+    - name: a time that means something else, and the timer started but not enabled
+      do:
+        node1: |
+          printf '[Service]\nType=oneshot\nExecStart=/usr/bin/find /var/tmp/@dir@ -type f -mmin +@age@ -delete\n' > /etc/systemd/system/@w@.service
+          printf '[Timer]\nOnCalendar=@bad@\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/@w@.timer
+          systemctl daemon-reload
+          systemctl start @w@.timer
+      fails: ["@w@.timer is enabled and active", it fires]
+    - name: the service enabled as well, and it deletes everything
+      do:
+        node1: |
+          printf '[Service]\nType=oneshot\nExecStart=/usr/bin/find /var/tmp/@dir@ -type f -delete\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/@w@.service
+          printf '[Timer]\nOnCalendar=@cal@\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/@w@.timer
+          systemctl daemon-reload
+          systemctl enable --now @w@.timer @w@.service
+      fails: [keeps new ones, not started at boot]
+    - name: a random delay copied from a packaged timer
+      do:
+        node1: |
+          printf '[Service]\nType=oneshot\nExecStart=/usr/bin/find /var/tmp/@dir@ -type f -mmin +@age@ -delete\n' > /etc/systemd/system/@w@.service
+          printf '[Timer]\nOnCalendar=@cal@\nRandomizedDelaySec=6h\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/@w@.timer
+          systemctl daemon-reload; systemctl enable --now @w@.timer
+      fails: [it fires]
+
+- id: dep-timer-boot
+  domain: deploy
+  title: Create a timer that counts from the boot or catches up
+  minutes: 7
+  vars:
+    w: {pool: word}
+    kind: [active, inactive, catchup, catchup]
+    b: {int: [3, 25]}
+    i:
+      rows:
+        - {every: 20 minutes, sec: 20min, us: 1200000000}
+        - {every: 45 minutes, sec: 45min, us: 2700000000}
+        - {every: 90 minutes, sec: 90min, us: 5400000000}
+        - {every: 2 hours, sec: 2h, us: 7200000000}
+        - {every: 6 hours, sec: 6h, us: 21600000000}
+        - {every: 3 days, sec: 3d, us: 259200000000}
+    h: {int: [0, 23]}
+    m: {int: [0, 59]}
+    hh: {calc: "100 + @h@"}
+    mm: {calc: "100 + @m@"}
+    t: {text: "{{slice .hh 1}}:{{slice .mm 1}}"}
+    day:
+      rows:
+        - {days: every day, cal: ""}
+        - {days: every Monday, cal: "Mon "}
+        - {days: every Saturday, cal: "Sat "}
+        - {days: on the first day of every month, cal: "*-*-01 "}
+  text: |
+    On node1 there is a service, @w@.service, that does its work and ends.
+    Leave the service as it is and create a timer for it, @w@.timer:
+    {{- if eq .kind "catchup"}}
+      - it starts the service @days@ at @t@
+      - if node1 was switched off at that time, the service is started as soon
+        as node1 runs again
+    {{- else}}
+      - it starts the service for the first time @b@ minutes after node1 has
+        booted
+      - after that, it starts it again each time @every@ after the last
+        run {{if eq .kind "active"}}was started{{else}}has ended{{end}}
+      - there are no other times
+    {{- end}}
+      - it is active now and after every boot
+  setup:
+    node1: |
+      printf '#!/bin/bash\nsleep 1\ndate >> /var/tmp/@w@.log\n' > /usr/local/bin/@w@-sync
+      chmod 755 /usr/local/bin/@w@-sync
+      printf '[Unit]\nDescription=Synchronise @w@\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/@w@-sync\n' > /etc/systemd/system/@w@.service
+      sha256sum /etc/systemd/system/@w@.service > /etc/lab-agent/@w@.sum
+      rm -f /etc/systemd/system/@w@.timer
+      systemctl daemon-reload
+  checks:
+    - name: "@w@.timer is enabled and active"
+      run: |
+        systemctl is-enabled -q @w@.timer 2>/dev/null || fail "timer is $(systemctl is-enabled @w@.timer 2>&1)"
+        systemctl is-active -q @w@.timer || fail "timer is $(systemctl is-active @w@.timer)"
+      why: |
+        The timer unit has to be started, and enabled for the boot, which needs an
+        [Install] section in it. The service is not enabled: the timer starts it.
+        `systemctl cat logrotate.timer` shows the shape.
+    - name: it starts @w@.service, which is unchanged
+      run: |
+        [ "$(systemctl show -P Unit @w@.timer 2>/dev/null)" = @w@.service ] || fail "the timer starts '$(systemctl show -P Unit @w@.timer 2>/dev/null)'"
+        sha256sum -c --status /etc/lab-agent/@w@.sum || fail "/etc/systemd/system/@w@.service was edited"
+      why: |
+        Without a Unit= line a timer starts the service with the same name. The time
+        settings belong in the timer, so there is no reason to touch the service.
+    - name: "the first run is @b@ minutes after the boot"
+      when: kind=active|inactive
+      run: |
+        us() { systemd-analyze timespan "$1" 2>/dev/null | awk '/s: [0-9]+$/{print $2; exit}'; }
+        d=$(systemctl show -P RandomizedDelayUSec @w@.timer); a=$(systemctl show -P AccuracyUSec @w@.timer)
+        [ "$(us "${d:-0}")" -le 60000000 ] || fail "each run is put off by a random time of up to $d"
+        [ "$(us "${a:-0}")" -le 60000000 ] || fail "each run may be up to $a late (AccuracySec)"
+        l=$(systemctl show -P TimersMonotonic @w@.timer 2>/dev/null | sed -nE 's/^\{ (On[A-Za-z]+)USec=(.*) ; next_elapse=.*/\1 \2/p')
+        while read -r what v; do
+          us=$(systemd-analyze timespan "$v" 2>/dev/null | awk '/s: [0-9]+$/{print $2; exit}')
+          case $what in OnBoot|OnStartup|OnActive) [ "$us" = $(( @b@ * 60000000 )) ] && exit 0;; esac
+        done <<< "$l"
+        fail "the timer has: ${l:-no setting relative to the boot}"
+      why: |
+        systemd.timer(5) has a table of settings that count from an event: when the timer was
+        activated, when the machine booted, when the service last ran. If only
+        the last kind is set, there is never a first run to count from.
+        Settings that let systemd shift a run (a random delay, a low accuracy) are common
+        in packaged timers; if you copied one, look at each line in systemd.timer(5).
+    - name: "it repeats @every@ after the last run {{if eq .kind \"active\"}}was started{{else}}has ended{{end}}"
+      when: kind=active|inactive
+      run: |
+        l=$(systemctl show -P TimersMonotonic @w@.timer 2>/dev/null | sed -nE 's/^\{ (On[A-Za-z]+)USec=(.*) ; next_elapse=.*/\1 \2/p')
+        ok=0
+        while read -r what v; do
+          us=$(systemd-analyze timespan "$v" 2>/dev/null | awk '/s: [0-9]+$/{print $2; exit}')
+          [ "$what" = OnUnit{{if eq .kind "active"}}Active{{else}}Inactive{{end}} ] && [ "$us" = @us@ ] && ok=1
+        done <<< "$l"
+        [ $ok = 1 ] || fail "the timer has: ${l:-no setting relative to the last run}"
+        [ "$(echo "$l" | wc -l)" = 2 ] || fail "there are more settings than asked for: $l"
+        [ -z "$(systemctl show -P TimersCalendar @w@.timer)" ] || fail "it also has OnCalendar="
+      why: |
+        For a service that does its work and ends, "active" begins when it starts and
+        "inactive" begins when it has ended. The table in systemd.timer(5) has a setting for each.
+        A calendar time is something else: it follows the clock, not the last run.
+    - name: "it fires @days@ at @t@"
+      when: kind=catchup
+      run: |
+        have=$(systemctl show -P TimersCalendar @w@.timer 2>/dev/null | sed -n 's/^{ OnCalendar=\(.*\) ; next_elapse=.*/\1/p')
+        [ -n "$have" ] || fail "@w@.timer has no OnCalendar= in effect"
+        runs() { while read -r c; do systemd-analyze calendar --base-time='2027-02-03 00:00:00' --iterations=40 "$c"; done | sed -nE 's/^ *(Next elapse|Iteration #[0-9]+): +[A-Z][a-z]+ ([-0-9]+ [:0-9]+).*/\2/p' | sort -u | head -40; }
+        [ "$(echo "$have" | runs)" = "$(echo '@cal@@t@' | runs)" ] || fail "OnCalendar=$(echo $have): the next runs after 2027-02-03 would be $(echo "$have" | runs | head -3 | paste -sd,)"
+        us() { systemd-analyze timespan "$1" 2>/dev/null | awk '/s: [0-9]+$/{print $2; exit}'; }
+        d=$(systemctl show -P RandomizedDelayUSec @w@.timer); a=$(systemctl show -P AccuracyUSec @w@.timer)
+        [ "$(us "${d:-0}")" -le 60000000 ] || fail "each run is put off by a random time of up to $d"
+        [ "$(us "${a:-0}")" -le 60000000 ] || fail "each run may be up to $a late (AccuracySec)"
+      why: |
+        Check an expression before you use it: `systemd-analyze calendar --iterations=3
+        'EXPRESSION'` prints the next runs. The syntax is in systemd.time(7), "CALENDAR
+        EVENTS".
+        Settings that let systemd shift a run (a random delay, a low accuracy) are common
+        in packaged timers; if you copied one, look at each line in systemd.timer(5).
+    - name: a missed run is made up for
+      when: kind=catchup
+      run: |
+        [ "$(systemctl show -P Persistent @w@.timer 2>/dev/null)" = yes ] || fail "a run that is missed while node1 is off is lost"
+      why: |
+        By default a calendar timer only looks forward. One setting in the [Timer]
+        section makes systemd store the time of the last run on disk and compare at the
+        next start: look for "powered down" in systemd.timer(5).
+  hints:
+    - "Create /etc/systemd/system/@w@.timer with the sections [Timer] and [Install] (WantedBy=timers.target). Look at `systemctl cat dnf-makecache.timer`. Leave out lines you do not need: RandomizedDelaySec= and AccuracySec= make the time inexact."
+    - "{{if eq .kind \"catchup\"}}OnCalendar= for the time, Persistent=true for the missed runs.{{else}}OnBootSec= counts from the boot. OnUnitActiveSec= counts from the last start of the service, OnUnitInactiveSec= from its last end.{{end}}"
+  solve:
+    node1: |
+      cat > /etc/systemd/system/@w@.timer <<'EOF'
+      [Unit]
+      Description=Run @w@.service
+
+      [Timer]
+      {{if eq .kind "catchup"}}
+      OnCalendar=@cal@@t@
+      Persistent=true
+      {{else}}
+      OnBootSec=@b@min
+      OnUnit{{if eq .kind "active"}}Active{{else}}Inactive{{end}}Sec=@sec@
+      {{end}}
+
+      [Install]
+      WantedBy=timers.target
+      EOF
+      systemctl daemon-reload
+      systemctl enable --now @w@.timer
+  explain: |
+    Two families of settings in [Timer]:
+      OnCalendar=             the clock ("Mon 04:30")
+      OnBootSec=              time since the boot
+      OnUnitActiveSec=        time since the service was last started
+      OnUnitInactiveSec=      time since the service last ended
+      OnActiveSec=            time since the timer itself was started
+    The ones relative to the service need another one next to them for the
+    first run. Persistent=true works only with OnCalendar=: a run that was
+    missed while the machine was off happens at the next boot. (For cron,
+    anacron does that.) Verify with `systemctl list-timers --all`.
+  also:
+    - name: other units of time, Unit= given, enabled in another target
+      do:
+        node1: |
+          {
+            echo "[Timer]"; echo "Unit=@w@.service"
+            {{if eq .kind "catchup"}}
+            echo "OnCalendar=@cal@@t@:00"; echo "Persistent=yes"
+            {{else}}
+            echo "OnStartupSec=$(( @b@ * 60 ))"; echo "OnUnit{{if eq .kind "active"}}Active{{else}}Inactive{{end}}Sec=$(( @us@ / 1000000 ))s"
+            {{end}}
+            echo "[Install]"; echo "WantedBy=multi-user.target"
+          } > /etc/systemd/system/@w@.timer
+          systemctl daemon-reload
+          systemctl enable @w@.timer; systemctl start @w@.timer
+  mistakes:
+    - name: only the repetition, so there is never a first run
+      when: kind=active|inactive
+      do:
+        node1: |
+          printf '[Timer]\nOnUnit{{if eq .kind "active"}}Active{{else}}Inactive{{end}}Sec=@sec@\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/@w@.timer
+          systemctl daemon-reload; systemctl enable --now @w@.timer
+      fails: [the first run is]
+    - name: missed runs forgotten, and no [Install] section
+      when: kind=catchup
+      do:
+        node1: |
+          printf '[Timer]\nOnCalendar=@cal@@t@\n' > /etc/systemd/system/@w@.timer
+          systemctl daemon-reload; systemctl enable --now @w@.timer; systemctl start @w@.timer
+      fails: [a missed run is made up for, is enabled and active]
+    - name: a random delay and a low accuracy copied from packaged timers
+      do:
+        node1: |
+          {
+            echo "[Timer]"
+            {{if eq .kind "catchup"}}
+            echo "OnCalendar=@cal@@t@"; echo "Persistent=true"; echo "AccuracySec=1h"
+            {{else}}
+            echo "OnBootSec=@b@min"; echo "OnUnit{{if eq .kind "active"}}Active{{else}}Inactive{{end}}Sec=@sec@"; echo "RandomizedDelaySec=60m"
+            {{end}}
+            echo "[Install]"; echo "WantedBy=timers.target"
+          } > /etc/systemd/system/@w@.timer
+          systemctl daemon-reload; systemctl enable --now @w@.timer
+      fails: ["{{if eq .kind \"catchup\"}}it fires{{else}}the first run is{{end}}"]
+
+- id: dep-script-job
+  domain: deploy
+  title: Write a script and have it run regularly
+  minutes: 14
+  uses: [cron-access]
+  vars:
+    dir: {pool: dir}
+    user: {pool: user}
+    w: {pool: word}
+    how: [cron, timer]
+    age: {int: [5, 40]}
+    old: {calc: "@age@ + 2"}
+    new: {calc: "@age@ - 2"}
+    pat: [ERROR, WARN, FATAL]
+    k:
+      rows:
+        - {kind: backup, body: 'tar -czf /srv/@dir@/out/$(date +%F).tar.gz -C /srv/@dir@ in; find /srv/@dir@/out -name "*.tar.gz" -mtime +@age@ -delete', bad: 'tar -cf /srv/@dir@/out/$(date +%F).tar.gz -C /srv/@dir@ in; find /srv/@dir@/out -mtime +@age@ -delete'}
+        - {kind: report, body: 'cd /srv/@dir@/in; for f in *.log; do echo "$(date +%F) $f $(grep -c @pat@ "$f")" >> ../out/report.txt; done', bad: 'cd /srv/@dir@/in; for f in *.log; do echo "$(date +%F) $f $(grep -c @pat@ "$f")"; done > ../out/report.txt'}
+        - {kind: tidy, body: 'cd /srv/@dir@; n=$(find in -type f -mtime +@age@ | wc -l); find in -type f -mtime +@age@ -exec mv -t out {} +; echo "$(date +%F) $n" >> out/tidy.txt', bad: 'cd /srv/@dir@; n=$(find in -maxdepth 1 -type f -mtime +@age@ | wc -l); find in -maxdepth 1 -type f -mtime +@age@ -exec mv -t out {} +; echo "$(date +%F) $n" >> out/tidy.txt'}
+    name: {text: "@w@-@kind@"}
+    h: {int: [0, 23]}
+    m: {int: [1, 59]}
+    hh: {calc: "100 + @h@"}
+    mm: {calc: "100 + @m@"}
+    at: {text: "{{slice .hh 1}}:{{slice .mm 1}}"}
+    s:
+      rows:
+        - {when: "every day at @at@", cron: "@m@ @h@ * * *", cal: "@at@"}
+        - {when: "at @at@ from Monday to Friday", cron: "@m@ @h@ * * 1-5", cal: "Mon..Fri @at@"}
+        - {when: "every Saturday at @at@", cron: "@m@ @h@ * * 6", cal: "Sat @at@"}
+        - {when: "at @at@ on the first day of every month", cron: "@m@ @h@ 1 * *", cal: "*-*-01 @at@"}
+        - {when: "every 6 hours, the first at 00:{{slice .mm 1}}", cron: "@m@ */6 * * *", cal: "0/6:{{slice .mm 1}}"}
+  text: |
+    On node1, the user @user@ owns the directories /srv/@dir@/in and
+    /srv/@dir@/out.
+
+    1. Write the script /usr/local/bin/@name@. It takes no arguments.
+    {{- if eq .kind "backup"}}
+       - It packs the directory /srv/@dir@/in with everything in it into the
+         gzip-compressed tar archive /srv/@dir@/out/DATE.tar.gz.
+       - Then it deletes the files *.tar.gz in /srv/@dir@/out that were last
+         modified more than @age@ days ago, and nothing else.
+    {{- else if eq .kind "report"}}
+       - For every file *.log directly in /srv/@dir@/in it appends one line to
+         /srv/@dir@/out/report.txt:
+             DATE NAME COUNT
+         NAME is the file name without the directory, COUNT the number of lines
+         in the file that contain @pat@ (in capitals; it may be 0).
+    {{- else}}
+       - It moves all regular files in /srv/@dir@/in and its subdirectories
+         that were last modified more than @age@ days ago directly into
+         /srv/@dir@/out. All other files and the directories stay.
+       - Then it appends one line to /srv/@dir@/out/tidy.txt:
+             DATE COUNT
+         COUNT is the number of files it has moved (it may be 0).
+    {{- end}}
+       DATE is the current date in the form 2026-11-30. File names may contain
+       spaces.
+    2. Have it run as the user @user@
+       @when@, {{if eq .how "cron"}}with cron, in @user@'s own crontab.
+    {{- else}}with a systemd timer:
+       @w@.timer starts @w@.service. The timer is active now and after every
+       boot.
+    {{- end}}
+  setup:
+    node1: |
+      id @user@ >/dev/null 2>&1 || useradd @user@
+      crontab -r -u @user@ 2>/dev/null || true
+      rm -f /usr/local/bin/@name@ /etc/systemd/system/@w@.service /etc/systemd/system/@w@.timer
+      systemctl daemon-reload
+      mkdir -p /etc/lab-agent
+      # DIR: something to work on, the same for the learner and for the checks.
+      cat > /etc/lab-agent/@name@.fill <<'EOF'
+      mkdir -p $1/in/sub $1/out
+      printf '@pat@ one\nall fine\n@pat@ two @pat@\n' > $1/in/app.log
+      printf 'nothing here\nerror warn fatal\n' > "$1/in/web server.log"
+      printf '@pat@ in a text\n' > $1/in/notes.txt
+      printf '@pat@ further down\n' > $1/in/sub/deep.log
+      echo data > "$1/in/sub/old data.csv"
+      touch -d '@old@ days ago' $1/in/notes.txt "$1/in/sub/old data.csv"
+      touch -d '@new@ days ago' $1/in/app.log
+      echo "2026-01-31 first line" | tee $1/out/report.txt > $1/out/tidy.txt
+      {{if eq .kind "backup"}}
+      rm $1/out/*.txt
+      for x in old.tar.gz readme.txt; do echo x > $1/out/$x; touch -d '@old@ days ago' $1/out/$x; done
+      echo x > $1/out/new.tar.gz; touch -d '@new@ days ago' $1/out/new.tar.gz
+      {{end}}
+      chown -R @user@: $1
+      EOF
+      bash /etc/lab-agent/@name@.fill /srv/@dir@
+      restorecon -R /srv/@dir@
+      # The script is tried as the user, on a copy of the directory that only it sees.
+      cat > /etc/lab-agent/@name@.sh <<'EOF'
+      T=/run/lab-@name@
+      fresh() { rm -rf $T; mkdir -p $T; chmod 755 $T; bash /etc/lab-agent/@name@.fill $T; }
+      go() {
+        [ -f /usr/local/bin/@name@ ] || fail "/usr/local/bin/@name@ does not exist"
+        out=$(unshare -m sh -c 'mount --bind '$T' /srv/@dir@ && cd / && exec runuser -u @user@ -- env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/home/@user@ LOGNAME=@user@ USER=@user@ SHELL=/bin/sh timeout 40 /usr/local/bin/@name@' 2>&1 </dev/null)
+        rc=$?
+        [ $rc != 126 ] && [ $rc != 127 ] || fail "@user@ cannot run it (status $rc, mode $(stat -c %a /usr/local/bin/@name@)): $(echo "$out" | tail -2)"
+        [ $rc != 124 ] || fail "it did not end within 40 seconds"
+        said=${out:+; it printed: $(echo "$out" | tail -2)}
+      }
+      EOF
+      {{if eq .how "cron"}}
+      cat > /etc/lab-agent/cron-check.py <<'EOF'
+      # cron-check.py sched|run WANTED COMMAND USER crontab|cron.d
+      # sched compares when the matching lines fire, not how they are written.
+      # run runs their commands as crond would, with a stand-in for the program,
+      # and looks at who ran it and with which arguments.
+      import datetime, glob, os, pwd, re, subprocess, sys
+      mode, want, command, user, where = sys.argv[1:6]
+      prog, _, wantargs = command.partition(" ")
+      name = os.path.basename(prog)
+      MON = dict(zip("jan feb mar apr may jun jul aug sep oct nov dec".split(), range(1, 13)))
+      DAY = dict(zip("sun mon tue wed thu fri sat".split(), range(7)))
+      AT = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@weekly": "0 0 * * 0",
+            "@monthly": "0 0 1 * *", "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *"}
+      def field(f, lo, hi, names={}):
+          num = lambda s: names[s.lower()] if s.lower() in names else int(s)
+          out = set()
+          for part in f.split(","):
+              rng, _, step = part.partition("/")
+              if rng == "*": a, b = lo, hi
+              elif "-" in rng: a, b = map(num, rng.split("-"))
+              else: a = num(rng); b = hi if step else a
+              if a < lo or b > hi: raise ValueError(part)   # a > b, as in 22-5, is no error: it never matches
+              out |= set(range(a, b + 1, int(step or 1)))
+          return out
+      def fires(sched):
+          mi, ho, dom, mon, dow = sched.split()
+          t = frozenset(h * 60 + m for h in field(ho, 0, 23) for m in field(mi, 0, 59))
+          D, M, W = field(dom, 1, 31), field(mon, 1, 12, MON), {d % 7 for d in field(dow, 0, 7, DAY)}
+          days, d = {}, datetime.date(2028, 1, 1)
+          while d.year == 2028:
+              a, b = d.day in D, d.isoweekday() % 7 in W
+              if d.month in M and ((a and b) if "*" in (dom[0], dow[0]) else (a or b)): days[d] = t
+              d += datetime.timedelta(1)
+          return days
+      def matching(text):
+          env, found = {}, []
+          for line in text.split("\n"):
+              line = line.strip()
+              if not line or line[0] == "#": continue
+              v = re.match(r"([\w\"']+)\s*=\s*(.*)", line)
+              if v: env[v[1].strip("\"'")] = v[2].strip().strip("\"'"); continue
+              n = 1 if line[0] == "@" else 5
+              p = line.split(None, n + (where == "cron.d"))
+              if len(p) <= n or not re.search(r"(^|[\s/])" + re.escape(name) + r"\b", " ".join(p[n:])): continue
+              sched = AT.get(p[0].lower(), p[0]) if n == 1 else " ".join(p[:5])
+              found.append((sched, p[n] if where == "cron.d" else user, p[-1] if len(p) > n + (where == "cron.d") else "", dict(env)))
+          return found
+      if where == "crontab":
+          p = subprocess.run(["crontab", "-l", "-u", user], capture_output=True, text=True)
+          if p.returncode: sys.exit(p.stderr.strip())
+          found = matching(p.stdout)
+      else:
+          skipped = re.compile(r"(~|\.rpm(save|orig|new))$")   # crond does not read files with these names
+          read, unread = [], []
+          for f in sorted(glob.glob("/etc/cron.d/*")):
+              (unread if skipped.search(f) else read).extend(matching(open(f).read()))
+          found = read or unread
+      if not found: sys.exit("no line runs " + prog)
+      if mode == "sched":
+          have = {}
+          try:
+              for s, *_ in found:
+                  for d, t in fires(s).items(): have[d] = have.get(d, frozenset()) | t
+          except (ValueError, KeyError):
+              sys.exit("crond does not accept the time fields: " + s)
+          if have != fires(want): sys.exit("the time fields are: " + "; ".join(f[0] for f in found))
+          sys.exit()
+      tmp = "/run/lab-cron"
+      subprocess.run(["rm", "-rf", tmp]); os.mkdir(tmp)
+      with open(tmp + "/stub", "w") as f: f.write('#!/bin/sh\necho "$(id -un)|$*" >> %s/out\n' % tmp)
+      os.chmod(tmp + "/stub", 0o755)
+      for _, who, cmd, env in found:
+          try: pw = pwd.getpwnam(who)
+          except KeyError: sys.exit("the user field is '%s', and there is no such user" % who)
+          if who != user: sys.exit("the user field is '%s'" % who)
+          with open(tmp + "/out", "w"): pass
+          os.chmod(tmp + "/out", 0o666)
+          parts = re.split(r"(?<!\\)%", cmd)               # the first % ends the command
+          env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": "/bin/sh", **env, "HOME": env.get("HOME", pw.pw_dir), "LOGNAME": who, "USER": who}
+          try:
+              p = subprocess.run(["unshare", "-m", "sh", "-c", 'mount --bind "$1" "$2" && cd "$3" && shift 3 && exec "$@"', "sh", tmp + "/stub", prog, pw.pw_dir if os.path.isdir(pw.pw_dir) else "/",
+                                  "runuser", "-u", who, "--", env["SHELL"], "-c", parts[0].replace("\\%", "%")],
+                                 env=env, input="\n".join(parts[1:]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+              out = p.stdout
+          except (subprocess.TimeoutExpired, OSError) as e: out = str(e)
+          got = open(tmp + "/out").read().split("\n")[:-1]
+          if got != [who + "|" + wantargs]:
+              if len(got) == 1: sys.exit("'%s' passes these arguments: '%s'" % (cmd, got[0].split("|", 1)[1]))
+              sys.exit("run by crond, '%s' starts %s %s times. %s" % (cmd, prog, len(got) or "no", out.strip()[-200:]))
+      subprocess.run(["rm", "-rf", tmp])
+      EOF
+      {{end}}
+  checks:
+    - name: "@user@ can run /usr/local/bin/@name@"
+      run: |
+        . /etc/lab-agent/@name@.sh
+        fresh; go
+        rm -rf $T
+      why: |
+        The kernel starts a script only if the user has the x permission and the first line
+        names the interpreter correctly (#!/bin/bash). The job does not run as root, so try
+        it as that user: runuser -l @user@ -c /usr/local/bin/@name@.
+    - name: the archive holds everything in /srv/@dir@/in
+      when: kind=backup
+      run: |
+        . /etc/lab-agent/@name@.sh
+        fresh; go
+        f=$T/out/$(date +%F).tar.gz
+        [ -e $f ] || fail "there is no /srv/@dir@/out/$(date +%F).tar.gz; in out: $(ls $T/out | paste -sd,)$said"
+        gzip -t $f 2>/dev/null || fail "the archive is not compressed with gzip: $(file -b $f)"
+        mkdir $T/x; tar -xzf $f -C $T/x 2>/dev/null || fail "tar cannot unpack it"
+        a=$(cd $T/in; find . -type f -printf '%f\n' | sort); b=$(cd $T/x; find . -type f -printf '%f\n' | sort)
+        [ "$a" = "$b" ] || fail "files in the archive: $(echo "$b" | paste -sd,); in the directory: $(echo "$a" | paste -sd,)"
+        rm -rf $T
+      why: |
+        tar does not compress unless an option says so, whatever the name of the file is:
+        `file ARCHIVE` tells what it is, `tar -tf ARCHIVE` what is in it. A pattern like
+        in/* leaves out hidden files, the directory itself does not. The date comes from
+        $(date +FORMAT), see date(1).
+    - name: only old archives are deleted
+      when: kind=backup
+      run: |
+        . /etc/lab-agent/@name@.sh
+        fresh; go
+        [ ! -e $T/out/old.tar.gz ] || fail "an archive that is @old@ days old is still there$said"
+        [ -e $T/out/new.tar.gz ] || fail "an archive that is @new@ days old was deleted"
+        [ -e $T/out/readme.txt ] || fail "a file that is not an archive was deleted"
+        rm -rf $T
+      why: |
+        find combines its tests with "and": one for the name, one for the age. Quote
+        the pattern, or the shell replaces it first. -mtime +N means more than N days,
+        -N less, and N alone exactly that day. Run it with -print before -delete.
+    - name: it appends the right line for every log file
+      when: kind=report
+      run: |
+        . /etc/lab-agent/@name@.sh
+        fresh; go
+        d=$(date +%F)
+        want=$(printf '%s\n' "$d app.log 2" "$d web server.log 0" | sort)
+        got=$(sed 1d $T/out/report.txt | sort)
+        [ "$got" = "$want" ] || fail "for app.log and 'web server.log' it should add '$d app.log 2' and '$d web server.log 0', but report.txt got: $(echo "${got:-nothing}" | paste -sd'|')$said"
+        rm -rf $T
+      why: |
+        A loop over a pattern gives one name per round, also with spaces, if the variable
+        is quoted. grep -c counts lines, not words, and prints 0 when there are none. Run the
+        script with bash -x to see each command with its values.
+    - name: earlier lines in report.txt stay
+      when: kind=report
+      run: |
+        . /etc/lab-agent/@name@.sh
+        fresh; go
+        go
+        [ "$(head -1 $T/out/report.txt)" = "2026-01-31 first line" ] || fail "the line that was there before the script ran is gone"
+        n=$(wc -l < $T/out/report.txt)
+        [ $n = 5 ] || fail "after two runs with two log files there are $n lines instead of 1 + 4"
+        rm -rf $T
+      why: |
+        > empties the file before it writes, >> adds to the end. A report that grows with
+        every run needs the second one everywhere: look at the file after two runs.
+    - name: it moves the old files and leaves the others
+      when: kind=tidy
+      run: |
+        . /etc/lab-agent/@name@.sh
+        fresh; go
+        for f in notes.txt "old data.csv"; do
+          [ -f "$T/out/$f" ] || fail "'$f' is @old@ days old and not in out; in out: $(ls $T/out | paste -sd,)$said"
+        done
+        [ -z "$(find $T/in -name notes.txt -o -name 'old data.csv')" ] || fail "an old file is still in /srv/@dir@/in: copied, not moved"
+        for f in app.log "web server.log" sub/deep.log; do
+          [ -f "$T/in/$f" ] || fail "'$f' is not older than @age@ days and was moved"
+        done
+        rm -rf $T
+      why: |
+        find looks into subdirectories by itself and gives the names, spaces included, to
+        the command after -exec. A loop over $(find ...) breaks a name at the space.
+        -mtime +N means more than N days. Run find alone first and look at the list.
+    - name: it appends the date and the number of moved files
+      when: kind=tidy
+      run: |
+        . /etc/lab-agent/@name@.sh
+        fresh; go
+        go
+        d=$(date +%F)
+        got=$(cat $T/out/tidy.txt)
+        [ "$got" = "$(printf '%s\n' '2026-01-31 first line' "$d 2" "$d 0")" ] || fail "after one run with 2 old files and one with none, tidy.txt should have got '$d 2' and '$d 0'; it is now: $(echo "$got" | paste -sd'|')$said"
+        rm -rf $T
+      why: |
+        Count before you move, afterwards find sees nothing any more. > empties the file
+        first, >> adds a line at the end. Test it twice: the second run has nothing to
+        move and has to report 0.
+    - name: "@user@'s crontab runs it @when@"
+      when: how=cron
+      run: |
+        python3 /etc/lab-agent/cron-check.py sched '@cron@' /usr/local/bin/@name@ @user@ crontab 2>&1
+      why: |
+        Five fields: minute, hour, day of month, month, day of week. A * in the minute
+        field means every minute of that hour, so a fixed time needs numbers in both of the
+        first two. `crontab -l -u @user@` shows the table; crontab(5) has examples.
+    - name: cron can start it as @user@
+      when: how=cron
+      run: |
+        python3 /etc/lab-agent/cron-check.py run '@cron@' /usr/local/bin/@name@ @user@ crontab 2>&1
+      why: |
+        Every user has a table of their own, and its jobs run as that user, so it matters
+        whose table you edit: see -u in crontab(1). cron uses a short PATH and does not
+        read your profile, so give the full path of the script.
+    - name: crond is running and starts at boot
+      when: how=cron
+      run: |
+        systemctl is-active -q crond || fail "crond is $(systemctl is-active crond): no job runs"
+        systemctl is-enabled -q crond || fail "crond is $(systemctl is-enabled crond): no job runs after the next boot"
+      why: |
+        A table is only a text. The service crond reads it and starts the jobs, so it has to
+        run now and after every boot: systemctl status crond. A job that ran leaves
+        a line in the log: journalctl -u crond.
+    - name: "@w@.timer is enabled and active"
+      when: how=timer
+      run: |
+        systemctl is-enabled -q @w@.timer 2>/dev/null || fail "timer is $(systemctl is-enabled @w@.timer 2>&1)"
+        systemctl is-active -q @w@.timer || fail "timer is $(systemctl is-active @w@.timer)"
+      why: |
+        A timer has to be started for now and enabled for the boot, like a service. enable
+        needs an [Install] section in the timer; look at a packaged one to see which target
+        belongs there: systemctl cat logrotate.timer.
+    - name: "the timer fires @when@"
+      when: how=timer
+      run: |
+        have=$(systemctl show -P TimersCalendar @w@.timer 2>/dev/null | sed -n 's/^{ OnCalendar=\(.*\) ; next_elapse=.*/\1/p')
+        [ -n "$have" ] || fail "@w@.timer has no OnCalendar= in effect"
+        [ -z "$(systemctl show -P TimersMonotonic @w@.timer)" ] || fail "it also fires at other times: $(systemctl show -P TimersMonotonic @w@.timer | tr '\n' ' ')"
+        runs() { while read -r c; do systemd-analyze calendar --base-time='2027-02-03 00:00:00' --iterations=40 "$c"; done | sed -nE 's/^ *(Next elapse|Iteration #[0-9]+): +[A-Z][a-z]+ ([-0-9]+ [:0-9]+).*/\2/p' | sort -u | head -40; }
+        [ "$(echo "$have" | runs)" = "$(echo '@cal@' | runs)" ] || fail "OnCalendar=$(echo $have): the next runs after 2027-02-03 would be $(echo "$have" | runs | head -3 | paste -sd,)"
+        us() { systemd-analyze timespan "$1" 2>/dev/null | awk '/s: [0-9]+$/{print $2; exit}'; }
+        d=$(systemctl show -P RandomizedDelayUSec @w@.timer); a=$(systemctl show -P AccuracyUSec @w@.timer)
+        [ "$(us "${d:-0}")" -le 60000000 ] || fail "each run is put off by a random time of up to $d"
+        [ "$(us "${a:-0}")" -le 60000000 ] || fail "each run may be up to $a late (AccuracySec)"
+      why: |
+        OnCalendar= is DAYOFWEEK YEAR-MONTH-DAY HOUR:MINUTE, and parts you leave out get a
+        default. `systemd-analyze calendar --iterations=5 'EXPRESSION'` shows the next
+        runs. A random delay or a low accuracy shifts them. The syntax is in
+        systemd.time(7), the settings in systemd.timer(5).
+    - name: "@w@.service runs the script as @user@"
+      when: how=timer
+      run: |
+        s=/usr/local/bin/@name@; T=/run/lab-stub-@name@
+        [ -f $s ] || fail "$s does not exist"
+        systemctl cat @w@.service >/dev/null 2>&1 || fail "there is no @w@.service"
+        [ "$(systemctl show -P Unit @w@.timer)" = @w@.service ] || fail "@w@.timer starts $(systemctl show -P Unit @w@.timer)"
+        # For a moment, a stand-in for the script tells who starts it.
+        rm -rf $T; mkdir $T; touch $T/out; chmod 666 $T/out
+        printf '#!/bin/sh\necho "$(id -un)|$*" >> %s/out\n' $T > $T/stub
+        chmod --reference=$s $T/stub; chown --reference=$s $T/stub; chcon --reference=$s $T/stub $T/out
+        mount --bind $T/stub $s; trap "umount $s; rm -rf $T" EXIT
+        systemctl start @w@.service 2>/dev/null || fail "the service failed: $(systemctl status @w@.service 2>&1 | tail -2)"
+        for i in $(seq 1 20); do [ -s $T/out ] && break; sleep 0.3; done
+        got=$(cat $T/out)
+        [ -n "$got" ] || fail "@w@.service did not start $s; ExecStart: $(systemctl show -P ExecStart @w@.service | grep -o 'argv.*;' | cut -d';' -f1)"
+        [ "$got" = "@user@|" ] || fail "it ran as ${got%%|*}$([ -z "${got#*|}" ] || echo " with arguments: ${got#*|}")"
+      why: |
+        A service of the system runs as root unless its [Service] section names a user: see
+        "USER/GROUP IDENTITY" in systemd.exec(5). Files that a root job leaves behind cannot
+        be changed by the user later. Test it without the timer: systemctl start, then
+        systemctl status and ls -l on the result.
+  hints:
+    - "Write the script first and run it as the user: runuser -l @user@ -c /usr/local/bin/@name@. Look at /srv/@dir@/out, then do the schedule."
+    - "{{if eq .kind \"backup\"}}date +%F prints 2026-11-30. tar -czf ARCHIVE -C DIR NAME packs. find DIR -name '*.tar.gz' -mtime +N -delete deletes old ones.{{else if eq .kind \"report\"}}date +%F prints 2026-11-30. for f in *.log; do ... done after a cd gives the names without the directory; grep -c counts lines; >> appends.{{else}}date +%F prints 2026-11-30. find DIR -type f -mtime +N lists the files; count them with wc -l, then move them with -exec mv -t TARGET {} +{{end}}"
+    - "{{if eq .how \"cron\"}}crontab -e -u @user@ edits the user's table. The time fields are: @cron@{{else}}@w@.service: [Service] with Type=oneshot, User= and ExecStart=. @w@.timer: [Timer] with OnCalendar=@cal@ and [Install] with WantedBy=timers.target.{{end}}"
+  solve:
+    node1: |
+      cat > /usr/local/bin/@name@ <<'EOF'
+      #!/bin/bash
+      dir=/srv/@dir@
+      day=$(date +%F)
+      {{if eq .kind "backup"}}
+      tar -czf "$dir/out/$day.tar.gz" -C "$dir" in
+      find "$dir/out" -name '*.tar.gz' -type f -mtime +@age@ -delete
+      {{else if eq .kind "report"}}
+      cd "$dir/in" || exit 1
+      for f in *.log; do
+        [ -f "$f" ] || continue
+        n=$(grep -c @pat@ "$f")
+        echo "$day $f $n" >> "$dir/out/report.txt"
+      done
+      {{else}}
+      n=$(find "$dir/in" -type f -mtime +@age@ | wc -l)
+      find "$dir/in" -type f -mtime +@age@ -exec mv -t "$dir/out" {} +
+      echo "$day $n" >> "$dir/out/tidy.txt"
+      {{end}}
+      EOF
+      chmod 755 /usr/local/bin/@name@
+      runuser -l @user@ -c /usr/local/bin/@name@
+      ls -l /srv/@dir@/out
+      {{if eq .how "cron"}}
+      echo '@cron@ /usr/local/bin/@name@' | crontab -u @user@ -
+      {{else}}
+      cat > /etc/systemd/system/@w@.service <<'EOF'
+      [Unit]
+      Description=Regular job of @user@
+
+      [Service]
+      Type=oneshot
+      User=@user@
+      ExecStart=/usr/local/bin/@name@
+      EOF
+      cat > /etc/systemd/system/@w@.timer <<'EOF'
+      [Unit]
+      Description=Start @w@.service
+
+      [Timer]
+      OnCalendar=@cal@
+
+      [Install]
+      WantedBy=timers.target
+      EOF
+      systemctl daemon-reload
+      systemctl enable --now @w@.timer
+      {{end}}
+  explain: |
+    Work in this order: the script by hand as the user, then the schedule. A
+    job that only root has tried often fails on permissions. runuser -l starts
+    in the user's home; from /root, which the user cannot read, find complains.
+    {{- if eq .how "cron"}}
+    In a personal crontab there is no user field: the job runs as the owner of
+    the table. cron mails what the script prints to the user, or drops it when
+    there is no mail system; journalctl -u crond shows the starts.
+    {{- else}}
+    User= in the service decides who runs it. The timer is enabled, the service
+    is not. After a run, systemctl status @w@.service and
+    journalctl -u @w@.service show what it did; systemctl list-timers shows the
+    next run.
+    {{- end}}
+    {{- if eq .kind "tidy"}}
+    mv -t DIR takes the target first, so that find can put many names at
+    the end (-exec ... {} +).
+    {{- end}}
+  also:
+    - name: shorter script, {{if eq .how "cron"}}the user's own crontab command{{else}}Type=simple, runuser in the service{{end}}
+      do:
+        node1: |
+          cat > /usr/local/bin/@name@ <<'EOF'
+          #!/bin/sh
+          @body@
+          EOF
+          chmod 755 /usr/local/bin/@name@
+          {{if eq .how "cron"}}
+          echo '@cron@ sh /usr/local/bin/@name@ >/dev/null 2>&1' | runuser -u @user@ -- crontab -
+          {{else}}
+          printf '[Service]\nExecStart=/usr/sbin/runuser -u @user@ -- /usr/local/bin/@name@\n' > /etc/systemd/system/@w@.service
+          printf '[Timer]\nOnCalendar=@cal@\nPersistent=true\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/@w@.timer
+          systemctl daemon-reload; systemctl enable --now @w@.timer
+          {{end}}
+  mistakes:
+    - name: the job belongs to root
+      do:
+        node1: |
+          printf '%s\n' '#!/bin/bash' '@body@' > /usr/local/bin/@name@
+          chmod 755 /usr/local/bin/@name@
+          {{if eq .how "cron"}}
+          echo '@cron@ /usr/local/bin/@name@' | crontab -
+          {{else}}
+          printf '[Service]\nType=oneshot\nExecStart=/usr/local/bin/@name@\n' > /etc/systemd/system/@w@.service
+          printf '[Timer]\nOnCalendar=@cal@\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/@w@.timer
+          systemctl daemon-reload; systemctl enable --now @w@.timer
+          {{end}}
+      fails: ['{{if eq .how "cron"}}cron can start it as @user@{{else}}runs the script as @user@{{end}}']
+    - name: "a script that is not quite right: {{if eq .kind \"backup\"}}no compression, and everything old is deleted{{else if eq .kind \"report\"}}it starts the report again{{else}}no subdirectories{{end}}"
+      do:
+        node1: |
+          printf '%s\n' '#!/bin/bash' '@bad@' > /usr/local/bin/@name@
+          chmod 755 /usr/local/bin/@name@
+      fails: ['{{if eq .kind "backup"}}the archive holds everything{{else if eq .kind "report"}}earlier lines in report.txt stay{{else}}it moves the old files{{end}}', '{{if eq .kind "backup"}}only old archives{{else if eq .kind "report"}}earlier lines in report.txt stay{{else}}the number of moved files{{end}}']
+    - name: not executable
+      do:
+        node1: |
+          printf '%s\n' '#!/bin/bash' '@body@' > /usr/local/bin/@name@
+      fails: ["@user@ can run"]
 
 - id: dep-chrony
   domain: deploy
   title: Configure the time service client
   minutes: 5
+  uses: [chrony]
+  vars:
+    start: [default, stopped, stale]
+    o:
+      rows:
+        - {opt: iburst, want: "The first synchronisation after chronyd starts must be quick (the iburst option)."}
+        - {opt: maxpoll 6, want: "node1 has to ask the server at least once every 64 seconds."}
+        - {opt: maxpoll 7, want: "node1 has to ask the server at least once every 128 seconds."}
+        - {opt: maxpoll 8, want: "node1 has to ask the server at least once every 256 seconds."}
+    old: {int: [50, 99]}
   text: |
     On node1, configure chrony so that it synchronises time from
-    node2.lab.example.com and from no other server.
+    node2.lab.example.com and from no other server, now and after every boot.
+
+    @want@
+  setup:
+    node1: |
+      {{if eq .start "stale"}}
+      sed -i -E 's/^(pool|server) .*/server 172.25.250.@old@ iburst\nserver 172.25.250.1@old@/' /etc/chrony.conf
+      systemctl restart chronyd
+      {{else if eq .start "stopped"}}
+      systemctl disable --now chronyd >/dev/null 2>&1
+      {{end}}
   checks:
     - name: chronyd is enabled and running
       run: |
         systemctl is-enabled -q chronyd && systemctl is-active -q chronyd || fail "chronyd: $(systemctl is-enabled chronyd) / $(systemctl is-active chronyd)"
+      why: |
+        Nothing keeps the clock right if the service does not run. Running now and starting
+        at boot are two facts: `systemctl status chronyd` shows both. If it does not
+        start, a line in the configuration may be wrong: journalctl -u chronyd.
     - name: node2 is a time source
       run: |
         for i in $(seq 1 20); do
@@ -190,72 +1701,498 @@
           sleep 1
         done
         fail "chronyc sources: $(chronyc -n sources 2>&1 | tail -n +3 | tr '\n' ';')"
+      why: |
+        `chronyc sources` asks the running daemon, the file only says what it will read at
+        the next start. If the file is right and node2 is missing here, the daemon has
+        not read it yet.
     - name: it is the only source
       run: |
-        n=$(chronyc -n sources 2>/dev/null | grep -c '^\^')
-        [ "$n" = 1 ] || fail "$n sources: $(chronyc -n sources | grep '^\^' | awk '{print $2}' | tr '\n' ' ')"
-    - name: the configuration names only node2
+        n=$(chronyc -n sources 2>/dev/null | grep -c '^[\^=#][^=]')
+        [ "$n" = 1 ] || fail "$n sources: $(chronyc -n sources 2>&1 | grep '^[\^=#][^=]' | awk '{print $2}' | tr '\n' ' ')"
+        c=$(chronyd -p 2>/dev/null | grep -Ei '^\s*(server|pool|peer|refclock)\s')
+        [ "$(echo "$c" | grep -c .)" = 1 ] || fail "server and pool lines: $(echo "$c" | tr '\n' ';')"
+      why: |
+        Every server and pool line in /etc/chrony.conf adds sources, and one pool line adds
+        several. The default file comes with a public pool; the older entries have to go.
+    - name: the line for node2 has the option that was asked for
       run: |
-        c=$(grep -Ehs '^\s*(server|pool|peer)\s' /etc/chrony.conf /etc/chrony.d/*.conf)
-        [ "$(echo "$c" | grep -c .)" = 1 ] || fail "server/pool lines: $(echo "$c" | tr '\n' ';')"
-        echo "$c" | grep -Eq '^\s*server\s+(node2(\.lab\.example\.com)?|172\.25\.250\.11)(\s|$)' || fail "server/pool line: $c"
+        c=$(chronyd -p 2>/dev/null | grep -Ei '^\s*(server|pool)\s' | grep -E '\s(node2(\.lab\.example\.com)?|172\.25\.250\.11)(\s|$)')
+        [ -n "$c" ] || fail "no server line for node2 in the configuration"
+        {{if eq .opt "iburst"}}
+        echo "$c" | grep -Eq '\siburst(\s|$)' || fail "the line is: $c"
+        {{else}}
+        v=$(echo "$c" | sed -nE 's/.*\smaxpoll\s+(-?[0-9]+).*/\1/p')
+        [ "${v:-10}" -le "$(echo '@opt@' | cut -d' ' -f2)" ] || fail "the line is: $c (the longest interval is 2^${v:-10} seconds)"
+        {{end}}
+      why: |
+        Options stand on the server line after the name; chrony.conf(5) lists them under
+        "server". {{if eq .opt "iburst"}}Without this one chronyd sends its first requests a minute apart.{{else}}The time between two requests changes between a shortest and a longest value, and both
+        are given as a power of two: 4 means 2^4 = 16 seconds.{{end}}
   hints:
     - "The configuration is /etc/chrony.conf. The time sources are the lines starting with pool or server."
-    - "Replace the pool line with: server node2.lab.example.com iburst. Then restart chronyd."
+    - "Replace the pool or server lines with: server node2.lab.example.com @opt@. Then restart chronyd, and enable it."
     - "chronyc sources shows what chronyd is using; ^* marks the source it is synchronised to."
   solve:
     node1: |
       sed -i -E '/^\s*(pool|server)\s/d' /etc/chrony.conf
-      echo "server node2.lab.example.com iburst" >> /etc/chrony.conf
+      echo "server node2.lab.example.com @opt@" >> /etc/chrony.conf
+      systemctl enable chronyd
       systemctl restart chronyd
   explain: |
-    iburst makes the first synchronisation quick. `chronyc sources -v`
-    explains the columns; `chronyc tracking` shows the current offset;
-    `timedatectl` shows whether NTP synchronisation is on and sets the time
-    zone (timedatectl set-timezone Europe/Madrid).
+    iburst makes the first synchronisation quick; minpoll and maxpoll are
+    powers of two (maxpoll 6 is 64 seconds, the default 10 is 17 minutes).
+    `chronyc sources -v` explains the columns; `chronyc tracking` shows the
+    current offset; `timedatectl` shows whether NTP synchronisation is on and
+    sets the time zone (timedatectl set-timezone Europe/Madrid).
+  also:
+    - name: by address, comments instead of deletions, enabled through timedatectl
+      do:
+        node1: |
+          sed -i -E 's/^(pool|server)/#&/' /etc/chrony.conf
+          sed -i '1i pool 172.25.250.11 maxsources 1 iburst minpoll 4 @opt@' /etc/chrony.conf
+          {{if eq .opt "iburst"}}sed -i '1s/ iburst minpoll 4 iburst/ iburst/' /etc/chrony.conf{{end}}
+          timedatectl set-ntp true
+          systemctl restart chronyd
+  mistakes:
+    - name: node2 added next to the servers that were there
+      do:
+        node1: |
+          echo "server node2.lab.example.com" >> /etc/chrony.conf
+          systemctl enable chronyd; systemctl restart chronyd
+      fails: [it is the only source, the option that was asked for]
+    - name: configured and started, but not enabled
+      when: start=stopped
+      do:
+        node1: |
+          sed -i -E 's/^pool .*/server node2.lab.example.com @opt@/' /etc/chrony.conf
+          systemctl start chronyd
+      fails: [chronyd is enabled and running]
+
+- id: dep-timezone
+  domain: deploy
+  title: Set the time zone and network time
+  minutes: 3
+  uses: [chrony, timezone]
+  vars:
+    ntp: ["on", "off"]
+    z:
+      rows:
+        - {place: Lisbon, tz: Europe/Lisbon}
+        - {place: Helsinki, tz: Europe/Helsinki}
+        - {place: Nairobi, tz: Africa/Nairobi}
+        - {place: Johannesburg, tz: Africa/Johannesburg}
+        - {place: Sao Paulo, tz: America/Sao_Paulo}
+        - {place: Mexico City, tz: America/Mexico_City}
+        - {place: Vancouver, tz: America/Vancouver}
+        - {place: Halifax, tz: America/Halifax}
+        - {place: Tokyo, tz: Asia/Tokyo}
+        - {place: Singapore, tz: Asia/Singapore}
+        - {place: Dubai, tz: Asia/Dubai}
+        - {place: Adelaide, tz: Australia/Adelaide}
+        - {place: Auckland, tz: Pacific/Auckland}
+  text: |
+    On node1:
+
+    1. Set the time zone of the system to that of @place@.
+    {{- if eq .ntp "on"}}
+    2. The clock is not synchronised over the network. Switch the
+       synchronisation (NTP) on, now and for every boot.
+    {{- else}}
+    2. Switch the synchronisation of the clock over the network (NTP) off, now
+       and for every boot.
+    {{- end}}
+  setup:
+    node1: |
+      timedatectl set-timezone UTC
+      timedatectl set-ntp {{if eq .ntp "on"}}false{{else}}true{{end}}
+      for i in $(seq 1 20); do [ "$(timedatectl show -P NTP)" = {{if eq .ntp "on"}}no{{else}}yes{{end}} ] && break; sleep 0.5; done
+  checks:
+    - name: the system is in the time zone of @place@
+      run: |
+        cmp -s /etc/localtime /usr/share/zoneinfo/@tz@ || fail "Time zone: $(timedatectl show -P Timezone), date says $(date)"
+      why: |
+        The system time zone is the link /etc/localtime. The variable TZ or a file in
+        /etc/profile.d changes it only for a shell, not for services. timedatectl can
+        list all zone names; they are built as Area/City.
+    - name: "NTP synchronisation is @ntp@"
+      run: |
+        [ "$(timedatectl show -P NTP)" = {{if eq .ntp "on"}}yes{{else}}no{{end}} ] || fail "timedatectl says NTP=$(timedatectl show -P NTP); chronyd is $(systemctl is-enabled chronyd) / $(systemctl is-active chronyd)"
+        {{if eq .ntp "on"}}
+        systemctl is-active -q chronyd || fail "chronyd is $(systemctl is-active chronyd)"
+        systemctl is-enabled -q chronyd || fail "chronyd is $(systemctl is-enabled chronyd): not started at boot"
+        {{else}}
+        ! systemctl is-active -q chronyd || fail "chronyd is still running"
+        ! systemctl is-enabled -q chronyd 2>/dev/null || fail "chronyd is still enabled: it starts again at the next boot"
+        {{end}}
+      why: |
+        On RHEL a service does the synchronisation: chronyd. "NTP service" in the output of
+        timedatectl is the state of that service. Now and at boot are two settings;
+        timedatectl(1) has one command that changes both.
+  hints:
+    - "timedatectl without arguments shows the zone and the state of the NTP service. `timedatectl list-timezones | grep ...` finds a name."
+    - "timedatectl set-timezone Area/City; timedatectl set-ntp true or false."
+  solve:
+    node1: |
+      timedatectl set-timezone @tz@
+      timedatectl set-ntp {{if eq .ntp "on"}}true{{else}}false{{end}}
+  explain: |
+    set-timezone makes /etc/localtime a link to a file in /usr/share/zoneinfo.
+    set-ntp true is the same as systemctl enable --now chronyd, and false the
+    same as disable --now. The clock itself runs in UTC; the zone only
+    changes how the time is shown and when cron jobs and timers fire.
+  also:
+    - name: the link and the service by hand
+      do:
+        node1: |
+          ln -sf ../usr/share/zoneinfo/@tz@ /etc/localtime
+          systemctl {{if eq .ntp "on"}}enable{{else}}disable{{end}} --now chronyd
+  mistakes:
+    - name: zone set for login shells only, service switched only until the next boot
+      do:
+        node1: |
+          echo 'export TZ=@tz@' > /etc/profile.d/tz.sh
+          systemctl {{if eq .ntp "on"}}start{{else}}stop{{end}} chronyd
+      fails: [in the time zone of, NTP synchronisation is]
 
 - id: dep-bootloader
   domain: deploy
   title: Change kernel arguments and the boot menu timeout
   minutes: 7
   uses: [grub]
+  vars:
+    sec: {int: [15, 180, 15]}
+    a:
+      rows:
+        - {arg: "panic=@sec@"}
+        - {arg: audit_backlog_limit=8192}
+        - {arg: transparent_hugepage=never}
+        - {arg: nmi_watchdog=0}
+        - {arg: log_buf_len=2M}
+        - {arg: "panic=@sec@"}
+    timeout: {int: [7, 25]}
   text: |
     On node1:
 
-    1. Add the kernel argument panic=60 to every installed kernel, so that it
-       is used on every boot from now on.
-    2. Set the boot menu timeout to 10 seconds.
+    1. Add the kernel argument @arg@ to every installed kernel, so that it is
+       used on every boot from now on. Kernels that are installed later must
+       get it too.
+    2. Set the boot menu timeout to @timeout@ seconds.
   checks:
-    - name: every boot entry has panic=60
+    - name: every boot entry has @arg@
       run: |
         n=$(grubby --info=ALL | grep -c '^args=')
-        m=$(grubby --info=ALL | grep '^args=' | grep -cw 'panic=60')
-        [ "$n" -gt 0 ] && [ "$n" = "$m" ] || fail "$m of $n boot entries have panic=60"
+        m=$(grubby --info=ALL | sed -n 's/^args="\(.*\)"$/ \1 /p' | grep -cF ' @arg@ ')
+        [ "$n" -gt 0 ] && [ "$n" = "$m" ] || fail "$m of $n boot entries have @arg@"
+      why: |
+        Each installed kernel has a file of its own in /boot/loader/entries, with the
+        arguments on its options line. `grubby --info=ALL` reads them. A change in
+        /etc/default/grub alone does not reach entries that already exist.
     - name: kernels installed later get it too
       run: |
-        grep -Eq '^GRUB_CMDLINE_LINUX=.*\bpanic=60\b' /etc/default/grub || grep -qw 'panic=60' /etc/kernel/cmdline 2>/dev/null || fail "panic=60 is not in GRUB_CMDLINE_LINUX in /etc/default/grub"
-    - name: the boot menu timeout is 10 seconds
+        # What kernel-install gives a new kernel on RHEL 10.
+        if [ -f /etc/kernel/cmdline ]; then n=$(cat /etc/kernel/cmdline); else n=$(cat /proc/cmdline); fi
+        case " $n " in *" @arg@ "*) ;; *) fail "a new kernel would be started with: $n";; esac
+      why: |
+        A new kernel gets its arguments from a file, not from the entries of the other
+        kernels: /etc/kernel/cmdline. /etc/default/grub feeds that file only when
+        grub2-mkconfig is told to update the arguments. Look which of the files your
+        command has changed: grep . /etc/kernel/cmdline.
+    - name: the boot menu timeout is @timeout@ seconds
       run: |
-        grep -Eq '^GRUB_TIMEOUT=10\s*$' /etc/default/grub || fail "GRUB_TIMEOUT in /etc/default/grub: $(grep ^GRUB_TIMEOUT /etc/default/grub)"
-        grep -Eq '^\s*set timeout=10\s*$' /boot/grub2/grub.cfg || fail "/boot/grub2/grub.cfg was not regenerated (it still has: $(grep -E '^\s*set timeout=' /boot/grub2/grub.cfg | sort -u | tr -s ' \n' ' '))"
-    - name: the running kernel was booted with panic=60
+        ( . /etc/default/grub; [ "$GRUB_TIMEOUT" = @timeout@ ] ) || fail "GRUB_TIMEOUT in /etc/default/grub: $(grep ^GRUB_TIMEOUT /etc/default/grub)"
+        grep -Eq '^\s*set timeout=@timeout@\s*$' /boot/grub2/grub.cfg || fail "/boot/grub2/grub.cfg still has:$(grep -E '^\s*set timeout=' /boot/grub2/grub.cfg | sort -u | tr -s ' \n' ' ')"
+      why: |
+        /etc/default/grub is only the source. The boot loader reads
+        /boot/grub2/grub.cfg, which has to be generated from it again after every change:
+        see grub2-mkconfig(8). `grep timeout= /boot/grub2/grub.cfg` shows what is there.
+    - name: the running kernel was booted with @arg@
       after_reboot: true
       run: |
-        grep -qw 'panic=60' /proc/cmdline || fail "/proc/cmdline: $(cat /proc/cmdline)"
+        sed 's/.*/ & /' /proc/cmdline | grep -qF ' @arg@ ' || fail "/proc/cmdline: $(cat /proc/cmdline)"
+      why: |
+        /proc/cmdline holds the arguments this boot was started with, so it is the proof.
+        If it is missing here, the entry that was booted does not have it.
   hints:
     - "grubby --update-kernel=ALL --args='...' changes the arguments of the existing boot entries. grubby --info=ALL shows them."
     - "The menu timeout is GRUB_TIMEOUT in /etc/default/grub. That file is only a source: grub2-mkconfig -o /boot/grub2/grub.cfg regenerates the real configuration."
   solve:
     node1: |
-      grubby --update-kernel=ALL --args="panic=60"
-      sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=10/' /etc/default/grub
-      grep -q 'panic=60' /etc/default/grub || sed -i 's/^GRUB_CMDLINE_LINUX="\(.*\)"/GRUB_CMDLINE_LINUX="\1 panic=60"/' /etc/default/grub
+      grubby --update-kernel=ALL --args="@arg@"
+      # With ALL, grubby has also changed what the next new kernel gets:
+      cat /etc/kernel/cmdline
+      sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=@timeout@/' /etc/default/grub
       grub2-mkconfig -o /boot/grub2/grub.cfg
   explain: |
     Boot entries are separate files in /boot/loader/entries/ and grubby edits
-    them; on RHEL 9 and 10 it also updates GRUB_CMDLINE_LINUX in
-    /etc/default/grub so future kernels inherit the change (check with grep).
-    --remove-args= takes an argument away again. Everything else about the
-    menu (timeout, default entry) comes from /etc/default/grub through
-    grub2-mkconfig. The output path is /boot/grub2/grub.cfg on BIOS and UEFI
-    alike since RHEL 9.
+    them. With --update-kernel=ALL it also updates /etc/kernel/cmdline, which is
+    where a new kernel gets its arguments from, and GRUB_CMDLINE_LINUX in
+    /etc/default/grub. With the path of one kernel it changes only that entry.
+    --remove-args= takes an argument away again.
+    The timeout comes from /etc/default/grub through grub2-mkconfig. The
+    output path is /boot/grub2/grub.cfg on BIOS and UEFI alike since RHEL 9.
+    The other way round also works: edit GRUB_CMDLINE_LINUX, then
+    grub2-mkconfig -o /boot/grub2/grub.cfg --update-bls-cmdline. Without that
+    last option neither the existing entries nor new kernels get the change.
+  also:
+    - name: everything through /etc/default/grub
+      do:
+        node1: |
+          sed -i -e 's/^GRUB_CMDLINE_LINUX="\(.*\)"/GRUB_CMDLINE_LINUX="\1 @arg@"/' -e 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT="@timeout@"/' /etc/default/grub
+          grub2-mkconfig -o /boot/grub2/grub.cfg --update-bls-cmdline
+  mistakes:
+    - name: only /etc/default/grub edited, nothing regenerated
+      do:
+        node1: |
+          sed -i -e 's/^GRUB_CMDLINE_LINUX="\(.*\)"/GRUB_CMDLINE_LINUX="\1 @arg@"/' -e 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=@timeout@/' /etc/default/grub
+      fails: [every boot entry has, kernels installed later, the boot menu timeout, the running kernel was booted]
+    - name: grub.cfg edited directly, argument typed for one kernel only in its entry
+      do:
+        node1: |
+          sed -i 's/set timeout=5$/set timeout=@timeout@/' /boot/grub2/grub.cfg
+          sed -i '/^options/s/$/ @arg@/' /boot/loader/entries/*.conf
+      fails: [kernels installed later, the boot menu timeout]
+    - name: grubby for the running kernel only, the rest in /etc/default/grub
+      do:
+        node1: |
+          grubby --update-kernel=/boot/vmlinuz-$(uname -r) --args="@arg@"
+          sed -i -e 's/^GRUB_CMDLINE_LINUX="\(.*\)"/GRUB_CMDLINE_LINUX="\1 @arg@"/' -e 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=@timeout@/' /etc/default/grub
+          grub2-mkconfig -o /boot/grub2/grub.cfg
+      fails: [kernels installed later]
+
+- id: dep-kernel-args
+  domain: deploy
+  title: Change what the boot loader starts
+  minutes: 5
+  uses: [grub]
+  vars:
+    op: [remove, change, older, newest]
+    r:
+      rows:
+        - {arg: quiet, key: loglevel, v1: "3", v2: "6"}
+        - {arg: mitigations=off, key: panic, v1: "30", v2: "90"}
+        - {arg: audit=0, key: panic, v1: "0", v2: "20"}
+        - {arg: nmi_watchdog=0, key: log_buf_len, v1: 1M, v2: 4M}
+        - {arg: transparent_hugepage=never, key: loglevel, v1: "7", v2: "4"}
+  text: |
+    {{if eq .op "remove" -}}
+    The kernels on node1 are started with the argument "@arg@".
+    Remove it from all installed kernels, for good: kernels that are installed
+    later must not get it either. All other arguments stay.
+    {{- else if eq .op "change" -}}
+    The kernels on node1 are started with "@key@=@v1@". Change the value to
+    @v2@ for all installed kernels, for good: kernels that are installed later
+    must get the new value too. All other arguments stay.
+    {{- else if eq .op "older" -}}
+    Two kernels are installed on node1, and it boots the newer one. Because of
+    a driver problem it has to boot the older one by default from now on.
+    Both kernels stay installed.
+    (In this lab the older one is a copy, so `uname -r` prints the same for
+    both. /proc/cmdline shows which one was booted.)
+    {{- else -}}
+    Two kernels are installed on node1, and it boots the older one by
+    default. Make it boot the newer one by default from now on. Both kernels
+    stay installed.
+    (In this lab the older one is a copy, so `uname -r` prints the same for
+    both. /proc/cmdline shows which one was booted.)
+    {{- end}}
+  setup:
+    node1: |
+      {{if eq .op "remove"}}
+      grubby --update-kernel=ALL --args="@arg@"
+      {{else if eq .op "change"}}
+      grubby --update-kernel=ALL --args="@key@=@v1@"
+      {{else}}
+      new=$(uname -r)
+      old=6.12.0-124.8.1.el10_1.x86_64
+      cd /boot
+      ln -f vmlinuz-$new vmlinuz-$old
+      ln -f initramfs-$new.img initramfs-$old.img
+      e=$(ls loader/entries/*-$new.conf)
+      sed "s/$new/$old/g" "$e" > "${e/$new/$old}"
+      ln -sfn $new /lib/modules/$old
+      grubby --set-default /boot/vmlinuz-{{if eq .op "older"}}$new{{else}}$old{{end}} >/dev/null
+      echo "/boot/vmlinuz-{{if eq .op "older"}}$old{{else}}$new{{end}}" > /etc/lab-agent/default-kernel
+      {{end}}
+      grubby --info=ALL | sed -n 's/^args="\(.*\)"$/\1/p' | head -1 > /etc/lab-agent/kernel-args
+      # GRUB cannot replay the XFS log: write everything out in case the next
+      # reboot is a press of the reset button.
+      sync; fsfreeze -f /boot; fsfreeze -u /boot
+  checks:
+    - name: no boot entry has "@arg@" any more
+      when: op=remove
+      run: |
+        m=$(grubby --info=ALL | sed -n 's/^args="\(.*\)"$/ \1 /p' | grep -cF ' @arg@ ')
+        [ "$m" = 0 ] || fail "$m boot entries still have it"
+      why: |
+        The arguments of the installed kernels are in /boot/loader/entries, one file for
+        each kernel. grubby(8) can show, add and remove them for one kernel or for ALL.
+        /etc/default/grub alone is only a template.
+    - name: "every boot entry has @key@=@v2@, and only that value"
+      when: op=change
+      run: |
+        while read -r args; do
+          got=$(echo "$args" | tr ' ' '\n' | grep '^@key@=' | tr '\n' ' ')
+          [ "$got" = "@key@=@v2@ " ] || fail "a boot entry has: ${got:-no @key@}"
+        done < <(grubby --info=ALL | sed -n 's/^args="\(.*\)"$/\1/p')
+      why: |
+        The arguments of the installed kernels are in /boot/loader/entries; `grubby
+        --info=ALL` shows them. If an argument is there twice, the old value has not
+        been replaced, only joined by the new one.
+    - name: "kernels installed later are started {{if eq .op \"remove\"}}without @arg@{{else}}with @key@=@v2@{{end}}"
+      when: op=remove|change
+      run: |
+        # What kernel-install gives a new kernel on RHEL 10.
+        if [ -f /etc/kernel/cmdline ]; then n=$(cat /etc/kernel/cmdline); else n=$(cat /proc/cmdline); fi
+        {{if eq .op "remove"}}
+        case " $n " in *" @arg@ "*) fail "a new kernel would be started with: $n";; esac
+        {{else}}
+        got=$(echo "$n" | tr ' ' '\n' | grep '^@key@=' | tr '\n' ' ')
+        [ "$got" = "@key@=@v2@ " ] || fail "a new kernel would be started with: $n"
+        {{end}}
+      why: |
+        A new kernel does not copy the entry of another one: it gets the arguments that are
+        in /etc/kernel/cmdline. If only the files in /boot/loader/entries were
+        changed, the next update brings the old state back. grubby changes both when it
+        works on ALL kernels.
+    - name: the other arguments are still there
+      when: op=remove|change
+      run: |
+        now=$(grubby --info=ALL | sed -n 's/^args="\(.*\)"$/ \1 /p' | head -1)
+        for a in $(cat /etc/lab-agent/kernel-args); do
+          case $a in {{if eq .op "remove"}}@arg@{{else}}@key@=*{{end}}) continue;; esac
+          case "$now" in *" $a "*) ;; *) fail "$a is missing now";; esac
+        done
+      why: |
+        Take away or change just the one argument. Others may be needed to boot at all or to
+        reach the console: compare `grubby --info=ALL` with /proc/cmdline of a boot
+        that worked.
+    - name: "the running kernel was booted {{if eq .op \"remove\"}}without @arg@{{else}}with @key@=@v2@{{end}}"
+      when: op=remove|change
+      after_reboot: true
+      run: |
+        {{if eq .op "remove"}}
+        ! sed 's/.*/ & /' /proc/cmdline | grep -qF ' @arg@ ' || fail "/proc/cmdline: $(cat /proc/cmdline)"
+        {{else}}
+        sed 's/.*/ & /' /proc/cmdline | grep -qF ' @key@=@v2@ ' || fail "/proc/cmdline: $(cat /proc/cmdline)"
+        {{end}}
+      why: |
+        /proc/cmdline holds the arguments this boot was started with. It changes only
+        with a reboot, and it shows the entry that was really used.
+    - name: "the default is the {{if eq .op \"older\"}}older{{else}}newer{{end}} kernel"
+      when: op=older|newest
+      run: |
+        want=$(cat /etc/lab-agent/default-kernel)
+        # grub.cfg names the default entry, or leaves it to the saved one.
+        d=$(sed -n 's/^\s*set default="\(.*\)"$/\1/p' /boot/grub2/grub.cfg | grep -vF '${next_entry}' | head -1)
+        case $d in
+          '${saved_entry}'|"") k=$(grubby --default-kernel);;
+          *[!0-9]*) k=$(grubby --info=ALL | awk -F'"' -v d="$d" '/^kernel=/{k=$2} (/^title=/ || /^id=/) && $2==d{print k; exit}');;
+          *) k=$(grubby --info="$d" | sed -n 's/^kernel="\(.*\)"$/\1/p');;
+        esac
+        [ "$k" = "$want" ] || fail "the default is ${k:-an entry that does not exist ($d)}"
+      why: |
+        The boot menu remembers its default entry in /boot/grub2/grubenv. grubby can show
+        the default kernel and set another one; it wants the path of the kernel file, as
+        `grubby --info=ALL` prints it. GRUB_DEFAULT in /etc/default/grub is another way,
+        but only after grub.cfg has been generated again.
+    - name: node1 has booted that kernel
+      when: op=older|newest
+      after_reboot: true
+      run: |
+        want=$(basename "$(cat /etc/lab-agent/default-kernel)")
+        grep -q "BOOT_IMAGE=[^ ]*/$want " /proc/cmdline || fail "it booted $(grep -o 'BOOT_IMAGE=[^ ]*' /proc/cmdline)"
+      why: |
+        Choosing an entry in the menu counts for one boot. BOOT_IMAGE in /proc/cmdline
+        shows which kernel file was loaded; the default decides about the next boots.
+        uname -r is no proof here: the older entry of this lab is a copy of the same
+        kernel under another name.
+    - name: both kernels are still installed
+      when: op=older|newest
+      run: |
+        [ "$(grubby --info=ALL | grep -c '^kernel=')" = 2 ] && [ "$(ls /boot/vmlinuz-6* | wc -l)" = 2 ] || fail "boot entries: $(grubby --info=ALL | grep '^kernel=' | tr '\n' ' ')"
+      why: |
+        Removing a kernel also changes what is booted, but then there is nothing to go
+        back to. Only the default entry has to change.
+  hints:
+    - "grubby --info=ALL lists the boot entries with their kernels and arguments. grubby --help lists the options."
+    - "{{if eq .op \"remove\"}}grubby --update-kernel=ALL --remove-args=...{{else if eq .op \"change\"}}grubby --update-kernel=ALL --args=... replaces the value of an argument that is already there.{{else}}grubby --set-default=/boot/vmlinuz-VERSION{{end}}"
+  solve:
+    node1: |
+      {{if eq .op "remove"}}
+      grubby --update-kernel=ALL --remove-args="@arg@"
+      {{else if eq .op "change"}}
+      grubby --update-kernel=ALL --args="@key@=@v2@"
+      {{else}}
+      grubby --info=ALL | grep -E '^(index|kernel)'
+      k=$(ls /boot/vmlinuz-6* | sort -V | {{if eq .op "older"}}head{{else}}tail{{end}} -1)
+      grubby --set-default "$k"
+      # After the reboot: grep -o 'BOOT_IMAGE=[^ ]*' /proc/cmdline
+      # Not uname -r: the older entry here is a copy of the same kernel.
+      {{end}}
+  explain: |
+    grubby works on the entries in /boot/loader/entries:
+      grubby --info=ALL                          everything
+      grubby --update-kernel=ALL --args="x=1"    add, or replace the value
+      grubby --update-kernel=ALL --remove-args="x"
+    With ALL it also changes /etc/kernel/cmdline, from which a new kernel gets
+    its arguments; with the path of one kernel it does not.
+      grubby --default-kernel, --set-default /boot/vmlinuz-...
+    The default is stored as saved_entry in /boot/grub2/grubenv, which is what
+    GRUB_DEFAULT=saved in /etc/default/grub refers to. After a kernel update
+    the new kernel becomes the default (/etc/sysconfig/kernel).
+    A fixed GRUB_DEFAULT=1 plus grub2-mkconfig works too, but 1 is a position:
+    after the next kernel update it is another kernel.
+    Verify after a reboot: cat /proc/cmdline. BOOT_IMAGE in it names the kernel
+    file. uname -r shows the version inside that file, which in this lab is the
+    same for both, because the older one is only a copy.
+  also:
+    - name: "through /etc/default/grub, or with grub2-set-default"
+      do:
+        node1: |
+          {{if eq .op "remove"}}
+          sed -i '/^GRUB_CMDLINE_LINUX=/s/ @arg@//' /etc/default/grub
+          grub2-mkconfig -o /boot/grub2/grub.cfg --update-bls-cmdline
+          {{else if eq .op "change"}}
+          sed -i '/^GRUB_CMDLINE_LINUX=/s/@key@=@v1@/@key@=@v2@/' /etc/default/grub
+          grub2-mkconfig -o /boot/grub2/grub.cfg --update-bls-cmdline
+          {{else}}
+          grub2-set-default {{if eq .op "older"}}1{{else}}0{{end}}
+          {{end}}
+    - name: GRUB_DEFAULT in /etc/default/grub
+      when: op=older|newest
+      do:
+        node1: |
+          sed -i 's/^GRUB_DEFAULT=.*/GRUB_DEFAULT={{if eq .op "older"}}1{{else}}0{{end}}/' /etc/default/grub
+          grub2-mkconfig -o /boot/grub2/grub.cfg
+  mistakes:
+    - name: only the entries of the installed kernels edited
+      when: op=remove|change
+      do:
+        node1: |
+          sed -i -e 's/ {{if eq .op "remove"}}@arg@{{else}}@key@=@v1@{{end}}//' {{if eq .op "change"}}-e '/^options/s/$/ @key@=@v2@/' {{end}}/boot/loader/entries/*.conf
+      fails: [kernels installed later]
+    - name: GRUB_DEFAULT changed, grub.cfg not generated again
+      when: op=older|newest
+      do:
+        node1: |
+          sed -i 's/^GRUB_DEFAULT=.*/GRUB_DEFAULT={{if eq .op "older"}}1{{else}}0{{end}}/' /etc/default/grub
+      fails: [the default is, node1 has booted that kernel]
+    - name: only /etc/default/grub edited and grub.cfg regenerated
+      when: op=remove
+      do:
+        node1: |
+          sed -i '/^GRUB_CMDLINE_LINUX=/s/ @arg@//' /etc/default/grub
+          grub2-mkconfig -o /boot/grub2/grub.cfg
+      fails: [no boot entry has, the running kernel was booted]
+    - name: the new value added next to the old one
+      when: op=change
+      do:
+        node1: |
+          sed -i '/^options/s/$/ @key@=@v2@/' /boot/loader/entries/*.conf
+      fails: [and only that value]
+    - name: the other kernel removed from the menu
+      when: op=older
+      do:
+        node1: |
+          rm -f /boot/loader/entries/*-"$(uname -r)".conf
+      fails: [both kernels are still installed]

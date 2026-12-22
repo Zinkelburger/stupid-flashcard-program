@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/term"
@@ -68,11 +71,62 @@ func writeJSON(path string, v any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	// A name of its own, so two programs writing at once cannot mix, and on
+	// the disk before it takes the old file's place.
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(f.Name())
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Chmod(0o644)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+var labLock struct {
+	sync.Mutex
+	depth int
+	file  *os.File
+}
+
+// lockLab keeps other copies of the program from starting or grading a task
+// on the same nodes. The lock ends with the process at the latest.
+func lockLab() (unlock func()) {
+	labLock.Lock()
+	defer labLock.Unlock()
+	if labLock.depth == 0 {
+		os.MkdirAll(labHome(), 0o755)
+		f, err := os.OpenFile(filepath.Join(labHome(), "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+		if err != nil {
+			die("%v", err)
+		}
+		if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+			info("waiting for the rhcsa-lab in another terminal to finish what it is doing...")
+			if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+				die("locking the lab: %v", err)
+			}
+		}
+		labLock.file = f
+	}
+	labLock.depth++
+	return func() {
+		labLock.Lock()
+		defer labLock.Unlock()
+		if labLock.depth--; labLock.depth == 0 {
+			labLock.file.Close()
+		}
+	}
 }
 
 func fileExists(path string) bool {
@@ -159,7 +213,13 @@ func (k *keyboard) Read(p []byte) (int, error) {
 			}
 		}
 	}
-	n := copy(p, k.pending)
+	// One line at a time: the editor of this prompt drops what follows its
+	// line, and pasted lines are meant for the next prompts.
+	line := k.pending
+	if i := bytes.IndexAny(line, "\r\n"); i >= 0 {
+		line = line[:i+1]
+	}
+	n := copy(p, line)
 	k.pending = k.pending[n:]
 	return n, nil
 }

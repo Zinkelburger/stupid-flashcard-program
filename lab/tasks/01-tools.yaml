@@ -5,155 +5,854 @@
   title: Pull lines out of a log with grep and redirection
   minutes: 5
   reboot: false
+  vars:
+    app: {pool: word}
+    lv: {rows: [{la: ERROR, lb: CRITICAL}, {la: WARNING, lb: CRITICAL}, {la: ERROR, lb: WARNING}]}
+    part: [slow, net, day]
+    net: [1, 2]
+    day: {int: [10, 26]}
+    cnt: [neither, anycase]
+    pat: {text: '{{if eq .part "slow"}}[0-9]{4,}ms${{else if eq .part "net"}}from 10\.0\.@net@\.{{else}}^2026-11-@day@{{end}}'}
   text: |
-    On node1 there is a log file, /var/log/lab/app.log.
+    On node1 there is a log file, /var/log/lab/@app@.log.
 
-    1. Write every line that contains ERROR or CRITICAL to /root/problems.txt,
+    1. Write every line that contains @la@ or @lb@ to /root/@app@-problems.txt,
        in the original order.
-    2. Requests that took a second or more end in a duration of four or more
+    {{if eq .part "slow"}}2. Requests that took a second or more end in a duration of four or more
        digits followed by "ms" (for example "took 1532ms"). Write those lines
-       to /root/slow.txt.
-    3. Write the number of lines that contain neither INFO nor DEBUG to
-       /root/count.txt (just the number).
+       to /root/@app@-part.txt.
+    {{else if eq .part "net"}}2. Write every line about a request from the network 10.0.@net@.0/24 (the
+       address after "from") to /root/@app@-part.txt.
+    {{else}}2. Write every line that was logged on 2026-11-@day@ to
+       /root/@app@-part.txt. The time of logging is at the start of the line.
+    {{end}}{{if eq .cnt "neither"}}3. Write the number of lines that contain neither INFO nor DEBUG to
+       /root/@app@-count.txt (just the number).
+    {{else}}3. Write the number of lines that contain the word "timeout", in upper or
+       lower case or a mix of them, to /root/@app@-count.txt (just the number).{{end}}
   setup:
     node1: |
       mkdir -p /var/log/lab
-      : > /var/log/lab/app.log
+      log=/var/log/lab/@app@.log
       levels=(INFO INFO DEBUG INFO WARNING INFO ERROR INFO DEBUG CRITICAL INFO INFO)
+      nets=(1 12 20 2 10 21 3)
       for i in $(seq 1 240); do
-        lvl=${levels[$(( (i * 7 + i / 5) % 12 ))]}
+        lvl=${levels[$(( (i * 7 + i / 12) % 12 ))]}
         ms=$(( (i * 137 + 11) % 2600 ))
-        printf '2026-11-%02d %02d:%02d:%02d %s request %d from 10.0.%d.%d took %dms\n' \
-          $(( i % 28 + 1 )) $(( i % 24 )) $(( i * 3 % 60 )) $(( i * 7 % 60 )) "$lvl" "$i" $(( i % 4 )) $(( i % 250 )) "$ms" >> /var/log/lab/app.log
-      done
-      rm -f /root/problems.txt /root/slow.txt /root/count.txt
+        t=$(( i * 158 ))
+        extra=
+        [ $(( i % 6 )) != 0 ] || extra=" via 10.0.$(( i / 6 % 3 )).1"
+        [ $(( i % 7 )) != 0 ] || extra="$extra retry of 2026-11-$(( i / 7 % 17 + 10 ))"
+        [ $(( i % 9 )) != 0 ] || extra="$extra waited $(( 1000 + i ))ms,"
+        [ $(( i % 8 )) != 3 ] || extra="$extra sent critical error and warning page"
+        [ $(( i % 11 )) != 0 ] || extra="$extra upstream timeout"
+        [ $(( i % 13 )) != 0 ] || extra="$extra Timeout"
+        [ $(( i % 17 )) != 0 ] || extra="$extra TIMEOUT"
+        printf '2026-11-%02d %02d:%02d:%02d %s request %d from 10.0.%d.%d%s took %dms\n' \
+          $(( t / 1440 + 1 )) $(( t / 60 % 24 )) $(( t % 60 )) $(( i * 7 % 60 )) "$lvl" "$i" ${nets[$(( (i * 3 + i / 7) % 7 ))]} $(( i % 250 )) "$extra" "$ms"
+      done > $log
+      # everything that is asked for has to occur, and something close to it too
+      has() { [ "$(grep -cE "$1" $log)" -ge 3 ] || { echo "the log has too few lines with $1"; exit 1; }; }
+      for l in INFO DEBUG @la@ @lb@ '@pat@' timeout Timeout TIMEOUT; do has "$l"; done
+      for l in @la@ @lb@; do [ -n "$(grep -E ' (INFO|DEBUG) ' $log | grep -i "$l")" ] || { echo "no lower-case $l"; exit 1; }; done
+      [ -n "$(grep -E '{{if eq .part "slow"}}[0-9]{4,}ms{{else if eq .part "net"}}10.0.@net@{{else}}2026-11-@day@{{end}}' $log | grep -vE '@pat@')" ] || { echo "nothing close to @pat@"; exit 1; }
+      rm -f /root/@app@-problems.txt /root/@app@-part.txt /root/@app@-count.txt
   checks:
-    - name: /root/problems.txt holds exactly the ERROR and CRITICAL lines
+    - name: /root/@app@-problems.txt holds exactly the @la@ and @lb@ lines
       run: |
-        [ -f /root/problems.txt ] || fail "/root/problems.txt does not exist"
-        diff <(grep -E 'ERROR|CRITICAL' /var/log/lab/app.log) /root/problems.txt >/dev/null || fail "content differs: expected $(grep -cE 'ERROR|CRITICAL' /var/log/lab/app.log) lines, found $(wc -l < /root/problems.txt)"
-    - name: /root/slow.txt holds exactly the lines ending in 4+ digits and "ms"
+        f=/root/@app@-problems.txt; log=/var/log/lab/@app@.log
+        [ -f $f ] || fail "$f does not exist"
+        diff <(grep -E '@la@|@lb@' $log) $f >/dev/null || fail "content differs: expected $(grep -cE '@la@|@lb@' $log) lines, found $(wc -l < $f)"
+      why: |
+        One pattern can hold two alternatives, but | only means "or" in extended
+        regular expressions. Compare "Basic vs Extended" in `man grep`. Too many
+        lines: did you ignore case? The log also has these words in lower case.
+        Every line twice, or in another order: the output of two commands was joined.
+    - name: '/root/@app@-part.txt holds exactly the {{if eq .part "slow"}}lines ending in 4+ digits and "ms"{{else if eq .part "net"}}requests from 10.0.@net@.0/24{{else}}lines logged on 2026-11-@day@{{end}}'
       run: |
-        [ -f /root/slow.txt ] || fail "/root/slow.txt does not exist"
-        diff <(grep -E '[0-9]{4,}ms$' /var/log/lab/app.log) /root/slow.txt >/dev/null || fail "content differs: expected $(grep -cE '[0-9]{4,}ms$' /var/log/lab/app.log) lines, found $(wc -l < /root/slow.txt)"
-    - name: /root/count.txt holds the count of lines with neither INFO nor DEBUG
+        f=/root/@app@-part.txt; log=/var/log/lab/@app@.log
+        [ -f $f ] || fail "$f does not exist"
+        diff <(grep -E '@pat@' $log) $f >/dev/null || fail "content differs: expected $(grep -cE '@pat@' $log) lines, found $(wc -l < $f)
+        first difference: $(diff <(grep -E '@pat@' $log) $f | sed -n 2p)"
+      why: |
+        {{if eq .part "slow"}}Some lines have a second duration in the middle. The pattern has to be tied to
+        the end of the line, and "four or more" needs a repetition count. Both are
+        under REGULAR EXPRESSIONS in `man grep`: Repetition and Anchoring.
+        {{else if eq .part "net"}}Look at lines that should not be there: 10.0.@net@0.x and 10.0.@net@2.x also begin
+        with "10.0.@net@", and some lines name a gateway after "via". The pattern has to
+        include what comes right before and right after the part you know.
+        In a pattern a dot matches any character unless you escape it.
+        {{else}}The same date also turns up later in some lines ("retry of ..."). The pattern
+        must only match at the start of the line: see Anchoring in `man grep`.
+        {{end}}
+    - name: /root/@app@-count.txt holds the count of lines {{if eq .cnt "neither"}}with neither INFO nor DEBUG{{else}}with "timeout" in any case{{end}}
       run: |
-        [ -f /root/count.txt ] || fail "/root/count.txt does not exist"
-        want=$(grep -vcE 'INFO|DEBUG' /var/log/lab/app.log)
-        got=$(tr -d '[:space:]' < /root/count.txt)
-        [ "$got" = "$want" ] || fail "found '$got'"
+        f=/root/@app@-count.txt; log=/var/log/lab/@app@.log
+        [ -f $f ] || fail "$f does not exist"
+        {{if eq .cnt "neither"}}want=$(grep -vcE 'INFO|DEBUG' $log){{else}}want=$(grep -ic timeout $log){{end}}
+        got=$(tr -d '[:space:]' < $f)
+        [ "$got" = "$want" ] || fail "found '$(head -c 80 $f)'"
+      why: |
+        {{if eq .cnt "neither"}}"Neither A nor B" is every line that does not match "A or B": one inverted
+        match. Inverting twice in separate commands and adding up counts lines twice.
+        {{else}}By default grep tells upper from lower case, so TIMEOUT and Timeout are
+        different words from timeout. One option switches that off.
+        {{end}}grep can count matching lines by itself; the options are under "Matching
+        Control" and "General Output Control" in `man grep`.
   hints:
     - "grep -E gives you alternation (a|b) and repetition ({4,}). `>` writes the matches to a file."
-    - "Anchor the duration to the end of the line with $, or 'took 153ms' style lines sneak in when a longer number appears elsewhere."
-    - "grep -v inverts the match and -c counts lines instead of printing them."
+    - '{{if eq .part "slow"}}Anchor the duration to the end of the line with $, or lines with a long duration in the middle sneak in.{{else if eq .part "net"}}Include the word "from" before the address and the (escaped) dot after the third number.{{else}}^ ties the pattern to the start of the line.{{end}}'
+    - '{{if eq .cnt "neither"}}grep -v inverts the match and{{else}}grep -i ignores case and{{end}} -c counts lines instead of printing them.'
   solve:
     node1: |
-      grep -E 'ERROR|CRITICAL' /var/log/lab/app.log > /root/problems.txt
-      grep -E '[0-9]{4,}ms$' /var/log/lab/app.log > /root/slow.txt
-      grep -Ev 'INFO|DEBUG' /var/log/lab/app.log | wc -l > /root/count.txt
+      grep -E '@la@|@lb@' /var/log/lab/@app@.log > /root/@app@-problems.txt
+      grep -E '@pat@' /var/log/lab/@app@.log > /root/@app@-part.txt
+      {{if eq .cnt "neither"}}grep -Ev 'INFO|DEBUG' /var/log/lab/@app@.log | wc -l > /root/@app@-count.txt
+      {{else}}grep -ic timeout /var/log/lab/@app@.log > /root/@app@-count.txt
+      {{end}}
   explain: |
     -E switches grep to extended regular expressions, so | and {4,} work
     without backslashes. $ anchors to the end of the line, ^ to the start.
     -v inverts, -c counts, -i ignores case. Quote the pattern so the shell
     leaves it alone. `man grep` has the whole list; search it with /REGULAR.
+  also:
+    - name: awk and several -e patterns instead of grep -E
+      do:
+        node1: |
+          cd /var/log/lab
+          cat @app@.log | grep -e @la@ -e @lb@ | tee /root/@app@-problems.txt >/dev/null
+          {{if eq .part "slow"}}awk '{d=$NF; sub("ms","",d); if (d+0 >= 1000) print}' @app@.log > /root/@app@-part.txt
+          {{else if eq .part "net"}}awk '{for (i=1;i<NF;i++) if ($i=="from" && index($(i+1),"10.0.@net@.")==1) {print; next}}' @app@.log > /root/@app@-part.txt
+          {{else}}awk '$1=="2026-11-@day@"' @app@.log > /root/@app@-part.txt
+          {{end}}{{if eq .cnt "neither"}}grep -v INFO @app@.log | grep -v DEBUG | wc -l > /root/@app@-count.txt
+          {{else}}awk 'tolower($0) ~ /timeout/ {n++} END{print n}' @app@.log > /root/@app@-count.txt
+          {{end}}
+  mistakes:
+    - name: patterns not anchored, the count is case-sensitive or of the wrong lines
+      do:
+        node1: |
+          cd /var/log/lab
+          grep -E '@la@|@lb@' @app@.log > /root/@app@-problems.txt
+          grep -E '{{if eq .part "slow"}}[0-9]{4,}ms{{else if eq .part "net"}}10.0.@net@{{else}}2026-11-@day@{{end}}' @app@.log > /root/@app@-part.txt
+          grep -c {{if eq .cnt "neither"}}-E 'INFO|DEBUG'{{else}}timeout{{end}} @app@.log > /root/@app@-count.txt
+      fails: [/root/@app@-part.txt holds, /root/@app@-count.txt holds]
+    - name: only one of the two levels, and of the count's two conditions only one spelling
+      do:
+        node1: |
+          cd /var/log/lab
+          grep @lb@ @app@.log > /root/@app@-problems.txt
+          grep {{if eq .cnt "neither"}}-vc INFO{{else}}-c TIMEOUT{{end}} @app@.log > /root/@app@-count.txt
+      fails: [/root/@app@-problems.txt holds, /root/@app@-count.txt holds]
+    - name: only the first of the two levels
+      do:
+        node1: |
+          grep @la@ /var/log/lab/@app@.log > /root/@app@-problems.txt
+      fails: [/root/@app@-problems.txt holds]
+    - name: ignoring case where the level was asked, and | without -E for the rest
+      do:
+        node1: |
+          cd /var/log/lab
+          grep -iE '@la@|@lb@' @app@.log > /root/@app@-problems.txt
+          grep -E '@pat@' @app@.log > /root/@app@-part.txt
+          grep -v 'INFO|DEBUG' @app@.log | wc -l > /root/@app@-count.txt
+      fails: [/root/@app@-problems.txt holds, /root/@app@-count.txt holds]
+
+- id: tools-redirect
+  domain: tools
+  title: Send output and errors to files
+  minutes: 4
+  reboot: false
+  vars:
+    cmd: {pool: word}
+    how: [split, both, append, errappend]
+    pipe: [sort, errcount]
+    n: {int: [5, 9]}
+  text: |
+    On node1 the command /usr/local/bin/@cmd@-report writes a report to standard
+    output and warnings to standard error.
+
+    1. Run it once for this step (running it again for step 2 is fine), so that
+    {{if eq .how "split"}}     - its standard output ends up in /root/@cmd@.out
+         - its standard error ends up in /root/@cmd@.err
+    {{else if eq .how "both"}}     - its standard output and its standard error both end up in
+           /root/@cmd@.log
+    {{else if eq .how "append"}}     - its standard output and its standard error are both added to the end of
+           /root/@cmd@.log, which already exists; what is in the file stays
+    {{else}}     - its standard output ends up in /root/@cmd@.out, replacing what is in
+           that file now
+         - its standard error is added to the end of /root/@cmd@.err; what is in
+           that file stays
+    {{end}}
+    {{if eq .pipe "sort"}}2. Write the lines of its standard output, sorted alphabetically and without
+       duplicates, to /root/@cmd@.sorted. No warnings in that file.
+    {{else}}2. Write the number of lines that it sends to standard error to
+       /root/@cmd@.warnings (just the number).{{end}}
+  setup:
+    node1: |
+      cat > /usr/local/bin/@cmd@-report <<'EOF'
+      #!/bin/bash
+      # prints a report on stdout and warnings on stderr
+      echo "@cmd@ report @NONCE@"
+      for i in $(seq 1 @n@); do
+          echo "host$(( i * 7 % 5 )) checked"
+          if [ $(( i % 3 )) != 0 ]; then
+              echo "warning: host$i is slow @NONCE@" >&2
+          fi
+      done
+      echo "end of report"
+      EOF
+      chmod 755 /usr/local/bin/@cmd@-report
+      rm -f /root/@cmd@.*
+      {{if eq .how "append"}}echo "earlier entry @NONCE@" > /root/@cmd@.log
+      {{else if eq .how "errappend"}}echo "earlier report" > /root/@cmd@.out
+      echo "earlier entry @NONCE@" > /root/@cmd@.err
+      {{end}}
+  checks:
+    - name: '{{if eq .how "split" "errappend"}}/root/@cmd@.out holds the standard output and nothing else{{else}}/root/@cmd@.log holds the standard output{{end}}'
+      run: |
+        {{if eq .how "split" "errappend"}}f=/root/@cmd@.out{{else}}f=/root/@cmd@.log{{end}}
+        [ -f $f ] || fail "$f does not exist"
+        want=$(/usr/local/bin/@cmd@-report 2>/dev/null)
+        {{if eq .how "split" "errappend"}}got=$(cat $f){{else}}got=$(grep -v -e '^warning: ' -e '^earlier entry' $f){{end}}
+        [ "$got" = "$want" ] || fail "$f: expected $(echo "$want" | wc -l) lines of output, found $(echo -n "$got" | grep -c '') ($(grep -c '^warning: ' $f) warnings in the file)"
+      why: |
+        `>` redirects file descriptor 1, standard output, and empties the file first;
+        `>>` adds to it. Descriptor 2 is not touched by either. If lines are there
+        twice, the command ran more than once{{if eq .how "append"}}: put the file back to its old content
+        first{{end}}. If some are missing, two redirections opened the same file separately
+        and overwrote each other.
+        REDIRECTION in `man bash` explains all of them.
+    - name: '/root/@cmd@.{{if eq .how "split" "errappend"}}err{{else}}log{{end}} holds the warnings'
+      run: |
+        f=/root/@cmd@.{{if eq .how "split" "errappend"}}err{{else}}log{{end}}
+        [ -f $f ] || fail "$f does not exist"
+        want=$(/usr/local/bin/@cmd@-report 2>&1 >/dev/null)
+        got=$({{if eq .how "split" "errappend"}}grep -v '^earlier entry' $f{{else}}grep '^warning: ' $f{{end}})
+        [ "$got" = "$want" ] || fail "$f: expected $(echo "$want" | wc -l) warning lines, found $(echo -n "$got" | grep -c '')$([ "$(echo "$got" | sort -u)" != "$(echo "$want" | sort -u)" ] || echo ' (the right ones, but more than once)')"
+      why: |
+        Standard error is file descriptor 2 and needs a redirection of its own.
+        {{if eq .how "split"}}Lines there twice? The command ran twice, and >> kept the first run's lines:
+        empty the file and run it once.
+        {{else}}Lines there twice? The command ran more than once and each run added its lines:
+        put the file back to what it was and run it once.
+        {{end}}        Redirections are processed from left to right: `2>&1` makes 2 go where 1
+        goes at that moment, so it matters what stands before it.
+        See REDIRECTION in `man bash`.
+    - name: '/root/@cmd@.{{if eq .how "append"}}log{{else}}err{{end}} still begins with the earlier entry'
+      when: how=append|errappend
+      run: |
+        f=/root/@cmd@.{{if eq .how "append"}}log{{else}}err{{end}}
+        [ "$(head -1 $f 2>/dev/null)" = "earlier entry @NONCE@" ] || fail "first line: '$(head -1 $f 2>&1)'"
+      why: |
+        A single > empties the file before the command even starts. Adding to the end
+        takes the doubled form, for standard error as well. The lost line was
+        "earlier entry @NONCE@"; put it back before you try again.
+    - name: /root/@cmd@.sorted holds the output sorted, without duplicates or warnings
+      when: pipe=sort
+      run: |
+        f=/root/@cmd@.sorted
+        [ -f $f ] || fail "$f does not exist"
+        want=$(/usr/local/bin/@cmd@-report 2>/dev/null | sort -u)
+        [ "$(LC_ALL=C sort $f)" = "$want" ] || fail "expected $(echo "$want" | wc -l) different lines, found $(wc -l < $f) lines"
+        sort -c $f 2>/dev/null || LC_ALL=en_US.UTF-8 sort -c $f 2>/dev/null || fail "the file is not sorted"
+      why: |
+        A pipe carries standard output only. sort puts equal lines next to each other
+        and can drop the repeats itself; uniq alone only removes repeats that are
+        already neighbours. See `man sort`, `man uniq`.
+    - name: /root/@cmd@.warnings holds the number of lines on standard error
+      when: pipe=errcount
+      run: |
+        f=/root/@cmd@.warnings
+        [ -f $f ] || fail "$f does not exist"
+        want=$(/usr/local/bin/@cmd@-report 2>&1 >/dev/null | wc -l)
+        [ "$(tr -d '[:space:]' < $f)" = "$want" ] || fail "found '$(head -c 80 $f)'"
+      why: |
+        A pipe carries standard output only, so standard error has to be sent there
+        and the normal output somewhere else, in that order. Counting the lines of a
+        file that holds only the errors works too.
+        See Pipelines and REDIRECTION in `man bash`.
+  hints:
+    - "1 is standard output, 2 is standard error. > overwrites, >> appends, and both take a number in front: 2>, 2>>."
+    - '{{if eq .how "both" "append"}}Both into one file: redirect 1 to the file first, then 2>&1. bash also has &> and &>>.{{else}}Two redirections on one command line, each to its own file.{{end}}'
+    - '{{if eq .pipe "sort"}}command 2>/dev/null | sort -u > file{{else}}command 2>&1 >/dev/null | wc -l counts only what goes to standard error.{{end}}'
+  solve:
+    node1: |
+      {{if eq .how "split"}}@cmd@-report > /root/@cmd@.out 2> /root/@cmd@.err
+      {{else if eq .how "both"}}@cmd@-report > /root/@cmd@.log 2>&1
+      {{else if eq .how "append"}}@cmd@-report >> /root/@cmd@.log 2>&1
+      {{else}}@cmd@-report > /root/@cmd@.out 2>> /root/@cmd@.err
+      {{end}}{{if eq .pipe "sort"}}@cmd@-report 2>/dev/null | sort -u > /root/@cmd@.sorted
+      {{else}}@cmd@-report 2>&1 >/dev/null | wc -l > /root/@cmd@.warnings
+      {{end}}
+  explain: |
+    > file        stdout, overwrite        >> file       stdout, append
+    2> file       stderr, overwrite        2>> file      stderr, append
+    > file 2>&1   both (also &> file)      >> file 2>&1  both, append
+    2>&1 means "send 2 to wherever 1 goes now", so `2>&1 > file` leaves the
+    errors on the terminal. That same order is useful with a pipe:
+    `cmd 2>&1 >/dev/null | wc -l` pipes only the errors.
+  also:
+    - name: bash shorthand, tee and temporary files
+      do:
+        node1: |
+          c=/usr/local/bin/@cmd@-report
+          {{if eq .how "split"}}$c 2>/root/@cmd@.err | tee /root/@cmd@.out >/dev/null
+          {{else if eq .how "both"}}$c &> /root/@cmd@.log
+          {{else if eq .how "append"}}$c 2>&1 | tee -a /root/@cmd@.log >/dev/null
+          {{else}}$c 2>/tmp/e >/root/@cmd@.out; cat /tmp/e >> /root/@cmd@.err
+          {{end}}{{if eq .pipe "sort"}}$c 2>/dev/null | sort | uniq > /root/@cmd@.sorted
+          {{else}}$c 2>/tmp/e >/dev/null; grep -c . /tmp/e > /root/@cmd@.warnings
+          {{end}}
+  mistakes:
+    - name: only standard output is redirected, and the pipe gets everything
+      do:
+        node1: |
+          c=/usr/local/bin/@cmd@-report
+          {{if eq .how "split" "errappend"}}$c > /root/@cmd@.out{{else}}$c 2>&1 >> /root/@cmd@.log{{end}}
+          {{if eq .pipe "sort"}}$c 2>&1 | sort -u > /root/@cmd@.sorted{{else}}$c 2>&1 | wc -l > /root/@cmd@.warnings{{end}}
+      fails: [holds the warnings, '{{if eq .pipe "sort"}}holds the output sorted{{else}}holds the number of lines{{end}}']
+    - name: a file that should have been added to is overwritten
+      when: how=append|errappend
+      do:
+        node1: |
+          c=/usr/local/bin/@cmd@-report
+          {{if eq .how "append"}}$c > /root/@cmd@.log 2>&1{{else}}$c > /root/@cmd@.out 2> /root/@cmd@.err{{end}}
+      fails: [still begins with the earlier entry]
+    - name: uniq without sort
+      when: pipe=sort
+      do:
+        node1: |
+          @cmd@-report 2>/dev/null | uniq > /root/@cmd@.sorted
+      fails: [holds the output sorted]
 
 - id: tools-tar
   domain: tools
   title: Archive and compress with tar
   minutes: 5
   reboot: false
+  vars:
+    name: {pool: word}
+    dir: {pool: dir}
+    c: {rows: [{comp: gzip, ext: gz, flag: z}, {comp: bzip2, ext: bz2, flag: j}, {comp: xz, ext: xz, flag: J}]}
+    s: {rows: [{base: ssh, skip: .pub}, {base: pam.d, skip: -auth}, {base: security, skip: .conf}]}
+    how: [full, rel, skip]
+    c2: {rows: [{ext2: gz, flag2: z}, {ext2: bz2, flag2: j}, {ext2: xz, flag2: J}]}
+    do2: [all, one, list]
   text: |
     On node1:
 
-    1. Create /root/sysconfig.tar.bz2, a bzip2-compressed tar archive of the
-       directory /etc/sysconfig.
-    2. /opt/lab/release.tar.gz is a gzip-compressed archive. Extract it into
-       the directory /opt/release (create it), so that the file ends up at
-       /opt/release/app/VERSION.
+    1. Create /root/@name@.tar.@ext@, a @comp@-compressed tar archive of the
+       directory /etc/@base@.
+    {{if eq .how "rel"}}   The names in the archive start with @base@/, not with etc/.
+    {{else if eq .how "skip"}}   Leave out the files whose names end in @skip@.
+    {{end}}{{if eq .do2 "all"}}2. /opt/lab/@name@-release.tar.@ext2@ is a compressed archive. Extract it
+       into the directory /opt/@dir@ (create it), so that the file ends up at
+       /opt/@dir@/app/VERSION.
+    {{else if eq .do2 "one"}}2. /opt/lab/@name@-release.tar.@ext2@ is a compressed archive. Extract only
+       the file app/etc/app.conf from it, into the directory /opt/@dir@ (create
+       it), so that it ends up at /opt/@dir@/app/etc/app.conf. Nothing else
+       from the archive may be in /opt/@dir@.
+    {{else}}2. /opt/lab/@name@-release.tar.@ext2@ is a compressed archive. Write the
+       names of everything in it, one per line, to /root/@name@-members.txt.
+       Do not change the archive.{{end}}
   setup:
     node1: |
-      rm -rf /opt/lab/build /opt/release /root/sysconfig.tar.bz2
-      mkdir -p /opt/lab/build/app/bin
-      echo "release @NONCE@" > /opt/lab/build/app/VERSION
-      echo '#!/bin/sh' > /opt/lab/build/app/bin/run
-      tar -czf /opt/lab/release.tar.gz -C /opt/lab/build app
-      rm -rf /opt/lab/build
+      rm -rf /opt/@dir@ /root/@name@.tar.* /root/@name@-members.txt
+      b=$(mktemp -d)
+      mkdir -p /opt/lab $b/app/bin $b/app/etc $b/docs
+      echo "release @NONCE@" > $b/app/VERSION
+      echo "conf @NONCE@" > $b/app/etc/app.conf
+      echo '#!/bin/sh' > $b/app/bin/run
+      echo "read me" > "$b/docs/README-@NONCE@"
+      tar -c@flag2@f /opt/lab/@name@-release.tar.@ext2@ -C $b app docs
+      rm -rf $b
+      cd /etc; find @base@ -type f | sort > /etc/lab-agent/@name@.members
   checks:
-    - name: /root/sysconfig.tar.bz2 is bzip2-compressed
+    - name: /root/@name@.tar.@ext@ is @comp@-compressed
       run: |
-        [ -f /root/sysconfig.tar.bz2 ] || fail "file does not exist"
-        bzip2 -t /root/sysconfig.tar.bz2 2>/dev/null || fail "not bzip2 data (file says: $(file -b /root/sysconfig.tar.bz2))"
-    - name: the archive contains /etc/sysconfig
+        f=/root/@name@.tar.@ext@
+        [ -f $f ] || fail "$f does not exist"
+        @comp@ -t < $f 2>/dev/null || fail "not @comp@ data (file says: $(file -b $f))"
+      why: |
+        The name of the file does not decide how it is compressed. `file ARCHIVE`
+        tells you what is really in there. When creating, tar has one option letter
+        per compression program: see "Compression options" in `man tar`.
+    - name: 'the archive contains the files of /etc/@base@{{if eq .how "skip"}} that were asked for{{end}}'
       run: |
-        tar -tf /root/sysconfig.tar.bz2 2>/dev/null | grep -Eq '^/?etc/sysconfig/.+' || fail "no etc/sysconfig/... members in the archive"
-    - name: /opt/release/app/VERSION was extracted
+        got=$(tar -tf /root/@name@.tar.@ext@ 2>/dev/null | sed -E 's#^(\./|/)*##; s#^etc/##' | sort)
+        [ -n "$got" ] || fail "tar cannot list the archive, or it is empty"
+        missing=$(comm -23 <({{if eq .how "skip"}}grep -v -e '@skip@$' {{else}}cat {{end}}/etc/lab-agent/@name@.members) <(echo "$got"))
+        [ -z "$missing" ] || fail "not in the archive: $(echo "$missing" | head -3 | tr '\n' ' ')"
+      why: |
+        List what is inside with t instead of c or x: `tar -tf ARCHIVE`. The names to
+        archive come last on the command line, after the options and the archive's
+        own name. An archive of single files made with a * misses hidden files and
+        loses the directory name.
+    - name: 'the names in the archive start with @base@/'
+      when: how=rel
       run: |
-        grep -qx 'release @NONCE@' /opt/release/app/VERSION 2>/dev/null || fail "/opt/release/app/VERSION is missing or has the wrong content"
+        bad=$(tar -tf /root/@name@.tar.@ext@ 2>&1 | grep -Ev '^(\./)?@base@(/|$)' | grep -vx './' | head -2)
+        [ -z "$bad" ] || fail "found: $bad"
+      why: |
+        tar stores names the way you gave them (minus a leading /). To get names that
+        start with @base@/, tar has to work from /etc: go there first, or let an
+        option do it. Look for "directory" in `man tar`.
+    - name: 'no file ending in @skip@ is in the archive'
+      when: how=skip
+      run: |
+        [ -f /root/@name@.tar.@ext@ ] || fail "there is no archive"
+        bad=$(tar -tf /root/@name@.tar.@ext@ 2>&1 | grep -e '@skip@$' | head -3)
+        [ -z "$bad" ] || fail "found: $(echo $bad)"
+      why: |
+        tar can leave out names that match a pattern. Two traps: quote the pattern so
+        the shell does not expand it, and put the option before the directory it
+        applies to. See --exclude in `man tar`.
+    - name: /opt/@dir@/app/VERSION was extracted
+      when: do2=all
+      run: |
+        grep -qx 'release @NONCE@' /opt/@dir@/app/VERSION 2>/dev/null || fail "/opt/@dir@/app/VERSION is missing or has the wrong content$(find / -xdev -path '*/app/VERSION' -printf ' (found %p)' 2>/dev/null)"
+        [ -f /opt/@dir@/docs/README-@NONCE@ ] || fail "/opt/@dir@/docs was not extracted"
+      why: |
+        tar extracts into the current directory unless you tell it where to go, and
+        the names in the archive (list them with t) are added to that. The target
+        directory has to exist first. Look for "directory" in `man tar`.
+    - name: only app/etc/app.conf was extracted, into /opt/@dir@
+      when: do2=one
+      run: |
+        grep -qx 'conf @NONCE@' /opt/@dir@/app/etc/app.conf 2>/dev/null || fail "/opt/@dir@/app/etc/app.conf is missing or has the wrong content"
+        more=$(find /opt/@dir@ -type f ! -path '*/app/etc/app.conf' | head -3)
+        [ -z "$more" ] || fail "also there: $(echo $more)"
+      why: |
+        When you extract, names after the archive select members; without any you get
+        everything. The name must be written exactly as `tar -tf` shows it, and the
+        directories in it are created below the place where you extract.
+    - name: /root/@name@-members.txt lists what is in the archive
+      when: do2=list
+      run: |
+        f=/root/@name@-members.txt
+        [ -f $f ] || fail "$f does not exist"
+        diff <(tar -tf /opt/lab/@name@-release.tar.@ext2@ | sort) <(sort $f) >/dev/null || fail "the list differs from the archive's contents; it starts with: $(head -2 $f | tr '\n' ' ')"
+      why: |
+        tar can list an archive without extracting it. Names only, one per line, is
+        the plain form; with -v you get an `ls -l` style listing instead, which is not
+        what was asked. See the main operation modes in `man tar`.
   hints:
     - "tar: c creates, x extracts, t lists, f names the archive. The compression letter: z gzip, j bzip2, J xz."
-    - "-C DIR makes tar change into DIR before extracting. The directory has to exist."
+    - '{{if eq .do2 "list"}}tar -tf ARCHIVE prints the names; redirect that.{{else}}-C DIR makes tar change into DIR before extracting. The directory has to exist.{{end}}'
+    - '{{if eq .how "rel"}}-C /etc also works when creating: then name just @base@.{{else if eq .how "skip"}}--exclude="*@skip@" before the directory name.{{end}}'
   solve:
     node1: |
-      tar -cjf /root/sysconfig.tar.bz2 /etc/sysconfig
-      mkdir -p /opt/release
-      tar -xzf /opt/lab/release.tar.gz -C /opt/release
+      {{if eq .how "full"}}tar -c@flag@f /root/@name@.tar.@ext@ /etc/@base@
+      {{else if eq .how "rel"}}tar -c@flag@f /root/@name@.tar.@ext@ -C /etc @base@
+      {{else}}tar -c@flag@f /root/@name@.tar.@ext@ --exclude='*@skip@' /etc/@base@
+      {{end}}{{if eq .do2 "all"}}mkdir -p /opt/@dir@
+      tar -x@flag2@f /opt/lab/@name@-release.tar.@ext2@ -C /opt/@dir@
+      {{else if eq .do2 "one"}}mkdir -p /opt/@dir@
+      tar -x@flag2@f /opt/lab/@name@-release.tar.@ext2@ -C /opt/@dir@ app/etc/app.conf
+      {{else}}tar -tf /opt/lab/@name@-release.tar.@ext2@ > /root/@name@-members.txt
+      {{end}}
   explain: |
     The f option must be followed directly by the archive name. tar strips the
-    leading / when creating, so members are stored as etc/sysconfig/...
+    leading / when creating, so members are stored as etc/@base@/...; with
+    -C /etc and the name @base@ they are stored as @base@/...
     When extracting, modern tar detects the compression itself (tar -xf works
-    for all three), but when creating you have to say which one: -z, -j or -J.
+    for all three), but when creating you have to say which one: -z, -j or -J
+    (or -a, which goes by the file name).
     Check with `tar -tf archive | head` and `file archive`.
+  also:
+    - name: long options, working from inside the directories, compressing separately
+      do:
+        node1: |
+          cd /etc
+          tar -cf /root/@name@.tar {{if eq .how "skip"}}--exclude '*@skip@' {{end}}./@base@
+          @comp@ /root/@name@.tar
+          {{if eq .do2 "list"}}tar --list --file /opt/lab/@name@-release.tar.@ext2@ | sort > /root/@name@-members.txt
+          {{else}}mkdir /opt/@dir@; cd /opt/@dir@
+          tar --extract --file=/opt/lab/@name@-release.tar.@ext2@
+          {{if eq .do2 "one"}}rm -rf docs app/bin app/VERSION{{end}}
+          {{end}}
+  mistakes:
+    - name: the wrong compression letter for the name
+      when: comp=bzip2|xz
+      do:
+        node1: |
+          tar -czf /root/@name@.tar.@ext@ /etc/@base@
+      fails: [-compressed]
+    - name: extracted without saying where
+      when: do2=all|one
+      do:
+        node1: |
+          mkdir /opt/@dir@; cd /root
+          tar -xf /opt/lab/@name@-release.tar.@ext2@
+      fails: ['{{if eq .do2 "all"}}VERSION was extracted{{else}}only app/etc/app.conf{{end}}']
+    - name: full path where names relative to /etc were asked
+      when: how=rel
+      do:
+        node1: |
+          tar -c@flag@f /root/@name@.tar.@ext@ /etc/@base@
+      fails: [the names in the archive start with]
+    - name: the files that should be left out are in
+      when: how=skip
+      do:
+        node1: |
+          tar -c@flag@f /root/@name@.tar.@ext@ /etc/@base@
+      fails: [no file ending in]
+
+- id: tools-compress
+  domain: tools
+  title: Compress and uncompress single files
+  minutes: 4
+  reboot: false
+  vars:
+    dir: {pool: word}
+    c: {rows: [{comp: gzip, ext: gz}, {comp: bzip2, ext: bz2}]}
+    keep: ["yes", "no"]
+    u: {rows: [{ucomp: bzip2, uext: bz2}, {ucomp: gzip, uext: gz}, {ucomp: xz, uext: xz}]}
+    ukeep: ["yes", "no"]
+    z: {rows: [{zcomp: gzip, zext: gz, zpre: z}, {zcomp: bzip2, zext: bz2, zpre: bz}, {zcomp: xz, zext: xz, zpre: xz}]}
+    what: [FAILED, DENIED, REFUSED]
+  text: |
+    On node1, in the directory /opt/lab/@dir@:
+
+    1. Compress big.log with @comp@. The result is big.log.@ext@
+       {{if eq .keep "yes"}}and big.log itself stays as it is.{{else}}and big.log itself is gone.{{end}}
+    2. Uncompress data.csv.@uext@. The result is data.csv
+       {{if eq .ukeep "yes"}}and data.csv.@uext@ stays as well.{{else}}and data.csv.@uext@ is gone.{{end}}
+    3. Write the number of lines in old.log.@zext@ that contain @what@ to
+       /root/@dir@-count.txt (just the number). old.log.@zext@ stays compressed,
+       and there is no uncompressed copy of it in /opt/lab/@dir@.
+  setup:
+    node1: |
+      rm -rf /opt/lab/@dir@ /root/@dir@-count.txt
+      mkdir -p /opt/lab/@dir@
+      cd /opt/lab/@dir@
+      for i in $(seq 1 3000); do echo "$i @NONCE@ entry"; done > big.log
+      for i in $(seq 1 500); do echo "$i,@NONCE@,$(( i * 31 % 97 ))"; done > data.csv
+      r=(OK FAILED OK DENIED OK OK REFUSED OK FAILED DENIED FAILED)
+      for i in $(seq 1 700); do echo "login $i ${r[$(( i * 3 % 11 ))]}"; done > old.log
+      sha256sum big.log data.csv old.log > /etc/lab-agent/@dir@.sum
+      grep -c @what@ old.log > /etc/lab-agent/@dir@.count
+      @ucomp@ data.csv
+      @zcomp@ old.log
+  checks:
+    - name: big.log.@ext@ is big.log compressed with @comp@
+      run: |
+        cd /opt/lab/@dir@
+        [ -f big.log.@ext@ ] || fail "big.log.@ext@ does not exist; there is: $(ls | tr '\n' ' ')"
+        @comp@ -t < big.log.@ext@ 2>/dev/null || fail "big.log.@ext@ is not @comp@ data ($(file -b big.log.@ext@))"
+        [ "$(@comp@ -dc < big.log.@ext@ | sha256sum | cut -d' ' -f1)" = "$(awk '$2=="big.log"{print $1}' /etc/lab-agent/@dir@.sum)" ] || fail "it does not uncompress to the original big.log"
+      why: |
+        Each program makes its own format and adds its own ending: `file NAME` shows
+        what a file really is. Renaming a file does not compress it, and tar is not
+        needed for a single file.
+    - name: 'big.log {{if eq .keep "yes"}}is still there, unchanged{{else}}is gone{{end}}'
+      run: |
+        cd /opt/lab/@dir@
+        {{if eq .keep "yes"}}[ -f big.log ] || fail "big.log is gone"
+        grep ' big.log$' /etc/lab-agent/@dir@.sum | sha256sum -c --status || fail "big.log has changed"
+        {{else}}[ -e big.log.@ext@ ] || fail "there is no big.log.@ext@ yet"
+        [ ! -e big.log ] || fail "big.log is still there"
+        {{end}}
+      why: |
+        gzip, bzip2 and xz replace the file they work on. When both are wanted there
+        is an option to keep the input, the same letter for all three, or you can
+        write to standard output and redirect it. See `man @comp@`.
+    - name: data.csv is uncompressed
+      run: |
+        cd /opt/lab/@dir@
+        [ -f data.csv ] || fail "data.csv does not exist; there is: $(ls | tr '\n' ' ')"
+        grep ' data.csv$' /etc/lab-agent/@dir@.sum | sha256sum -c --status || fail "data.csv does not have the original content ($(file -b data.csv))"
+      why: |
+        The ending tells you which program made it, and that same program has an option
+        to go back (it also has a second name for that, listed at the top of its man
+        page: `man @ucomp@`).
+    - name: 'data.csv.@uext@ {{if eq .ukeep "yes"}}is still there{{else}}is gone{{end}}'
+      run: |
+        cd /opt/lab/@dir@
+        [ -e data.csv ] || fail "data.csv is not there yet"
+        {{if eq .ukeep "yes"}}[ -f data.csv.@uext@ ] || fail "data.csv.@uext@ is gone"
+        @ucomp@ -t < data.csv.@uext@ 2>/dev/null || fail "data.csv.@uext@ is no longer @ucomp@ data"
+        {{else}}[ ! -e data.csv.@uext@ ] || fail "data.csv.@uext@ is still there"
+        {{end}}
+      why: |
+        Uncompressing also replaces the input file, unless you ask to keep it or have
+        the result written to standard output. Read the task again: should the
+        compressed file stay or not?
+    - name: /root/@dir@-count.txt holds the number of @what@ lines
+      run: |
+        f=/root/@dir@-count.txt
+        [ -f $f ] || fail "$f does not exist"
+        [ "$(tr -d '[:space:]' < $f)" = "$(cat /etc/lab-agent/@dir@.count)" ] || fail "found '$(head -c 80 $f)'"
+      why: |
+        grep on the compressed file searches the compressed bytes. Each compression
+        program comes with a variant of cat that prints the uncompressed text, and one
+        of grep. `man -k compressed` lists them.
+    - name: old.log.@zext@ is still compressed
+      run: |
+        cd /opt/lab/@dir@
+        [ -f old.log.@zext@ ] || fail "old.log.@zext@ is gone$([ ! -e old.log ] || echo '; there is an uncompressed old.log')"
+        @zcomp@ -t < old.log.@zext@ 2>/dev/null || fail "old.log.@zext@ is no longer @zcomp@ data"
+        [ ! -e old.log ] || fail "there is an uncompressed old.log"
+        [ -f /root/@dir@-count.txt ] || fail "nothing has been counted yet"
+      why: |
+        You can read a compressed file without uncompressing it on disk: the program
+        writes the text to standard output and leaves the file alone. Compress old.log
+        again with @zcomp@ if you uncompressed it.
+  hints:
+    - "gzip, bzip2 and xz share their options: -d uncompresses, -k keeps the input file, -c writes to standard output."
+    - "gunzip, bunzip2 and unxz are the same as -d."
+    - "zcat, bzcat and xzcat print the text; zgrep, bzgrep and xzgrep search it."
+  solve:
+    node1: |
+      cd /opt/lab/@dir@
+      @comp@ {{if eq .keep "yes"}}-k {{end}}big.log
+      @ucomp@ -d {{if eq .ukeep "yes"}}-k {{end}}data.csv.@uext@
+      @zpre@grep -c @what@ old.log.@zext@ > /root/@dir@-count.txt
+  explain: |
+    By default all three programs replace the input file; -k keeps it.
+    -t tests a compressed file, -1 to -9 trade speed for size, and
+    `gzip -l` shows how much was saved. zcat/bzcat/xzcat and
+    zgrep/bzgrep/xzgrep read compressed logs in place.
+  also:
+    - name: redirecting standard output, removing files by hand
+      do:
+        node1: |
+          cd /opt/lab/@dir@
+          @comp@ -9 -c big.log > big.log.@ext@
+          {{if eq .keep "no"}}rm -f big.log{{end}}
+          @ucomp@ -dc data.csv.@uext@ > data.csv
+          {{if eq .ukeep "no"}}rm -f data.csv.@uext@{{end}}
+          @zpre@cat old.log.@zext@ | grep @what@ | wc -l > /root/@dir@-count.txt
+  mistakes:
+    - name: keep and replace mixed up, and the old log uncompressed
+      do:
+        node1: |
+          cd /opt/lab/@dir@
+          @comp@ {{if eq .keep "no"}}-k {{end}}big.log
+          @ucomp@ -d {{if eq .ukeep "no"}}-k {{end}}data.csv.@uext@
+          @zcomp@ -d old.log.@zext@
+          grep -c @what@ old.log > /root/@dir@-count.txt
+      fails: ['big.log {{if eq .keep "yes"}}is still{{else}}is gone{{end}}', 'data.csv.@uext@ {{if eq .ukeep "yes"}}is still{{else}}is gone{{end}}', old.log.@zext@ is still compressed]
+    - name: the wrong program with the right ending, and grep on the compressed file
+      do:
+        node1: |
+          cd /opt/lab/@dir@
+          tar -c{{if eq .comp "gzip"}}j{{else}}z{{end}}f big.log.@ext@ big.log
+          mv data.csv.@uext@ data.csv
+          grep -c @what@ old.log.@zext@ > /root/@dir@-count.txt
+      fails: [is big.log compressed with, data.csv is uncompressed, holds the number of]
 
 - id: tools-find
   domain: tools
-  title: Find files by owner and copy them
+  title: Find files and act on them
   minutes: 5
   reboot: false
+  vars:
+    word: {pool: word}
+    by: [owner, group, size, age]
+    act: [copy, list, remove]
+    u: {pool: user}
+    uid: {int: [2000, 2900], unique: id}
+    g: {pool: group}
+    gid: {int: [5000, 5900], unique: id}
+    mb: {int: [2, 5]}
+    days: [30, 45, 60, 90]
+    which: {text: '{{if eq .by "owner"}}owned by the user "@u@"{{else if eq .by "group"}}that belongs to the group "@g@"{{else if eq .by "size"}}larger than @mb@ MiB{{else}}last modified more than @days@ days ago{{end}}'}
+    where: {text: '{{if eq .by "owner" "group"}}wherever it is on the system{{else}}anywhere below /var/opt/@word@{{end}}'}
+    top: {text: '{{if eq .by "owner" "group"}}/{{else}}/var/opt/@word@{{end}}'}
+    test: {text: '{{if eq .by "owner"}}-user @u@{{else if eq .by "group"}}-group @g@{{else if eq .by "size"}}-size +@mb@M{{else}}-mtime +@days@{{end}}'}
   text: |
-    On node1, copy every regular file owned by the user "ghost", wherever it
-    is on the system, into the directory /root/ghost-files (create it).
-    Keep each copy's owner and timestamps. A flat directory is fine.
+    On node1, find every regular file @which@,
+    @where@.
+
+    {{if eq .act "copy"}}Copy them into the directory /root/@word@-files (create it). Keep each
+    copy's owner and timestamps. A flat directory is fine.
+    {{else if eq .act "list"}}Write their full paths, one per line, to /root/@word@-files.txt.
+    {{else}}Remove those files. Leave everything else in place, directories too.{{end}}
   setup:
     node1: |
-      id ghost >/dev/null 2>&1 || useradd -u 2100 ghost
-      rm -rf /root/ghost-files
-      mkdir -p /opt/lab/archive/2025 /srv/drop /usr/local/share/misc
-      for f in /var/tmp/ghost-notes.txt /opt/lab/archive/2025/ledger.csv /srv/drop/upload-@NONCE@.dat /usr/local/share/misc/ghost.cfg /etc/ghost.conf; do
-        echo "belongs to ghost: $f" > "$f"
-        chown ghost: "$f"
-        touch -d '2025-03-01 12:00' "$f"
-      done
-      echo decoy > /srv/drop/not-ghost.dat
+      rm -rf /root/@word@-files /root/@word@-files.txt
+      getent group @g@ >/dev/null || groupadd -g @gid@ @g@
+      id @u@ >/dev/null 2>&1 || useradd -M -u @uid@ @u@
+      rm -f /var/spool/mail/@u@
+      want=/etc/lab-agent/@word@.want; other=/etc/lab-agent/@word@.other
+      : > $want; : > $other
+      put() { # put LIST PATH KIB OWNER DAYS
+        mkdir -p "$(dirname "$2")"
+        echo "$2 @NONCE@" > "$2"
+        [ "$3" = 0 ] || head -c $(( $3 * 1024 )) /dev/zero >> "$2"
+        chown "$4" "$2"
+        touch -d "$5 days ago" "$2"
+        echo "$(sha256sum < "$2" | cut -d' ' -f1) $(stat -c '%U %Y' "$2") $2" >> $1
+      }
+      {{if eq .by "owner" "group"}}
+      {{if eq .by "owner"}}mine=@u@:@u@ not=root:@u@ {{else}}mine=root:@g@ not=@u@:@u@ {{end}}
+      put $want /var/opt/@word@/notes.txt 0 $mine 200
+      put $want /opt/lab/@word@/2025/ledger.csv 3 $mine 290
+      put $want /srv/@word@/upload.dat 40 $mine 120
+      put $want /usr/local/share/@word@/.settings 0 $mine 80
+      put $want /etc/@word@.conf 0 $mine 150
+      put $other /srv/@word@/download.dat 40 $not 120
+      put $other /opt/lab/@word@/@u@-@g@.txt 0 root:root 300
+      chown $mine /srv/@word@ /opt/lab/@word@/2025
+      {{else if eq .by "size"}}
+      t=/var/opt/@word@
+      put $want $t/image.raw $(( @mb@ * 1024 + 4 )) root:root 5
+      put $want $t/2025/q3/dump.sql $(( @mb@ * 1024 + 3000 )) @u@:@u@ 100
+      put $want $t/.cache/blob $(( @mb@ * 1024 * 2 )) root:root 60
+      put $other $t/2025/small.sql $(( @mb@ * 1024 - 900 )) root:root 100
+      put $other $t/2025/q3/note.txt 1 root:root 2
+      put $other $t/.cache/index 300 root:root 60
+      {{else}}
+      t=/var/opt/@word@
+      put $want $t/jan.log 8 root:root $(( @days@ + 6 ))
+      put $want $t/old/dec.log 90 @u@:@u@ $(( @days@ + 45 ))
+      put $want $t/old/deep/.state 0 root:root $(( @days@ + 200 ))
+      put $other $t/feb.log 8 root:root $(( @days@ - 6 ))
+      put $other $t/old/today.log 90 root:root 0
+      put $other $t/old/deep/exact.log 1 root:root $(( @days@ - 20 ))
+      {{end}}
   checks:
-    - name: every file owned by ghost has a copy in /root/ghost-files
+    - name: 'every file @which@ has a copy in /root/@word@-files'
+      when: act=copy
       run: |
-        [ -d /root/ghost-files ] || fail "/root/ghost-files does not exist"
+        d=/root/@word@-files
+        [ -d $d ] || fail "$d does not exist"
         missing=0
-        while read -r f; do
-          [ -f "/root/ghost-files/$(basename "$f")" ] || { echo "missing: $f"; missing=1; }
-        done < <(find / -xdev -path /root/ghost-files -prune -o -path /proc -prune -o -user ghost -type f -print 2>/dev/null)
+        while read -r sum owner time path; do
+          found=
+          while read -r c; do [ "$(sha256sum < "$c" | cut -d' ' -f1)" = $sum ] && found=1; done < <(find $d -type f -name "$(basename "$path")")
+          [ -n "$found" ] || { echo "no copy of: $path"; missing=1; }
+        done < /etc/lab-agent/@word@.want
         [ $missing = 0 ]
-    - name: the copies are still owned by ghost and kept their timestamps
+      why: |
+        find walks the whole tree below the starting point you give it, hidden files
+        included, and tests every file. {{if eq .by "size"}}Sizes take a unit, and a plain number means
+        "exactly": more than needs a sign in front{{else if eq .by "age"}}Ages are in days, and a plain number
+        means "exactly": more than needs a sign in front{{else}}Start at / to cover the system, not in the
+        directories you expect{{end}}.
+        Print the list first, then add the action. See TESTS in `man find`.
+    - name: the copies kept their owner and timestamps
+      when: act=copy
       run: |
-        f=/root/ghost-files/ledger.csv
-        [ -f $f ] || fail "$f does not exist"
-        [ "$(stat -c %U $f)" = ghost ] || fail "ledger.csv is owned by $(stat -c %U $f)"
-        [ "$(date -r $f +%F)" = 2025-03-01 ] || fail "ledger.csv has timestamp $(date -r $f +%F), the original is 2025-03-01"
+        d=/root/@word@-files
+        while read -r sum owner time path; do
+          c=$(find $d -type f -name "$(basename "$path")" 2>/dev/null | head -1)
+          [ -n "$c" ] || fail "no copy of $path"
+          [ "$(stat -c %U "$c")" = "$owner" ] || fail "$c is owned by $(stat -c %U "$c"), the original by $owner"
+          [ "$(stat -c %Y "$c")" = "$time" ] || fail "$c is dated $(date -r "$c" +%F), the original $(date -d @$time +%F)"
+        done < /etc/lab-agent/@word@.want
+      why: |
+        A plain copy is a new file: it belongs to whoever ran cp and gets the time of
+        copying. One option of cp keeps mode, owner and timestamps, and another one
+        includes that. See `man cp`.
     - name: nothing else was copied
+      when: act=copy
       run: |
-        [ ! -e /root/ghost-files/not-ghost.dat ] || fail "not-ghost.dat is not owned by ghost"
+        d=/root/@word@-files
+        [ -d $d ] || fail "$d does not exist"
+        while read -r sum owner time path; do
+          [ -z "$(find $d -type f -name "$(basename "$path")")" ] || fail "$path was copied too"
+        done < /etc/lab-agent/@word@.other
+      why: |
+        A file that does not meet the condition is among the copies. Run your find
+        command without the action and look at the hits with `ls -l`:
+        {{if eq .by "owner"}}owner and group
+        are different things{{else if eq .by "group"}}group and owner are different things{{else}}which of them does not fit{{end}}.
+        If a whole directory was copied, the test for the file type is missing.
+    - name: /root/@word@-files.txt lists exactly those files
+      when: act=list
+      run: |
+        f=/root/@word@-files.txt
+        [ -f $f ] || fail "$f does not exist"
+        want=$(cut -d' ' -f4 /etc/lab-agent/@word@.want | sort)
+        got=$(sed 's/[[:space:]]*$//' $f | grep . | sort -u)
+        missing=$(comm -23 <(echo "$want") <(echo "$got")); extra=$(comm -13 <(echo "$want") <(echo "$got"))
+        [ -z "$missing$extra" ] || fail "missing: $(echo ${missing:-none}) / too many: $(echo $extra | head -c 200)"
+      why: |
+        Missing lines: find starts where you tell it to, so start high enough, and give
+        an absolute path to get absolute paths. {{if eq .by "size" "age"}}A plain number means "exactly"; more
+        than needs a sign in front. {{end}}Too many lines: directories count as
+        files unless you test for the type. See TESTS in `man find`.
+    - name: 'the files are gone'
+      when: act=remove
+      run: |
+        left=$(while read -r sum owner time path; do [ ! -e "$path" ] || echo "$path"; done < /etc/lab-agent/@word@.want)
+        [ -z "$left" ] || fail "still there: $(echo $left)"
+      why: |
+        Print the list first, check it, and only then add the action that deletes.
+        {{if eq .by "owner" "group"}}Start at / to find all of them, wherever they are.{{else}}A plain number means "exactly" for sizes and ages: more than needs a sign.{{end}}
+        See TESTS and ACTIONS in `man find`.
+    - name: nothing else was removed
+      when: act=remove
+      run: |
+        [ "$(while read -r s o t p; do [ ! -e "$p" ] || echo x; done < /etc/lab-agent/@word@.want | wc -l)" -lt "$(wc -l < /etc/lab-agent/@word@.want)" ] || fail "nothing has been removed yet"
+        lost=$(while read -r sum owner time path; do [ -e "$path" ] || echo "$path"; done < /etc/lab-agent/@word@.other)
+        [ -z "$lost" ] || fail "also gone: $(echo $lost)"
+        while read -r sum owner time path; do [ -d "$(dirname "$path")" ] || fail "the directory $(dirname "$path") is gone"; done < /etc/lab-agent/@word@.want
+      why: |
+        Something was deleted that did not meet the condition, or a directory went
+        along with its files. Test for the type (regular files only), and look at the
+        list before deleting. `lab restart` gives you the files back.
   hints:
-    - "find / -user NAME -type f lists them. Look at the -exec action in `man find`."
-    - "cp -p preserves owner, mode and timestamps."
-    - "find / -user ghost -type f -exec cp -p {} /root/ghost-files/ \\;"
+    - 'find @top@ -type f and one more test. {{if eq .by "owner"}}-user NAME{{else if eq .by "group"}}-group NAME{{else if eq .by "size"}}-size +NM means more than N MiB.{{else}}-mtime +N means more than N days ago.{{end}}'
+    - '{{if eq .act "copy"}}Look at the -exec action in `man find`. cp -p preserves owner, mode and timestamps.{{else if eq .act "list"}}Redirect the output of find to the file; errors go elsewhere with 2>/dev/null.{{else}}Run it without an action first. Then -delete at the very end, or -exec rm.{{end}}'
+    - "find @top@ -type f @test@{{if eq .act \"copy\"}} -exec cp -p {} /root/@word@-files/ \\;{{else if eq .act \"remove\"}} -delete{{end}}"
   solve:
     node1: |
-      mkdir /root/ghost-files
-      find / -user ghost -type f -exec cp -p {} /root/ghost-files/ \; 2>/dev/null || true
+      {{if eq .act "copy"}}mkdir /root/@word@-files
+      {{if eq .by "size" "age"}}find @top@ -type f @test@ -exec cp -p {} /root/@word@-files/ \;
+      {{else}}# by hand: find / -type f @test@ -exec cp -p {} /root/@word@-files/ \;
+      # (below: the same, with the harmless error messages hidden)
+      find / -type f @test@ -exec cp -p {} /root/@word@-files/ \; 2>/dev/null || true
+      {{end}}      {{else if and (eq .act "list") (eq .by "size" "age")}}find @top@ -type f @test@ > /root/@word@-files.txt
+      {{else if eq .act "list"}}# by hand: find / -type f @test@ > /root/@word@-files.txt
+      # (below: the same, with the harmless error messages hidden)
+      find / -type f @test@ 2>/dev/null > /root/@word@-files.txt || true
+      {{else}}# by hand: find @top@ -type f @test@
+      # look at the list, then the same command again with -delete at the end
+      find @top@ -type f @test@ -delete 2>/dev/null || true
+      {{end}}
   explain: |
-    {} stands for each file found and \; ends the -exec command. Errors about
-    /proc are harmless. Other useful tests: -group, -size +10M, -mtime -7,
-    -perm -4000, -name '*.conf'. `cp -a` would also keep everything.
+    find START TESTS ACTION. {} stands for each file found and \; ends the
+    -exec command. Errors about /proc are harmless. Numbers: +N is more than,
+    -N less than, N exactly; -size counts in units rounded up, -mtime in whole
+    days. Other useful tests: -perm -4000, -name '*.conf', -newer FILE.
+    `cp -a` would also keep everything.
+  also:
+    - name: xargs, and cp -a keeping the directory tree
+      do:
+        node1: |
+          {{if eq .act "copy"}}mkdir -p /root/@word@-files
+          find @top@ -xdev -not -path '/root/*' -type f @test@ -print0 | xargs -0 cp -a --parents -t /root/@word@-files
+          {{else if eq .act "list"}}find @top@ -xdev @test@ -type f -exec ls {} + | sort -r | tee /root/@word@-files.txt
+          {{else}}find @top@ -xdev @test@ -type f -print0 | xargs -0 rm -f
+          {{end}}
+  mistakes:
+    - name: copied without keeping owner and time
+      when: act=copy
+      do:
+        node1: |
+          mkdir /root/@word@-files
+          find @top@ -xdev -type f @test@ -exec cp {} /root/@word@-files/ \; 2>/dev/null
+      fails: [the copies kept their owner]
+    - name: directories listed as well
+      when: act=list, by=owner|group
+      do:
+        node1: |
+          find @top@ @test@ 2>/dev/null > /root/@word@-files.txt
+      fails: [lists exactly those files]
+    - name: size or age without the plus sign
+      when: act=list, by=size|age
+      do:
+        node1: |
+          find @top@ -type f {{if eq .by "size"}}-size @mb@M{{else}}-mtime @days@{{end}} > /root/@word@-files.txt
+      fails: [lists exactly those files]
+    - name: whole directories removed
+      when: act=remove, by=owner|group
+      do:
+        node1: |
+          find / -xdev @test@ -exec rm -rf {} + 2>/dev/null
+      fails: [nothing else was removed]
 
 - id: tools-links
   domain: tools
@@ -161,141 +860,1128 @@
   minutes: 4
   watch: [links]
   reboot: false
+  vars:
+    dir: {pool: dir}
+    name: {pool: word}
+    soft: [plain, movable]
+    third: [dir, repair, names]
+    target: [/etc/sysconfig, /usr/share/doc, /var/log, /etc/ssh]
   text: |
-    On node1, in /opt/lab/links there is a file original.txt.
+    On node1, in /opt/@dir@ there is a file @name@.txt.
 
-    1. Create /opt/lab/links/hard.txt as a hard link to original.txt.
-    2. Create /opt/lab/links/soft.txt as a symbolic link to original.txt.
-    3. Create /root/sysconf as a symbolic link to the directory /etc/sysconfig.
+    1. Create /opt/@dir@/hard.txt as a hard link to @name@.txt.
+    2. Create /opt/@dir@/soft.txt as a symbolic link to @name@.txt.
+    {{if eq .soft "movable"}}   It must still work when the directory /opt/@dir@ is renamed or moved.
+    {{end}}{{if eq .third "dir"}}3. Create /root/@name@ as a symbolic link to the directory @target@.
+    {{else if eq .third "repair"}}3. The symbolic link /usr/local/etc/@name@.conf is broken: the file was moved
+       to somewhere below /opt/@dir@. Make the link work again. The file stays
+       where it is now.
+    {{else}}3. The file /opt/@dir@/shared.dat has other names (hard links) elsewhere below
+       /opt and /srv. Write the full paths of those other names, one per line,
+       to /root/@name@-names.txt. Do not list /opt/@dir@/shared.dat itself.{{end}}
   setup:
     node1: |
-      rm -rf /opt/lab/links /root/sysconf
-      mkdir -p /opt/lab/links
-      echo "the original @NONCE@" > /opt/lab/links/original.txt
+      rm -rf /opt/@dir@ /root/@name@ /root/@name@-names.txt /usr/local/etc/@name@.conf /srv/@name@
+      mkdir -p /opt/@dir@
+      echo "the original @NONCE@" > /opt/@dir@/@name@.txt
+      {{if eq .third "repair"}}mkdir -p /opt/@dir@/conf.d/current
+      echo "setting = @NONCE@" > /opt/@dir@/conf.d/current/@name@.conf
+      ln -s /opt/@dir@/@name@.conf /usr/local/etc/@name@.conf
+      {{else if eq .third "names"}}mkdir -p /srv/@name@/in /opt/@dir@/sub
+      echo "shared @NONCE@" > /opt/@dir@/shared.dat
+      ln /opt/@dir@/shared.dat /srv/@name@/in/first.dat
+      ln /opt/@dir@/shared.dat /opt/@dir@/sub/.second
+      cp -p /opt/@dir@/shared.dat /srv/@name@/shared.dat
+      ln -s /opt/@dir@/shared.dat /srv/@name@/link.dat
+      {{end}}
   checks:
-    - name: hard.txt is a hard link to original.txt
+    - name: hard.txt is a hard link to @name@.txt
       run: |
-        cd /opt/lab/links
+        cd /opt/@dir@
+        [ -f @name@.txt ] && [ ! -L @name@.txt ] || fail "@name@.txt itself is gone or was replaced by a link"
         [ -f hard.txt ] && [ ! -L hard.txt ] || fail "hard.txt is missing or is a symlink"
-        [ "$(stat -c %i hard.txt)" = "$(stat -c %i original.txt)" ] || fail "different inode: it is a copy, not a link"
-    - name: soft.txt is a symbolic link to original.txt
+        [ hard.txt -ef @name@.txt ] || fail "different inode: it is a copy, not a link"
+      why: |
+        Two hard links are two names for one inode: `ls -li` shows the same number in
+        the first column and a link count of at least 2. A copy has the same content
+        but an inode of its own. See `man ln`: which argument is the target?
+    - name: 'soft.txt is a symbolic link to @name@.txt{{if eq .soft "movable"}} that survives moving the directory{{end}}'
       run: |
-        cd /opt/lab/links
+        cd /opt/@dir@
         [ -L soft.txt ] || fail "soft.txt is not a symbolic link"
-        [ "$(readlink -f soft.txt)" = /opt/lab/links/original.txt ] || fail "soft.txt points to $(readlink soft.txt)"
-    - name: /root/sysconf is a symbolic link to /etc/sysconfig
+        [ "$(readlink -f soft.txt)" = /opt/@dir@/@name@.txt ] || fail "soft.txt points to $(readlink soft.txt)"
+        {{if eq .soft "movable"}}case $(readlink soft.txt) in
+          /*|*@dir@*) fail "it holds the path $(readlink soft.txt), which is wrong once the directory has another name" ;;
+        esac{{end}}
+      why: |
+        A symbolic link stores a path as text; `ls -l` and `readlink` show it. A
+        relative path is looked up from the directory the link is in, not from where
+        you ran ln. {{if eq .soft "movable"}}If the stored path contains the name of the directory, the link
+        breaks as soon as the directory gets another one.{{else}}If `cat soft.txt` says "No such file", check what is stored.{{end}}
+    - name: /root/@name@ is a symbolic link to @target@
+      when: third=dir
       run: |
-        [ -L /root/sysconf ] || fail "/root/sysconf is not a symbolic link"
-        [ "$(readlink -f /root/sysconf)" = /etc/sysconfig ] || fail "it points to $(readlink /root/sysconf)"
+        [ -L /root/@name@ ] || fail "/root/@name@ is not a symbolic link"
+        [ "$(readlink -f /root/@name@)" = @target@ ] || fail "it points to $(readlink /root/@name@)"
+      why: |
+        Directories cannot have hard links, only symbolic ones. If the link landed
+        inside a directory instead, the name you gave already existed. First the
+        target, then the name of the link: `man ln`.
+    - name: /usr/local/etc/@name@.conf is a symbolic link to the moved file
+      when: third=repair
+      run: |
+        l=/usr/local/etc/@name@.conf
+        [ -L $l ] || fail "$l is not a symbolic link"
+        [ "$(readlink -f $l)" = /opt/@dir@/conf.d/current/@name@.conf ] || fail "it points to $(readlink $l)"
+        grep -q '@NONCE@' $l || fail "$l cannot be read: $(cat $l 2>&1 | head -1)"
+      why: |
+        A symbolic link is not told when its target moves: it keeps the old path. Find
+        where the file is now, then give the link the new path. ln refuses to replace an
+        existing name unless you say so; see `man ln`.
+    - name: /root/@name@-names.txt lists the other hard links of shared.dat
+      when: third=names
+      run: |
+        f=/root/@name@-names.txt
+        [ -f $f ] || fail "$f does not exist"
+        ! grep -qx '/opt/@dir@/shared.dat' $f || fail "/opt/@dir@/shared.dat itself is in the list"
+        got=$(grep . $f | sort -u)
+        want=$(printf '%s\n' /opt/@dir@/sub/.second /srv/@name@/in/first.dat | sort)
+        [ "$got" = "$want" ] || fail "found: $(echo $got | head -c 300)"
+      why: |
+        All hard links of a file share its inode number; the name and even the content
+        say nothing (a copy looks the same). `ls -li` shows the number and how many
+        names there are, and find has a test for the inode or for "the same file as".
+        That test also finds the file you started from, which was not asked for.
+        See TESTS in `man find`.
   hints:
     - "ln TARGET LINKNAME makes a hard link; ln -s makes a symbolic one."
     - "ls -li shows the inode number and the link count: hard links share both."
+    - '{{if eq .third "repair"}}find /opt/@dir@ -name @name@.conf shows where the file went. ln -sf replaces an existing link.{{else if eq .third "names"}}find /opt /srv -samefile /opt/@dir@/shared.dat finds all of them, shared.dat included.{{else}}Use absolute paths when the link is not in the same directory as the target.{{end}}'
   solve:
     node1: |
-      cd /opt/lab/links
-      ln original.txt hard.txt
-      ln -s original.txt soft.txt
-      ln -s /etc/sysconfig /root/sysconf
+      cd /opt/@dir@
+      ln @name@.txt hard.txt
+      ln -s @name@.txt soft.txt
+      {{if eq .third "dir"}}ln -s @target@ /root/@name@
+      {{else if eq .third "repair"}}ln -sf /opt/@dir@/conf.d/current/@name@.conf /usr/local/etc/@name@.conf
+      {{else}}find /opt /srv -samefile /opt/@dir@/shared.dat ! -path /opt/@dir@/shared.dat > /root/@name@-names.txt
+      {{end}}
   explain: |
     A hard link is a second name for the same inode: same data, same
     permissions, and it only works within one file system and not for
     directories. A symbolic link is a small file holding a path; it can cross
     file systems and point at directories, and it dangles if the target goes
-    away. A relative symlink target is resolved from the link's own directory.
+    away. A relative symlink target is resolved from the link's own directory,
+    which is why it survives when the whole directory is moved.
+  also:
+    - name: cp -l, ln -r, inode numbers
+      do:
+        node1: |
+          cp -l /opt/@dir@/@name@.txt /opt/@dir@/hard.txt
+          ln -sr /opt/@dir@/@name@.txt /opt/@dir@/soft.txt
+          {{if eq .third "dir"}}cd /root; ln -s ..@target@/ @name@
+          {{else if eq .third "repair"}}rm -f /usr/local/etc/@name@.conf; cd /usr/local/etc; ln -s /opt/@dir@/conf.d/current/@name@.conf
+          {{else}}find /srv /opt -inum $(stat -c %i /opt/@dir@/shared.dat) | sort | grep -v '/shared.dat$' > /root/@name@-names.txt
+          {{end}}
+  mistakes:
+    - name: a copy for the hard link, and a relative target that is wrong from the link's directory
+      do:
+        node1: |
+          cp -p /opt/@dir@/@name@.txt /opt/@dir@/hard.txt
+          cd /opt
+          ln -s @dir@/@name@.txt @dir@/soft.txt
+      fails: [is a hard link to, is a symbolic link to @name@.txt]
+    - name: an absolute path in the link that has to survive a move
+      when: soft=movable
+      do:
+        node1: |
+          cd /opt/@dir@; ln @name@.txt hard.txt
+          ln -s /opt/@dir@/@name@.txt soft.txt
+      fails: [that survives moving]
+    - name: looking for the name or the content instead of the inode
+      when: third=names
+      do:
+        node1: |
+          grep -rl '@NONCE@' /srv > /root/@name@-names.txt
+      fails: [lists the other hard links]
+    - name: the file itself is in the list
+      when: third=names
+      do:
+        node1: |
+          find /opt /srv -samefile /opt/@dir@/shared.dat > /root/@name@-names.txt
+      fails: [lists the other hard links]
 
 - id: tools-perms
   domain: tools
   title: Ownership and permissions
   minutes: 5
   reboot: false
+  vars:
+    u: {pool: user}
+    g: {pool: group}
+    dir: {pool: dir}
+    file: {pool: word}
+    d:
+      rows:
+        - {dmode: 750, dtext: "The owner has full access, the group can list and enter it, others have\n   no access at all."}
+        - {dmode: 770, dtext: "Owner and group have full access, others have no access at all."}
+        - {dmode: 710, dtext: "The owner has full access, the group can enter it but not list what is in\n   it, others have no access at all."}
+        - {dmode: 755, dtext: "The owner has full access, everybody else can list and enter it but not\n   create or delete anything."}
+    f:
+      rows:
+        - {fmode: 640, ftext: "owner read and write, group read, others nothing"}
+        - {fmode: 660, ftext: "owner and group read and write, others nothing"}
+        - {fmode: 440, ftext: "owner and group read only, others nothing"}
+        - {fmode: 604, ftext: "owner read and write, group nothing, others read"}
+    third: [copy, tree]
+    src: [/etc/fstab, /etc/hosts, /etc/services]
   text: |
-    On node1 the user "rita" and the group "finance" exist.
+    On node1 the user "@u@" and the group "@g@" exist.
 
-    1. Create the directory /srv/reports, owned by rita, group finance.
-       The owner has full access, the group can list and enter it, others have
-       no access at all.
-    2. Create the file /srv/reports/q1.txt, owned by rita, group finance:
-       owner read and write, group read, others nothing.
-    3. Copy /etc/fstab to /var/tmp/fstab. The copy is owned by root, group
-       finance, and nobody may execute it. Others can read it but not write.
+    1. Create the directory /srv/@dir@, owned by @u@, group @g@.
+       @dtext@
+    2. Create the file /srv/@dir@/@file@.txt, owned by @u@, group @g@:
+       @ftext@.
+    {{if eq .third "copy"}}3. Copy @src@ to /var/tmp/@file@. The copy is owned by root, group
+       @g@, and nobody may execute it. Others can read it but not write.
+    {{else}}3. Change everything in and below /opt/@file@ (the directory exists), and the
+       directory itself:
+         - the group is @g@
+         - members of @g@ can enter and list all directories and read all
+           files, but not write
+         - others have no access
+         - no file is executable, for anybody
+         - the owner and what the owner may read and write stay as they are{{end}}
   setup:
     node1: |
-      getent group finance >/dev/null || groupadd finance
-      id rita >/dev/null 2>&1 || useradd rita
-      rm -rf /srv/reports /var/tmp/fstab
+      getent group @g@ >/dev/null || groupadd @g@
+      id @u@ >/dev/null 2>&1 || useradd @u@
+      rm -rf /srv/@dir@ /var/tmp/@file@ /opt/@file@
+      {{if eq .third "tree"}}mkdir -p /opt/@file@/2025/q1 "/opt/@file@/old stuff"
+      for f in readme.txt 2025/sum.csv 2025/q1/jan.csv "old stuff/notes.txt" .index; do echo "@NONCE@" > "/opt/@file@/$f"; done
+      cd /opt/@file@
+      chown -R @u@: .
+      chmod 700 . 2025/q1; chmod 755 2025; chmod 711 "old stuff"
+      chmod 600 readme.txt; chmod 777 2025/sum.csv; chmod 400 2025/q1/jan.csv; chmod 755 "old stuff/notes.txt"; chmod 644 .index
+      {{end}}
   checks:
-    - name: /srv/reports is rita:finance with mode 750
+    - name: the directory /srv/@dir@ has the right owner, group and permissions
       run: |
-        [ -d /srv/reports ] || fail "/srv/reports does not exist"
-        got=$(stat -c '%U:%G %a' /srv/reports)
-        [ "$got" = "rita:finance 750" ] || fail "found $got"
-    - name: /srv/reports/q1.txt is rita:finance with mode 640
+        [ -d /srv/@dir@ ] || fail "/srv/@dir@ does not exist"
+        got=$(stat -c '%U:%G' /srv/@dir@); m=$(stat -c %a /srv/@dir@)
+        [ "$got" = "@u@:@g@" ] || fail "it belongs to $got"
+        # a setgid bit does no harm to what was asked
+        (( (8#$m & ~8#2000) == 8#@dmode@ )) || fail "found $(stat -c '%A (%a)' /srv/@dir@)"
+      why: |
+        `ls -ld /srv/@dir@` shows the three groups of rwx in the order owner, group,
+        others. On a directory r lists the names, x lets you enter it and reach what
+        is inside, w creates and deletes entries. Translate each sentence of the task
+        into three letters and compare.
+    - name: the file /srv/@dir@/@file@.txt has the right owner, group and permissions
       run: |
-        [ -f /srv/reports/q1.txt ] || fail "file does not exist"
-        got=$(stat -c '%U:%G %a' /srv/reports/q1.txt)
-        [ "$got" = "rita:finance 640" ] || fail "found $got"
-    - name: /var/tmp/fstab is root:finance, readable by others, not executable or world-writable
+        f=/srv/@dir@/@file@.txt
+        [ -f $f ] || fail "$f does not exist"
+        got=$(stat -c '%U:%G' $f)
+        [ "$got" = "@u@:@g@" ] || fail "it belongs to $got"
+        [ "$(stat -c %a $f)" = @fmode@ ] || fail "found $(stat -c '%A (%a)' $f)"
+      why: |
+        A new file belongs to whoever creates it, with that user's primary group, and
+        its mode comes from the umask, not from the directory. Owner, group and mode
+        are three things to set: chown(1) can do two of them, chmod(1) the third.
+        Compare with `ls -l` or `stat`.
+    - name: /var/tmp/@file@ is root:@g@, readable by others, not executable or world-writable
+      when: third=copy
       run: |
-        f=/var/tmp/fstab
-        [ -f $f ] || fail "file does not exist"
-        [ "$(stat -c '%U:%G' $f)" = "root:finance" ] || fail "owner:group is $(stat -c '%U:%G' $f)"
+        f=/var/tmp/@file@
+        [ -f $f ] || fail "$f does not exist"
+        [ "$(stat -c '%U:%G' $f)" = "root:@g@" ] || fail "owner:group is $(stat -c '%U:%G' $f)"
         m=$(stat -c %a $f)
         (( (8#$m & 8#111) == 0 )) || fail "mode $m has an execute bit"
         (( (8#$m & 8#004) != 0 )) || fail "mode $m: others cannot read"
         (( (8#$m & 8#002) == 0 )) || fail "mode $m: others can write"
-        grep -q '/boot' $f || fail "it does not look like a copy of /etc/fstab"
+        grep -q '{{if eq .src "/etc/fstab"}}/boot{{else if eq .src "/etc/hosts"}}^127.0.0.1{{else}}^ssh{{end}}' $f || fail "it does not look like a copy of @src@"
+      why: |
+        "Others" is the last of the three digits or letter groups. Copying as root makes
+        the file root's, group root, so the group still has to change. If
+        /var/tmp/@file@ is a directory, or the content is wrong, look at the cp
+        command again.
+    - name: everything below /opt/@file@ has group @g@ and still belongs to @u@
+      when: third=tree
+      run: |
+        bad=$(find /opt/@file@ ! -group @g@ | head -3); [ -z "$bad" ] || fail "not group @g@: $bad"
+        bad=$(find /opt/@file@ ! -user @u@ | head -3); [ -z "$bad" ] || fail "the owner changed: $bad"
+        [ "$(find /opt/@file@ | wc -l)" = 9 ] || fail "files are missing or new: $(find /opt/@file@ | wc -l) entries instead of 9"
+      why: |
+        Changing one directory does not change what is in it; that takes the recursive
+        option, or find. A * in the shell misses hidden files such as .index. Setting
+        owner and group in one go is easy to get wrong when only the group should
+        change. See `man chgrp`.
+    - name: in /opt/@file@ the group can read, others nothing, and no file is executable
+      when: third=tree
+      run: |
+        cd /opt/@file@
+        while IFS= read -r f; do
+          m=$(stat -c %a "$f"); n=$((8#$m))
+          (( (n & 8#007) == 0 )) || fail "$f has mode $m: others have access"
+          if [ -d "$f" ]; then
+            (( (n & 8#070) == 8#050 )) || fail "directory $f has mode $m"
+            (( (n & 8#700) == 8#700 )) || fail "directory $f has mode $m: the owner lost access"
+          else
+            (( (n & 8#111) == 0 )) || fail "$f has mode $m: executable"
+            (( (n & 8#070) == 8#040 )) || fail "$f has mode $m"
+          fi
+        done < <(find .)
+        [ "$(stat -c %a 2025/q1/jan.csv)" = 440 ] || fail "2025/q1/jan.csv has mode $(stat -c %a 2025/q1/jan.csv); its owner could only read it"
+        [ "$(stat -c %a readme.txt)" = 640 ] || fail "readme.txt has mode $(stat -c %a readme.txt); its owner could read and write it"
+      why: |
+        One octal mode for the whole tree cannot be right: directories need x to be
+        entered, files must not have it. An octal mode also overwrites the owner's bits.
+        The symbolic X gives x to directories, and to every file that already has an x
+        for anybody: a file with 755 becomes 750 after g=rX,o=, not 740. So take x away
+        from the files first; find can test for the type. See `man chmod`.
   hints:
     - "chown USER:GROUP path sets both at once. chmod takes octal (750) or symbolic (u=rwx,g=rx,o=)."
     - "On a directory, x means you may enter it and reach what is inside; r only lets you list names."
+    - '{{if eq .third "tree"}}chmod -R a-x takes x from the directories too, so do the files with find -type f. After that, a capital X (g=rX) gives x to the directories only. While a file still has an x bit, X gives it x as well.{{else}}cp makes the copy root:root with mode 644 if the original has it. Then change the group.{{end}}'
   solve:
     node1: |
-      mkdir /srv/reports
-      chown rita:finance /srv/reports
-      chmod 750 /srv/reports
-      touch /srv/reports/q1.txt
-      chown rita:finance /srv/reports/q1.txt
-      chmod 640 /srv/reports/q1.txt
-      cp /etc/fstab /var/tmp/fstab
-      chgrp finance /var/tmp/fstab
-      chmod 644 /var/tmp/fstab
+      mkdir /srv/@dir@
+      chown @u@:@g@ /srv/@dir@
+      chmod @dmode@ /srv/@dir@
+      touch /srv/@dir@/@file@.txt
+      chown @u@:@g@ /srv/@dir@/@file@.txt
+      chmod @fmode@ /srv/@dir@/@file@.txt
+      {{if eq .third "copy"}}cp @src@ /var/tmp/@file@
+      chgrp @g@ /var/tmp/@file@
+      chmod 644 /var/tmp/@file@
+      {{else}}chgrp -R @g@ /opt/@file@
+      find /opt/@file@ -type f -exec chmod a-x {} +
+      chmod -R g=rX,o= /opt/@file@
+      {{end}}
   explain: |
     r=4, w=2, x=1, in the order owner, group, others. 750 is rwxr-x---.
-    `install -d -o rita -g finance -m 750 /srv/reports` does the first step in
-    one command. Check your work with `ls -ld` and `stat -c '%U:%G %a' path`.
+    `install -d -o @u@ -g @g@ -m @dmode@ /srv/@dir@` does the first step in
+    one command. In symbolic modes X means x for directories and for files
+    that already have an x for anybody. `chmod -R g=rX` is right for a tree
+    only when no file in it is executable; otherwise remove x from the files
+    first (find ... -type f -exec chmod a-x {} +).
+    Check your work with `ls -lR` and `stat -c '%U:%G %a' path`.
+  also:
+    - name: install with setgid, symbolic modes, find for the tree
+      do:
+        node1: |
+          install -d -o @u@ -g @g@ -m 2@dmode@ /srv/@dir@
+          echo hello > /srv/@dir@/@file@.txt
+          chmod 0@fmode@ /srv/@dir@/@file@.txt; chown @u@ /srv/@dir@/@file@.txt; chgrp @g@ /srv/@dir@/@file@.txt
+          {{if eq .third "copy"}}install -m 664 -g @g@ @src@ /var/tmp/@file@
+          {{else}}chown -R :@g@ /opt/@file@
+          find /opt/@file@ -type d -exec chmod 750 {} \;
+          find /opt/@file@ -type f -exec chmod a-x,g=r,o-rwx {} \;
+          {{end}}
+  mistakes:
+    - name: mode right, owner or group forgotten
+      do:
+        node1: |
+          mkdir -m @dmode@ /srv/@dir@; chown @u@ /srv/@dir@
+          touch /srv/@dir@/@file@.txt; chmod @fmode@ /srv/@dir@/@file@.txt
+          {{if eq .third "copy"}}cp @src@ /var/tmp/@file@{{else}}chown -R @g@ /opt/@file@ 2>/dev/null; chmod -R g=rX,o= /opt/@file@{{end}}
+      fails: [the directory /srv/@dir@ has, the file /srv/@dir@/@file@.txt has, '{{if eq .third "copy"}}/var/tmp/@file@ is{{else}}has group @g@{{end}}']
+    - name: a capital X while some files are still executable
+      when: third=tree
+      do:
+        node1: |
+          chgrp -R @g@ /opt/@file@; chmod -R g=rX,o= /opt/@file@
+      fails: [no file is executable]
+    - name: one octal mode for the whole tree
+      when: third=tree
+      do:
+        node1: |
+          chgrp -R @g@ /opt/@file@; chmod -R 750 /opt/@file@
+      fails: [no file is executable]
+
+- id: tools-files
+  domain: tools
+  title: Copy, rename and delete files and directories
+  minutes: 5
+  reboot: false
+  vars:
+    a: {pool: dir}
+    b: {pool: dir}
+    u: {pool: user}
+    w: {pool: word}
+    odd: ["-draft.txt", "final report.txt", "#notes#.txt"]
+    cp: [new, into]
+    del: [ext, empty, dir]
+    ext: [tmp, bak, old]
+    dest: {text: '{{if eq .cp "into"}}/srv/@b@/@a@{{else}}/srv/@b@{{end}}'}
+  text: |
+    On node1 there is a directory tree /srv/@a@.
+
+    1. {{if eq .cp "into"}}The directory /srv/@b@ exists. Copy the whole tree into it, so that the
+       copy is /srv/@b@/@a@.{{else}}Copy the whole tree to /srv/@b@, which does not exist yet:
+       /srv/@a@/README becomes /srv/@b@/README, and so on.{{end}}
+       The copy has the same owners, permissions and modification times as the
+       original, and includes the hidden files.
+    Then, in the original /srv/@a@ only:
+    2. Rename the file "@odd@" to @w@.txt.
+    3. Create the directories y2027/q1, y2027/q2, y2027/q3 and y2027/q4.
+    {{if eq .del "ext"}}4. Delete every file whose name ends in .@ext@, in all subdirectories too.
+    {{else if eq .del "empty"}}4. Delete everything in the directory cache, hidden files included, but keep
+       the directory itself.
+    {{else}}4. Delete the directory cache with everything in it.{{end}}
+  setup:
+    node1: |
+      id @u@ >/dev/null 2>&1 || useradd @u@
+      rm -rf /srv/@a@ /srv/@b@
+      mkdir -p /srv/@a@/{docs/2025,cache/sub,.meta}
+      cd /srv/@a@
+      put() { echo "$1 @NONCE@" > "./$1"; }
+      for f in README docs/plan.txt docs/2025/sum.csv docs/2025/sum.@ext@ cache/a.dat cache/.lock cache/sub/b.@ext@ .meta/index "@odd@" x.@ext@ @ext@.txt; do put "$f"; done
+      chown -R @u@: docs .meta
+      chmod 640 docs/plan.txt; chmod 600 .meta/index; chmod 750 docs/2025; chmod 700 README
+      find . -exec touch -h -d '2025-06-01 10:00' {} +
+      (find . -type f -exec sha256sum {} + | sort -k2; find . -printf '%P %U %G %m %T@\n' | sort) > /etc/lab-agent/@a@.tree
+      {{if eq .cp "into"}}mkdir /srv/@b@; echo "keep @NONCE@" > /srv/@b@/other.txt{{end}}
+  checks:
+    - name: '@dest@ is a complete copy of the original tree'
+      run: |
+        cd @dest@ 2>/dev/null || fail "@dest@ does not exist"
+        want=$(grep -E '^[0-9a-f]{64}  ' /etc/lab-agent/@a@.tree); got=$(find . -type f -exec sha256sum {} + | sort -k2)
+        [ "$got" = "$want" ] || fail "$(diff <(echo "$want" | cut -c67-) <(echo "$got" | cut -c67-) | sed -n 's/^</missing:/p; s/^>/extra:/p' | head -4; echo "$(echo "$got" | grep -c .) files, the original had $(echo "$want" | wc -l)")"
+        {{if eq .cp "into"}}[ -f /srv/@b@/other.txt ] || fail "other.txt, which was in /srv/@b@ before, is gone"{{end}}
+      why: |
+        cp needs an option for directories. Whether the copy lands in the target or
+        becomes the target depends on whether the target exists already. `SRC/*` misses
+        hidden files. If renamed or deleted files show up in the comparison, the copy
+        was made after steps 2 to 4. Compare the trees with `diff -r` or `ls -laR`.
+    - name: the copy has the same owners, permissions and modification times
+      run: |
+        cd @dest@ 2>/dev/null || fail "@dest@ does not exist"
+        want=$(grep -vE '^[0-9a-f]{64}  ' /etc/lab-agent/@a@.tree); got=$(find . -printf '%P %U %G %m %T@\n' | sort)
+        [ "$got" = "$want" ] || fail "path uid gid mode mtime, original < and copy >:
+        $(diff <(echo "$want") <(echo "$got") | grep '^[<>]' | head -4)"
+      why: |
+        Without a further option, cp creates new files: yours, dated now, with modes
+        cut by the umask. "Archive" and "preserve" are the words to look for in
+        `man cp`. The directories count as well: creating something in one of them
+        afterwards changes its time.
+    - name: '"@odd@" was renamed to @w@.txt'
+      run: |
+        cd /srv/@a@ || fail "/srv/@a@ is gone"
+        grep -qF '@NONCE@' @w@.txt 2>/dev/null && [ "$(head -c 3 @w@.txt)" = "$(printf %s '@odd@' | head -c 3)" ] || fail "@w@.txt is missing or is not that file"
+        [ ! -e './@odd@' ] || fail "the old name is still there"
+      why: |
+        {{if eq .odd "-draft.txt"}}A name that starts with a dash looks like an option to the command. Either tell
+        the command that the options are over, or write the name so that it does not
+        start with a dash. The end of `man rm` describes exactly this.
+        {{else if eq .odd "final report.txt"}}The shell splits words at spaces, so an unquoted name with a space is two
+        names. See QUOTING in `man bash`, or let Tab complete the name.
+        {{else}}To the shell, a word that starts with # begins a comment. Quoting takes the
+        special meaning away: see QUOTING in `man bash`.
+        {{end}}
+    - name: y2027/q1 to y2027/q4 exist
+      run: |
+        for q in q1 q2 q3 q4; do [ -d /srv/@a@/y2027/$q ] || fail "/srv/@a@/y2027/$q is not a directory"; done
+      why: |
+        mkdir does not create missing parent directories unless you ask for it.
+        Look at `ls -R /srv/@a@/y2027` and at the options in `man mkdir`.
+    - name: 'the .@ext@ files are gone, everything else is still there'
+      when: del=ext
+      run: |
+        cd /srv/@a@ || fail "/srv/@a@ is gone"
+        left=$(find . -name '*.@ext@'); [ -z "$left" ] || fail "still there: $(echo $left)"
+        for f in README docs/plan.txt docs/2025/sum.csv cache/a.dat cache/.lock .meta/index @ext@.txt; do [ -f $f ] || fail "$f is gone too"; done
+        [ -d cache/sub ] || fail "cache/sub is gone too"
+      why: |
+        `rm *.@ext@` only sees the current directory. For a whole tree use find with a
+        test on the name, quoted so the shell leaves the * alone, and print the list
+        before you delete. See `man find`.
+    - name: 'cache is {{if eq .del "dir"}}gone{{else}}empty but still there{{end}}, everything else is still there'
+      when: del=empty|dir
+      run: |
+        cd /srv/@a@ || fail "/srv/@a@ is gone"
+        {{if eq .del "dir"}}[ ! -e cache ] || fail "cache still exists"
+        {{else}}[ -d cache ] || fail "the directory cache is gone"
+        left=$(find cache -mindepth 1); [ -z "$left" ] || fail "still in it: $(echo $left)"
+        {{end}}for f in README docs/plan.txt docs/2025/sum.csv docs/2025/sum.@ext@ .meta/index x.@ext@; do [ -f $f ] || fail "$f is gone too"; done
+      why: |
+        {{if eq .del "dir"}}rmdir only removes empty directories; rm needs an option to go into them.
+        {{else}}A * does not match names that start with a dot, so hidden files survive
+        `rm -r cache/*`. `ls -A cache` shows them. Removing the directory and creating
+        it again is another way to empty it.
+        {{end}}Something else missing? `lab restart` gives you the tree back.
+  hints:
+    - "cp -a copies a tree with everything: owners, modes, times, hidden files. Do it before you change the original."
+    - "If the target directory exists, cp puts the source inside it. If not, the copy gets that name."
+    - "Quote odd names; for a leading dash use ./-name or -- before it. mkdir -p a/{b,c} creates several with their parent."
+    - '{{if eq .del "ext"}}find DIR -name "*.@ext@" -type f, then add -delete.{{else if eq .del "empty"}}find DIR -mindepth 1 -delete empties a directory, hidden files included.{{else}}rm -r{{end}}'
+  solve:
+    node1: |
+      cp -a /srv/@a@ @dest@
+      cd /srv/@a@
+      mv -- "@odd@" @w@.txt
+      mkdir -p y2027/q{1,2,3,4}
+      {{if eq .del "ext"}}find . -type f -name '*.@ext@' -delete
+      {{else if eq .del "empty"}}find cache -mindepth 1 -delete
+      {{else}}rm -rf cache
+      {{end}}
+  explain: |
+    cp -a is -r plus "preserve everything". `cp -a a b` makes b/a when b
+    exists and b when it does not, so run ls afterwards.
+    `--` ends the options, so names with a leading dash are safe after it.
+    Braces are expanded by the shell: y2027/q{1..4} is four words.
+  also:
+    - name: rsync, ./name, rm and mkdir one by one
+      do:
+        node1: |
+          {{if eq .cp "into"}}rsync -a /srv/@a@ /srv/@b@/{{else}}rsync -a /srv/@a@/ /srv/@b@{{end}}
+          cd /srv/@a@
+          mv './@odd@' ./@w@.txt
+          mkdir y2027; cd y2027; mkdir q1 q2 q3 q4; cd ..
+          {{if eq .del "ext"}}find /srv/@a@ -name '*.@ext@' | xargs rm
+          {{else if eq .del "empty"}}rm -rf cache; mkdir cache
+          {{else}}rm -r /srv/@a@/cache
+          {{end}}
+  mistakes:
+    - name: a plain recursive copy with a star
+      do:
+        node1: |
+          mkdir -p @dest@
+          cp -r /srv/@a@/* @dest@/
+          cd /srv/@a@; mv -- '@odd@' @w@.txt; mkdir -p y2027/q{1..4}
+      fails: [is a complete copy, the copy has the same owners]
+    - name: only the visible top-level files deleted, odd name not quoted
+      when: del=ext|empty
+      do:
+        node1: |
+          cp -a /srv/@a@ @dest@
+          cd /srv/@a@
+          mv @odd@ @w@.txt
+          mkdir y2027/q1 y2027/q2 y2027/q3 y2027/q4
+          {{if eq .del "ext"}}rm -f *.@ext@{{else}}rm -rf cache/*{{end}}
+      fails: [was renamed to, y2027/q1 to, everything else is still there]
+
+- id: tools-edit
+  domain: tools
+  title: Edit a configuration file
+  minutes: 5
+  reboot: false
+  vars:
+    w: {pool: word}
+    k: {rows: [{key: Port, near: PortRange}, {key: Timeout, near: TimeoutAction}, {key: Workers, near: WorkersMax}]}
+    val: {int: [31, 989]}
+    out: [Compress, Banner, Greeting]
+    del: [word, blank, range]
+    ins: [after, before, end, top]
+    sect: [cache, access, mail]
+    newval: {int: [2, 60]}
+  text: |
+    On node1, edit the file /etc/@w@.conf:
+
+    1. Set the option @key@ to @val@.
+    2. Comment out the line with the option @out@ (put a # in front of it).
+    {{if eq .del "word"}}3. Delete every line that contains the word obsolete.
+    {{else if eq .del "blank"}}3. Delete all empty lines.
+    {{else}}3. Delete the section [legacy]: its header and all lines up to the next
+       section header.
+    {{end}}{{if eq .ins "after"}}4. Add the line "Limit@w@ @newval@" directly after the line [@sect@].
+    {{else if eq .ins "before"}}4. Add the line "Limit@w@ @newval@" directly before the line [@sect@].
+    {{else if eq .ins "end"}}4. Add the line "Limit@w@ @newval@" at the end of the file.
+    {{else}}4. Add the line "Limit@w@ @newval@" at the top of the file, as the first line.
+    {{end}}
+    Everything else in the file stays as it is.
+  setup:
+    node1: |
+      cat > /etc/@w@.conf <<'EOF'
+      # configuration of the @w@ service, @NONCE@
+      # @key@ 10
+      # Options are written as: Name value
+
+      [main]
+      Name @w@
+      @near@ 20
+      @key@ 30
+      User nobody
+
+      [cache]
+      Compress on
+      # Banner off means no banner; this comment is obsolete
+      CacheSize 512
+      CachePath /var/cache/@w@
+
+      [legacy]
+      # kept for version 1
+      OldProtocol yes
+      OldSocket /run/@w@-obsolete.sock obsolete
+
+      [access]
+      Banner on
+      AllowFrom 172.25.250.0/24
+      DenyFrom all obsolete
+
+      [mail]
+      Greeting welcome
+      Sender root@localhost
+      Relay node2.lab.example.com
+      EOF
+      cp -p /etc/@w@.conf /etc/lab-agent/@w@.orig
+  checks:
+    - name: '@key@ is set to @val@'
+      run: |
+        f=/etc/@w@.conf; [ -f $f ] || fail "$f does not exist"
+        got=$(grep -E '^\s*@key@\s' $f)
+        [ "$(echo "$got" | wc -l)" = 1 ] || fail "$(echo "$got" | wc -l) active lines set @key@: $(echo $got)"
+        [ "$(echo $got)" = "@key@ @val@" ] || fail "found: '${got:-no active line with @key@}'"
+      why: |
+        A line that starts with # is a comment and has no effect, so changing the
+        example at the top of the file does nothing. Names that only begin with
+        @key@ are other options. `grep -n @key@ /etc/@w@.conf` shows all candidates.
+    - name: the option @out@ is commented out
+      run: |
+        f=/etc/@w@.conf
+        ! grep -Eq '^\s*@out@\s' $f || fail "still active: $(grep -E '^\s*@out@\s' $f)"
+        want=$(grep -E '^@out@ ' /etc/lab-agent/@w@.orig)
+        sed -En 's/^\s*#+\s*//p' $f | grep -qxF "$want" || fail "there is no comment line '# $want'"
+      why: |
+        Commenting out keeps the line, so it can be switched on again; the program
+        just ignores it because of the # at the start. Deleting the line is not the
+        same thing.
+    - name: '{{if eq .del "word"}}no line contains obsolete{{else if eq .del "blank"}}there are no empty lines{{else}}the section [legacy] is gone{{end}}'
+      run: |
+        f=/etc/@w@.conf; [ -s $f ] || fail "$f is missing or empty"
+        {{if eq .del "word"}}! grep -q obsolete $f || fail "$(grep -c obsolete $f) such lines left: $(grep -m1 obsolete $f)"
+        {{else if eq .del "blank"}}! grep -qE '^\s*$' $f || fail "$(grep -cE '^\s*$' $f) empty lines left"
+        {{else}}left=$(grep -nE '^\[legacy\]|version 1$|^Old' $f | head -3); [ -z "$left" ] || fail "left over: $left"
+        {{end}}
+      why: |
+        {{if eq .del "word"}}In vim, :g/PATTERN/ runs a command on every matching line, and sed has the same
+        idea: a pattern followed by d. Comments count too: the task says every line.
+        {{else if eq .del "blank"}}An empty line has its start directly followed by its end; as a pattern that is
+        the two anchors next to each other. vim (:g) and sed can both delete the lines
+        that match a pattern.
+        {{else}}In vim, a number before dd deletes that many lines, and V selects whole lines.
+        sed can delete a range from one pattern to another. The next section header
+        and its lines stay.
+        {{end}}`man sed` and vim's :help have the details.
+    - name: '"Limit@w@ @newval@" is in the right place'
+      run: |
+        f=/etc/@w@.conf
+        n=$(grep -cE '^\s*Limit@w@ @newval@\s*$' $f)
+        [ "$n" = 1 ] || fail "the line is there $n times"
+        flat=$(grep -vE '^\s*$' $f | sed -E 's/^\s+//; s/\s+$//')
+        {{if eq .ins "after"}}prev=$(sed -E 's/^\s+//; s/\s+$//' $f | grep -B1 -x 'Limit@w@ @newval@' | head -1)
+        [ "$prev" = '[@sect@]' ] || fail "the line before it is '$prev'"
+        {{else if eq .ins "before"}}next=$(sed -E 's/^\s+//; s/\s+$//' $f | grep -A1 -x 'Limit@w@ @newval@' | tail -1)
+        [ "$next" = '[@sect@]' ] || fail "the line after it is '$next'"
+        {{else if eq .ins "end"}}[ "$(echo "$flat" | tail -1)" = 'Limit@w@ @newval@' ] || fail "the last line is '$(echo "$flat" | tail -1)'"
+        {{else}}[ "$(head -1 $f | sed -E 's/\s+$//')" = 'Limit@w@ @newval@' ] || fail "the first line is '$(head -1 $f)'"
+        {{end}}
+      why: |
+        In many configuration files the place of a line matters: it belongs to the
+        section above it. In vim, o opens a line below the cursor and O above it, G
+        goes to the end and gg to the top. Show the surroundings with
+        `grep -C2 Limit@w@ /etc/@w@.conf`.
+    - name: the rest of the file is unchanged
+      run: |
+        f=/etc/@w@.conf
+        cmp -s $f /etc/lab-agent/@w@.orig && fail "nothing has been edited yet"
+        norm() { grep -vE '^\s*$|^\s*#*\s*@out@ |^\s*@key@\s|Limit@w@' "$1" | sed -E 's/\s+$//'; }
+        want=$(norm <({{if eq .del "word"}}grep -v obsolete{{else if eq .del "blank"}}cat{{else}}sed '/^\[legacy\]/,/^OldSocket/d'{{end}} /etc/lab-agent/@w@.orig))
+        got=$(norm $f)
+        [ "$got" = "$want" ] || fail "original < and yours >:
+        $(diff <(echo "$want") <(echo "$got") | grep '^[<>]' | head -4)"
+      why: |
+        A replacement that is too broad also changes comments, similar names or other
+        sections. Make a copy before you edit (cp FILE FILE.orig) and compare with
+        `diff` afterwards: it should show the changes you were asked for, nothing else.
+        In vim, u undoes, and :e! goes back to the saved file.
+  hints:
+    - "vim: /text searches, dd deletes a line, i inserts, o opens a line below and O above, :wq saves. :set number shows line numbers."
+    - "Watch out for the comment and for @near@ when you look for @key@."
+    - '{{if eq .del "word"}}:g/obsolete/d in vim, or sed -i "/obsolete/d" FILE.{{else if eq .del "blank"}}:g/^$/d in vim, or sed -i "/^$/d" FILE.{{else}}Put the cursor on [legacy] and count the lines up to the next section: 5dd deletes five.{{end}}'
+    - "Compare with a copy you made before: diff FILE.orig FILE."
+  solve:
+    node1: |
+      # by hand: cp /etc/@w@.conf /root/@w@.orig, then vim /etc/@w@.conf
+      #   /^@key@\>      finds the option, not @near@; C replaces the line: type @key@ @val@, Esc
+      #   /^@out@      finds the line; I# puts a # in front, Esc
+      {{if eq .del "word"}}#   :g/obsolete/d   deletes every line with the word
+      {{else if eq .del "blank"}}#   :g/^$/d         deletes the empty lines
+      {{else}}#   /^\[legacy      finds the header; dd deletes a line: go on until [access] is next
+      {{end}}{{if eq .ins "after"}}#   /^\[@sect@      then o opens a line below: type the new line, Esc
+      {{else if eq .ins "before"}}#   /^\[@sect@      then O opens a line above: type the new line, Esc
+      {{else if eq .ins "end"}}#   G               goes to the last line; o opens a line below: type the new line, Esc
+      {{else}}#   gg              goes to the first line; O opens a line above: type the new line, Esc
+      {{end}}#   :wq             saves; compare with: diff /root/@w@.orig /etc/@w@.conf
+      # the same without opening the file:
+      f=/etc/@w@.conf
+      sed -i 's/^@key@ .*/@key@ @val@/' $f
+      sed -i 's/^@out@ /# &/' $f
+      {{if eq .del "word"}}sed -i '/obsolete/d' $f
+      {{else if eq .del "blank"}}sed -i '/^$/d' $f
+      {{else}}sed -i '/^\[legacy\]/,/^OldSocket/d' $f
+      {{end}}{{if eq .ins "after"}}sed -i '/^\[@sect@\]/a Limit@w@ @newval@' $f
+      {{else if eq .ins "before"}}sed -i '/^\[@sect@\]/i Limit@w@ @newval@' $f
+      {{else if eq .ins "end"}}echo 'Limit@w@ @newval@' >> $f
+      {{else}}sed -i '1i Limit@w@ @newval@' $f
+      {{end}}
+  explain: |
+    Any editor will do; vim is always there. In an exam, make a copy first and
+    end with `diff copy file`: it shows exactly what you changed.
+    sed -i does the same edits without opening the file:
+      sed -i 's/^Name .*/Name value/' FILE    set a value
+      sed -i '/pattern/d' FILE                delete matching lines
+      sed -i '/pattern/a text' FILE           add a line after (i: before)
+  also:
+    - name: with ex commands in vim, and a # without a space
+      do:
+        node1: |
+          cat > /tmp/@w@.vim <<'EOF'
+          %s/^@key@ .*/@key@ @val@/
+          %s/^\(@out@ .*\)/#\1/
+          {{if eq .del "word"}}g/obsolete/d
+          {{else if eq .del "blank"}}g/^$/d
+          {{else}}/^\[legacy\]/,/^\[access\]/-1d
+          {{end}}{{if eq .ins "after"}}/^\[@sect@\]/put ='Limit@w@ @newval@'
+          {{else if eq .ins "before"}}/^\[@sect@\]/put! ='Limit@w@ @newval@'
+          {{else if eq .ins "end"}}$put ='Limit@w@ @newval@'
+          {{else}}1put! ='Limit@w@ @newval@'
+          {{end}}wq
+          EOF
+          sed -i '/^$/d' /tmp/@w@.vim
+          vim -e -s -u NONE -N -S /tmp/@w@.vim /etc/@w@.conf </dev/null
+  mistakes:
+    - name: a replacement that also hits the comment and the similar option, and the option deleted
+      do:
+        node1: |
+          f=/etc/@w@.conf
+          sed -i 's/@key@.*/@key@ @val@/' $f
+          sed -i '/^@out@ /d' $f
+          echo 'Limit@w@ @newval@' >> $f; echo 'Limit@w@ @newval@' >> $f
+      fails: ['@key@ is set to', the option @out@ is commented out, is in the right place, the rest of the file]
+    - name: the example in the comment edited instead of the option
+      do:
+        node1: |
+          sed -i 's/^# @key@ .*/# @key@ @val@/' /etc/@w@.conf
+      fails: ['@key@ is set to', the rest of the file]
+
+- id: tools-docs
+  domain: tools
+  title: Find answers in the installed documentation
+  minutes: 6
+  reboot: false
+  vars:
+    w: {pool: word}
+    m:
+      rows:
+        - {ask: 'the exit status of useradd when the UID is already in use (no -o)', page: 'useradd', get: 'useradd -u 0 labprobe >/dev/null 2>&1 || echo $?', wrong: 1}
+        - {ask: 'the exit status of groupadd when the group name is already used', page: 'groupadd', get: 'groupadd root >/dev/null 2>&1 || echo $?', wrong: 1}
+        - {ask: 'the rsync exit status for a partial transfer due to vanished files', page: 'rsync', get: 'MANWIDTH=200 man rsync | col -b | sed -nE "s/.*[^0-9]([0-9]+) - Partial transfer due to vanished.*/\1/p" | head -1', wrong: 23}
+        - {ask: 'the crontab variable that sets the time zone for the entries', page: '5 crontab', get: 'man 5 crontab | col -b | grep -oE "CRON_[A-Z]+" | head -1', wrong: TZ}
+        - {ask: 'the crontab variable that delays jobs by a random time', page: '5 crontab', get: 'man 5 crontab | col -b | grep -oE "RANDOM_[A-Z]+" | head -1', wrong: DELAY}
+        - {ask: 'the logrotate directive that copies a log, then empties the original', page: 'logrotate', get: 'man logrotate | col -b | grep -oE "^ +copytruncate" | tr -d " " | head -1', wrong: copy}
+    d:
+      rows:
+        - {dask: 'the UID that is reserved for the user "mysql"', pkg: setup, dget: 'awk ''$1=="mysql"{print $2}'' /usr/share/doc/setup/uidgid', dfile: /usr/share/doc/setup/uidgid, dwrong: 1000}
+        - {dask: 'the UID that is reserved for the user "tomcat"', pkg: setup, dget: 'awk ''$1=="tomcat"{print $2}'' /usr/share/doc/setup/uidgid', dfile: /usr/share/doc/setup/uidgid, dwrong: 91}
+        - {dask: 'the home directory that is reserved for the user "ldap"', pkg: setup, dget: 'awk ''$1=="ldap"{print $4}'' /usr/share/doc/setup/uidgid', dfile: /usr/share/doc/setup/uidgid, dwrong: /home/ldap}
+        - {dask: 'the number of "tries" in the sample wgetrc file', pkg: wget, dget: 'sed -nE "s/^#?tries = //p" /usr/share/doc/wget/sample.wgetrc', dfile: /usr/share/doc/wget/sample.wgetrc, dwrong: 3}
+        - {dask: 'the value of "waitretry" in the sample wgetrc file', pkg: wget, dget: 'sed -nE "s/^#?waitretry = //p" /usr/share/doc/wget/sample.wgetrc', dfile: /usr/share/doc/wget/sample.wgetrc, dwrong: 5}
+        - {dask: 'the key type of the example key number 3 in the example keys file', pkg: chrony, dget: 'awk ''/^#?3 /{print $2}'' /usr/share/doc/chrony/chrony.keys.example', dfile: /usr/share/doc/chrony/chrony.keys.example, dwrong: MD5}
+    k:
+      rows:
+        - {desc: update passwords in batch mode, kwrong: passwd}
+        - {desc: update and create new users in batch, kwrong: useradd}
+        - {desc: report or omit repeated lines, kwrong: sort}
+        - {desc: change user password expiry information, kwrong: passwd}
+        - {desc: list open files, kwrong: ls}
+  text: |
+    Answer from the documentation that is installed on node1. Each file holds
+    only the answer: no label, no other text.
+
+    1. /root/@w@-1.txt:
+       @ask@
+    2. /root/@w@-2.txt:
+       @dask@,
+       according to the documentation of the package @pkg@ in /usr/share/doc
+    3. /root/@w@-3.txt:
+       the name of the command whose manual page is described as
+       "@desc@"
+  setup:
+    node1: |
+      rm -f /root/@w@-?.txt
+      [ -n "$(@get@)" ] && [ -n "$(@dget@)" ] || { echo "the documentation on this node does not hold the answer"; exit 1; }
+      man -k . | grep -F -- "- @desc@" >/dev/null || mandb -q
+  checks:
+    - name: 'answer 1: @ask@'
+      run: |
+        f=/root/@w@-1.txt; [ -f $f ] || fail "$f does not exist"
+        got=$(tr -s '[:space:]' ' ' < $f | sed 's/^ //; s/ $//')
+        want=$(@get@)
+        [ "$got" != "$want" ] || exit 0
+        ! grep -qwF -- "$want" <<< "$got" || fail "the right answer is in there, but the file must hold nothing else: '${got:0:80}'"
+        fail "found '${got:0:80}'"
+      why: |
+        The page is `man @page@`. Inside it, / searches and n goes to the next hit;
+        section headings are in capitals at the left margin. Commands that document
+        their exit status have a section for it near the end.
+    - name: 'answer 2: @dask@'
+      run: |
+        f=/root/@w@-2.txt; [ -f $f ] || fail "$f does not exist"
+        got=$(tr -s '[:space:]' ' ' < $f | sed 's/^ //; s/ $//')
+        want=$(@dget@)
+        [ "$got" != "$want" ] || exit 0
+        ! grep -qwF -- "$want" <<< "$got" || fail "the right answer is in there, but the file must hold nothing else: '${got:0:80}'"
+        fail "found '${got:0:80}'"
+      why: |
+        Many packages ship more than man pages: read-me files, samples, tables. They
+        are in /usr/share/doc/PACKAGE, and `rpm -qd PACKAGE` lists them. grep -r finds
+        the word in all of them at once. Read the heading line of a table to be
+        sure of the column.
+    - name: 'answer 3: the command described as "@desc@"'
+      run: |
+        f=/root/@w@-3.txt; [ -f $f ] || fail "$f does not exist"
+        got=$(tr -s '[:space:]' ' ' < $f | sed 's/^ //; s/ $//')
+        names=$(man -k . | grep -E '\((1|1p|8)\)' | grep -F -- "- @desc@" | awk '{print $1}')
+        for want in $names; do [ "$got" != "$want" ] || exit 0; done
+        for want in $names; do
+          ! grep -qwF -- "$want" <<< "$got" || fail "the right command is in there, but the file must hold only its name: '${got:0:80}'"
+        done
+        fail "found '${got:0:80}'"
+      why: |
+        You can search the one-line descriptions of all manual pages for a word when
+        you do not know the command: see -k in `man man`. The number in brackets is
+        the section: 1 and 8 are commands, 5 is file formats.
+  hints:
+    - "man -k WORD (or apropos) searches the names and descriptions of all pages."
+    - "Start with: man @page@. Then: ls /usr/share/doc/@pkg@"
+    - "grep -r WORD /usr/share/doc/@pkg@ shows the file and the line. For the third: man -k '@desc@'"
+  solve:
+    node1: |
+      # by hand:
+      #   man @page@    search with /, next hit with n
+      #   less @dfile@
+      #   man -k '@desc@'
+      # and each time: echo ANSWER > /root/@w@-1.txt (-2, -3)
+      # the same as commands that pick out the answer:
+      (@get@) > /root/@w@-1.txt
+      @dget@ > /root/@w@-2.txt
+      man -k . | grep -E '\((1|8)\)' | grep -F -- "- @desc@" | awk '{print $1; exit}' > /root/@w@-3.txt
+  explain: |
+    The exam has no internet, but it has everything here:
+      man -k WORD              which page?
+      man 5 NAME               the file format, not the command
+      /PATTERN, n, N, G        moving around inside a page
+      rpm -qd PACKAGE          all documentation of a package
+      /usr/share/doc/PACKAGE   samples and tables
+      COMMAND --help           the short version
+    The first answer is in `man @page@`.
+  also:
+    - name: answers typed with extra white space
+      do:
+        node1: |
+          a=$(@get@); printf ' %s \n' "$a" > /root/@w@-1.txt
+          b=$(@dget@); printf '%s\n\n' "$b" > /root/@w@-2.txt
+          man -k "@desc@" | grep -F "@desc@" | grep -E '\((1|8)\)' | head -1 | awk '{print $1 " "}' > /root/@w@-3.txt
+  mistakes:
+    - name: answers guessed from memory
+      do:
+        node1: |
+          echo @wrong@ > /root/@w@-1.txt
+          echo @dwrong@ > /root/@w@-2.txt
+          echo @kwrong@ > /root/@w@-3.txt
+      fails: ['answer 1', 'answer 2', 'answer 3']
+    - name: the right answers with a label or the rest of the line
+      do:
+        node1: |
+          echo "answer: $(@get@)" > /root/@w@-1.txt
+          echo "value = $(@dget@)" > /root/@w@-2.txt
+          man -k "@desc@" | grep -F "@desc@" | grep -E '\((1|8)\)' | head -1 > /root/@w@-3.txt
+      fails: ['answer 1', 'answer 2', 'answer 3']
+
+- id: tools-switch-user
+  domain: tools
+  title: Work as another user
+  minutes: 5
+  reboot: false
+  vars:
+    where: [node1, node2]
+    u1: {pool: user}
+    u2: {pool: user}
+    g: {pool: group}
+    pw: {pool: password}
+    dir: {pool: dir}
+    w: {pool: word}
+    grp: ["yes", "no"]
+  text: |
+    {{if eq .where "node2"}}This task is about node2 (node2.lab.example.com, root password "redhat").
+    {{end}}On @where@ the users @u1@ and @u2@ exist. Both have the password
+    "@pw@".
+
+    1. As the user @u1@, with the environment that @u1@ gets when logging in,
+       run the command /usr/local/bin/@w@-checkin. It leaves a file checkin.txt
+       in @u1@'s home directory.
+    2. As the user @u2@, {{if eq .grp "yes"}}with @g@ as the current group (@u2@ is a
+       member),{{else}}with their normal groups,{{end}} write the output of the command `id` to
+       the file /srv/@dir@/@w@.txt. The file belongs to @u2@ and to the
+       group {{if eq .grp "yes"}}@g@{{else}}@u2@{{end}}.
+  setup:
+    node2: |
+      {{if eq .where "node2"}}getent group @g@ >/dev/null || groupadd @g@
+      id @u1@ >/dev/null 2>&1 || useradd -m @u1@
+      id @u2@ >/dev/null 2>&1 || useradd -m -G @g@ @u2@
+      for u in @u1@ @u2@; do echo "$u:@pw@" | chpasswd; done
+      echo 'export LAB_SITE=@NONCE@' >> /home/@u1@/.bash_profile
+      cat > /usr/local/bin/@w@-checkin <<'EOF'
+      #!/bin/bash
+      # leaves a note about who ran it, and in what environment
+      { echo "user=$(id -un)"; echo "home=$HOME"; echo "site=${LAB_SITE:-not set}"; } > "$HOME/checkin.txt" && echo "checked in"
+      EOF
+      chmod 755 /usr/local/bin/@w@-checkin
+      rm -rf /home/@u1@/checkin.txt /srv/@dir@
+      mkdir -p /srv/@dir@; chmod 1777 /srv/@dir@{{end}}
+    node1: |
+      {{if eq .where "node1"}}getent group @g@ >/dev/null || groupadd @g@
+      id @u1@ >/dev/null 2>&1 || useradd -m @u1@
+      id @u2@ >/dev/null 2>&1 || useradd -m -G @g@ @u2@
+      for u in @u1@ @u2@; do echo "$u:@pw@" | chpasswd; done
+      echo 'export LAB_SITE=@NONCE@' >> /home/@u1@/.bash_profile
+      cat > /usr/local/bin/@w@-checkin <<'EOF'
+      #!/bin/bash
+      # leaves a note about who ran it, and in what environment
+      { echo "user=$(id -un)"; echo "home=$HOME"; echo "site=${LAB_SITE:-not set}"; } > "$HOME/checkin.txt" && echo "checked in"
+      EOF
+      chmod 755 /usr/local/bin/@w@-checkin
+      rm -rf /home/@u1@/checkin.txt /srv/@dir@
+      mkdir -p /srv/@dir@; chmod 1777 /srv/@dir@{{end}}
+  checks:
+    - name: "@u1@ ran @w@-checkin, with the login environment"
+      when: where=node1
+      run: &c1 |
+        f=/home/@u1@/checkin.txt
+        [ -f $f ] || fail "$f does not exist on @where@$([ ! -f /root/checkin.txt ] || echo ' (but /root/checkin.txt does)')"
+        grep -qx 'user=@u1@' $f || fail "it was run by another user: $(head -1 $f)"
+        grep -qx 'home=/home/@u1@' $f || fail "run with the wrong home directory: $(grep ^home= $f)"
+        grep -qx 'site=@NONCE@' $f || fail "run without @u1@'s login environment: LAB_SITE was $(sed -n 's/^site=//p' $f)"
+      why: &w1 |
+        {{if eq .where "node2"}}First of all: which machine are you on? The task is about node2; `hostname` and
+        the prompt tell you, and an `exit` too many takes you back to node1.
+        {{end}}Becoming a user and logging in as that user are not the same. Only a login
+        shell reads the user's ~/.bash_profile; otherwise you keep most of the
+        environment you had. For su the difference is one character: see the option
+        -l in `man su`. `ssh HOST COMMAND` does not start a login shell either.
+    - name: "@u1@ ran @w@-checkin, with the login environment"
+      when: where=node2
+      node: node2
+      run: *c1
+      why: *w1
+    - name: "/srv/@dir@/@w@.txt was written by @u2@ and has the right owner and group"
+      when: where=node1
+      run: &c2 |
+        f=/srv/@dir@/@w@.txt
+        [ -f $f ] || fail "$f does not exist on @where@"
+        grep -Eq '^uid=[0-9]+\(@u2@\) ' $f || fail "the output of id is not from @u2@: $(head -c 100 $f)"
+        grep -Eq '^uid=[^ ]+ gid=[0-9]+\({{if eq .grp "yes"}}@g@{{else}}@u2@{{end}}\)' $f || fail "the current group was another one: $(head -c 100 $f)"
+        got=$(stat -c %U:%G $f)
+        [ "$got" = "@u2@:{{if eq .grp "yes"}}@g@{{else}}@u2@{{end}}" ] || fail "the file belongs to $got"
+      why: &w2 |
+        {{if eq .where "node2"}}Check with `hostname` that you are on node2, not on node1.
+        {{end}}A new file gets the user and the current group of the process that creates it.
+        With a redirection that is the shell that opens the file, not the command in
+        front of it: be the user first, then redirect. {{if eq .grp "yes"}}In the output of `id`, gid= is
+        the current group; `man newgrp` and `man sg` show how to work with another one.{{end}}
+    - name: "/srv/@dir@/@w@.txt was written by @u2@ and has the right owner and group"
+      when: where=node2
+      node: node2
+      run: *c2
+      why: *w2
+  hints:
+    - "su - USER starts a login shell as that user; exit brings you back. ssh USER@HOST does the same on another machine."
+    - "`hostname`, `whoami` and `id` show where and who you are before you run anything."
+    - '{{if eq .grp "yes"}}As @u2@, `newgrp @g@` starts a shell with @g@ as the current group; id shows it as gid=.{{else}}Run `id > /srv/@dir@/@w@.txt` inside the shell of @u2@, not after su -c in the shell of root.{{end}}'
+  solve:
+    node1: |
+      {{if eq .where "node1"}}{{if eq .grp "yes"}}# by hand: su - @u2@, newgrp @g@, id > /srv/@dir@/@w@.txt, exit, exit
+      {{end}}su - @u1@ -c @w@-checkin
+      su - @u2@ -c '{{if eq .grp "yes"}}sg @g@ -c "id > /srv/@dir@/@w@.txt"{{else}}id > /srv/@dir@/@w@.txt{{end}}'
+      {{else}}# ssh @u1@@node2, then: @w@-checkin
+      # ssh @u2@@node2, then: {{if eq .grp "yes"}}newgrp @g@, {{end}}id > /srv/@dir@/@w@.txt
+      # (below: the same, with the password supplied for the unattended test)
+      printf '#!/bin/sh\necho @pw@\n' > /tmp/askpass && chmod 700 /tmp/askpass
+      export SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force
+      echo @w@-checkin | ssh -o StrictHostKeyChecking=no -l @u1@ node2 bash -l
+      echo '{{if eq .grp "yes"}}sg @g@ -c "id > /srv/@dir@/@w@.txt"{{else}}id > /srv/@dir@/@w@.txt{{end}}' | ssh -o StrictHostKeyChecking=no -l @u2@ node2 bash -l
+      rm -f /tmp/askpass
+      {{end}}
+  explain: |
+    su - USER (or su -l) gives you the user's login shell: home directory,
+    PATH and everything in ~/.bash_profile. Plain su USER keeps the old
+    working directory and environment. root is not asked for a password;
+    anybody else needs that user's. `su - USER -c 'COMMAND'` runs one command.
+    Note the quotes: in su - USER -c 'id > file' the user writes the file, in
+    su - USER -c id > file it is the shell you started from.
+  also:
+    - name: sudo -i and sudo -g
+      when: where=node1
+      do:
+        node1: |
+          sudo -iu @u1@ /usr/local/bin/@w@-checkin
+          sudo -u @u2@ {{if eq .grp "yes"}}-g @g@ {{end}}bash -c 'id > /srv/@dir@/@w@.txt'
+    - name: sudo -i and sudo -g
+      when: where=node2
+      do:
+        node2: |
+          sudo -iu @u1@ /usr/local/bin/@w@-checkin
+          sudo -u @u2@ {{if eq .grp "yes"}}-g @g@ {{end}}bash -c 'id > /srv/@dir@/@w@.txt'
+  mistakes:
+    - name: su without the dash, and a redirection done by root
+      when: where=node1
+      do:
+        node1: |
+          su @u1@ -c @w@-checkin
+          su - @u2@ -c id > /srv/@dir@/@w@.txt
+      fails: [with the login environment, has the right owner and group]
+    - name: su without the dash, and a redirection done by root
+      when: where=node2
+      do:
+        node2: |
+          su @u1@ -c @w@-checkin
+          su - @u2@ -c id > /srv/@dir@/@w@.txt
+      fails: [with the login environment, has the right owner and group]
 
 - id: tools-scp
   domain: tools
-  title: Copy a file from another machine over ssh
+  title: Copy files between machines over ssh
   minutes: 4
   reboot: false
+  vars:
+    way: [pull, push]
+    what: [file, tree]
+    keep: ["yes", "no"]
+    dir: {pool: dir}
+    w: {pool: word}
+    from: {text: '{{if eq .way "pull"}}node2{{else}}node1{{end}}'}
+    to: {text: '{{if eq .way "pull"}}node1{{else}}node2{{end}}'}
+    src: {text: '/srv/@dir@{{if eq .what "file"}}/@w@.txt{{end}}'}
+    dst: {text: '/root/{{if eq .what "file"}}@w@.txt{{else}}@w@{{end}}'}
   text: |
-    The file /srv/handoff/manifest.txt is on node2 (node2.lab.example.com,
-    root password "redhat").
-
-    Copy it to /root/manifest.txt on node1.
+    {{if eq .what "file"}}Copy the file @src@ on @from@ to @dst@ on @to@.
+    {{else}}Copy the directory @src@ on @from@, with everything in it, to @to@.
+    The copy is /root/@w@ on @to@: /srv/@dir@/list.txt becomes
+    /root/@w@/list.txt, and so on.
+    {{end}}{{if eq .keep "yes"}}The copy keeps the modification time{{if eq .what "tree"}}s{{end}} of the original.
+    {{end}}
+    node2 is node2.lab.example.com; its root password is "redhat".
   setup:
     node2: |
-      mkdir -p /srv/handoff
-      printf 'manifest @NONCE@\nitems: 42\n' > /srv/handoff/manifest.txt
+      rm -rf /srv/@dir@ /root/@w@.txt /root/@w@
+      {{if eq .way "pull"}}mkdir -p /srv/@dir@/sub/deep
+      echo "@from@ @NONCE@" > /srv/@dir@/@w@.txt
+      echo "list @NONCE@" > /srv/@dir@/list.txt
+      echo "deep @NONCE@" > /srv/@dir@/sub/deep/data.txt
+      find /srv/@dir@ -exec touch -d '2025-04-02 08:30' {} +{{end}}
     node1: |
-      rm -f /root/manifest.txt
+      rm -rf /srv/@dir@ /root/@w@.txt /root/@w@
+      {{if eq .way "push"}}mkdir -p /srv/@dir@/sub/deep
+      echo "@from@ @NONCE@" > /srv/@dir@/@w@.txt
+      echo "list @NONCE@" > /srv/@dir@/list.txt
+      echo "deep @NONCE@" > /srv/@dir@/sub/deep/data.txt
+      find /srv/@dir@ -exec touch -d '2025-04-02 08:30' {} +{{end}}
   checks:
-    - name: /root/manifest.txt on node1 is the file from node2
-      run: |
-        [ -f /root/manifest.txt ] || fail "/root/manifest.txt does not exist"
-        grep -qx 'manifest @NONCE@' /root/manifest.txt || fail "the content is not node2's file"
+    - name: "@dst@ is on @to@, complete"
+      when: way=pull
+      run: &s1 |
+        {{if eq .what "file"}}[ ! -d @dst@ ] || fail "@dst@ is a directory"
+        [ -f @dst@ ] || fail "@dst@ does not exist on @to@"
+        grep -qx '@from@ @NONCE@' @dst@ || fail "the content is not that of the file on @from@"
+        {{else}}[ -d @dst@ ] || fail "the directory @dst@ does not exist on @to@"
+        for f in @w@.txt list.txt sub/deep/data.txt; do
+          grep -q '@NONCE@' @dst@/$f 2>/dev/null || fail "@dst@/$f is missing$([ ! -e @dst@/@dir@ ] || echo '; there is a directory @dst@/@dir@')"
+        done
+        {{end}}
+      why: &sw1 |
+        The side with a HOST: in front is the remote one, the other is where you are;
+        first the source, then the destination. Without the colon scp makes a local
+        copy with a strange name.{{if eq .what "tree"}} A directory needs the recursive option, and if the
+        target directory already exists, the copy lands inside it.{{end}} See `man scp`.
+    - name: "@dst@ is on @to@, complete"
+      when: way=push
+      node: node2
+      run: *s1
+      why: *sw1
+    - name: the copy kept the modification times
+      when: way=pull, keep=yes
+      run: &s2 |
+        for f in {{if eq .what "file"}}@dst@{{else}}@dst@/@w@.txt @dst@/sub/deep/data.txt{{end}}; do
+          [ -f $f ] || fail "$f does not exist"
+          [ "$(date -r $f +%F)" = 2025-04-02 ] || fail "$f is dated $(date -r $f '+%F %R'), the original 2025-04-02 08:30"
+        done
+      why: &sw2 |
+        A copied file is a new file with the time of the copy, unless you ask scp to
+        preserve times and modes. `ls -l` on both machines shows the difference; the
+        option is in `man scp` (and in `man cp`, with the same letter).
+    - name: the copy kept the modification times
+      when: way=push, keep=yes
+      node: node2
+      run: *s2
+      why: *sw2
   hints:
-    - "scp USER@HOST:/remote/path /local/path. Run it on node1."
-    - "sftp root@node2 and then `get /srv/handoff/manifest.txt` works as well."
+    - "scp SOURCE DESTINATION, where the remote side is written USER@HOST:/path."
+    - "-r copies directories, -p keeps times and modes. sftp and rsync -a work as well."
   solve:
     node1: |
-      # scp root@node2:/srv/handoff/manifest.txt /root/manifest.txt
+      # scp {{if eq .what "tree"}}-r {{end}}{{if eq .keep "yes"}}-p {{end}}{{if eq .way "pull"}}root@node2:@src@ @dst@{{else}}@src@ root@node2:@dst@{{end}}
       # (below: the same, with the password supplied for the unattended test)
       printf '#!/bin/sh\necho redhat\n' > /tmp/askpass && chmod 700 /tmp/askpass
-      SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force scp -o StrictHostKeyChecking=no root@node2:/srv/handoff/manifest.txt /root/manifest.txt
+      export SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force
+      scp -o StrictHostKeyChecking=no {{if eq .what "tree"}}-r {{end}}{{if eq .keep "yes"}}-p {{end}}{{if eq .way "pull"}}root@node2:@src@ @dst@{{else}}@src@ root@node2:@dst@{{end}}
       rm -f /tmp/askpass
   explain: |
-    scp root@node2:/srv/handoff/manifest.txt /root/manifest.txt
+    scp {{if eq .what "tree"}}-r {{end}}{{if eq .keep "yes"}}-p {{end}}{{if eq .way "pull"}}root@node2:@src@ @dst@{{else}}@src@ root@node2:@dst@{{end}}
     The first time you connect, ssh asks you to accept the host key. -r copies
     directories, -p keeps timestamps and modes. rsync -av does the same job and
-    only sends what changed.
+    only sends what changed; there a slash at the end of the source means "the
+    contents of", without one the directory itself is copied.
+  also:
+    - name: rsync, or tar and cat through ssh
+      do:
+        node1: |
+          printf '#!/bin/sh\necho redhat\n' > /tmp/askpass && chmod 700 /tmp/askpass
+          export SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force
+          s='ssh -o StrictHostKeyChecking=no'
+          {{if eq .what "tree"}}rsync -a -e "$s" {{if eq .way "pull"}}root@node2:@src@/ @dst@{{else}}@src@/ root@node2:@dst@{{end}}
+          {{else if eq .keep "yes"}}rsync -t -e "$s" {{if eq .way "pull"}}root@node2:@src@ @dst@{{else}}@src@ root@node2:@dst@{{end}}
+          {{else if eq .way "pull"}}$s root@node2 cat @src@ > @dst@
+          {{else}}$s root@node2 'cat > @dst@' < @src@
+          {{end}}rm -f /tmp/askpass
+  mistakes:
+    - name: copied into a directory that was created first
+      when: what=tree
+      do:
+        node1: |
+          printf '#!/bin/sh\necho redhat\n' > /tmp/askpass && chmod 700 /tmp/askpass
+          export SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force
+          s='ssh -o StrictHostKeyChecking=no'
+          {{if eq .way "pull"}}mkdir @dst@{{else}}$s root@node2 mkdir @dst@{{end}}
+          scp -rp -o StrictHostKeyChecking=no {{if eq .way "pull"}}root@node2:@src@ @dst@{{else}}@src@ root@node2:@dst@{{end}}
+      fails: ["@dst@ is on @to@"]
+    - name: the times are not kept
+      when: keep=yes
+      do:
+        node1: |
+          printf '#!/bin/sh\necho redhat\n' > /tmp/askpass && chmod 700 /tmp/askpass
+          export SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force
+          scp -r -o StrictHostKeyChecking=no {{if eq .way "pull"}}root@node2:@src@ @dst@{{else}}@src@ root@node2:@dst@{{end}}
+      fails: [kept the modification times]
+    - name: a local copy, tried on the target machine
+      when: way=push
+      do:
+        node2: |
+          mkdir -p /srv/@dir@; cp -rp @src@ @dst@
+      fails: ["@dst@ is on @to@"]
+    - name: the colon forgotten, so the copy stays on this machine
+      when: way=push, what=file
+      do:
+        node1: |
+          cd /root; scp @src@ root@node2
+      fails: ["@dst@ is on @to@"]

@@ -31,7 +31,7 @@ const (
 
 // guestCommands are the lab commands that exist under their own name in the
 // shell. Everything else goes through `lab <command>`.
-var guestCommands = []string{"check", "submit", "hint", "solution", "ask", "task", "video"}
+var guestCommands = []string{"check", "submit", "hint", "solution", "ask", "task", "video", "why"}
 
 const guestScript = `#!/bin/bash
 # Part of rhcsa-lab. Passes a lab command (check, submit, hint, ...) to the
@@ -179,11 +179,13 @@ func printShellHelp(t *Task) {
 	fmt.Println(dim("  This is a root shell on the node: every command works as usual. The lab adds:"))
 	fmt.Println(dim("  check            grade now, no reboot, nothing recorded"))
 	fmt.Println(dim("  submit           reboot if the task needs it, grade, and schedule the next review"))
+	fmt.Println(dim("  why              what the failed checks are about and where to look"))
 	fmt.Println(dim("  hint             next hint        solution   show the commands and why"))
 	fmt.Println(dim("  ask <question>   ask the tutor about this task (`ask` alone lets you type it freely)"))
 	fmt.Println(dim("  task  video      the task text again, the review video for the topic"))
 	fmt.Println(dim("  lab time         time spent against the budget"))
-	fmt.Println(dim("  lab restart      clean nodes, same task          lab skip   leave it for later"))
+	fmt.Println(dim("  lab restart      clean nodes, same values        lab again  same task, new values"))
+	fmt.Println(dim("  lab skip         leave it for later"))
 	fmt.Println(dim("  lab console [node] | lab reboot [node]   the VM's console; its reset button"))
 	fmt.Println(dim("  lab ssh node2    this shell on the other node    lab quit   leave the lab"))
 	fmt.Println(dim("  exit             the lab prompt (`ssh` there comes back)"))
@@ -227,8 +229,9 @@ func labShell(n Node, t *Task, s *Session) (string, error) {
 	if !waitForShell(n) || installGuestCommands(n) != nil {
 		return "", fmt.Errorf("%s is not answering (still booting, or stuck in emergency mode): `console %s` shows it", n.Name, n.Name)
 	}
+	notePassword(n)
 	token := randomToken(8)
-	remote := "LAB_SHELL=" + token + " PATH=$PATH:" + guestBin + " exec bash -l"
+	remote := "LAB_SHELL=" + token + " PROMPT_COMMAND='history -a' PATH=$PATH:" + guestBin + " exec bash -l"
 	cmd := exec.Command("ssh", append(sshBaseArgs(n.SSHPort()), "-t", "root@127.0.0.1", remote)...)
 	cmd.Stdin, cmd.Stderr = os.Stdin, os.Stderr
 	out, err := cmd.StdoutPipe()
@@ -236,11 +239,10 @@ func labShell(n Node, t *Task, s *Session) (string, error) {
 		return "", err
 	}
 
-	fmt.Println(dim("── root shell on " + n.Name + " · check · submit · hint · solution · ask · task · `lab` lists the rest · `exit` for the lab prompt ──"))
+	fmt.Println(dim("── root shell on " + n.Name + " · check · why · submit · hint · solution · ask · task · `lab` lists the rest · `exit` for the lab prompt ──"))
 	fd := int(os.Stdin.Fd())
 	saved, _ := term.GetState(fd)
-	signal.Ignore(syscall.SIGINT)
-	defer signal.Reset(syscall.SIGINT)
+	defer holdInterrupt()()
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
@@ -251,8 +253,13 @@ func labShell(n Node, t *Task, s *Session) (string, error) {
 	f.handle = func(args []string) bool {
 		name := strings.ToLower(args[0])
 		rest := strings.Join(args[1:], " ")
+		if !s.refresh() { // the lab prompt's loop says so and moves on
+			ended = "task"
+			cmd.Process.Signal(syscall.SIGTERM)
+			return true
+		}
 		switch name {
-		case "submit", "done", "grade", "restart", "skip", "quit", "q", "console", "c", "reboot", "ssh", "s", "next", "n":
+		case "submit", "done", "grade", "restart", "again", "skip", "quit", "q", "console", "c", "reboot", "ssh", "s", "next", "n":
 			if (name == "next" || name == "n") && !s.Recorded {
 				break
 			}

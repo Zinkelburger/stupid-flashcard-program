@@ -6,95 +6,594 @@
   minutes: 7
   watch: [network1]
   uses: [eth2]
+  vars:
+    con: [backend, storage, cluster, replication, private, sanlink]
+    host: {int: [12, 30]}
+    net:
+      rows:
+        - {pfx: 16, mask: 255.255.0.0}
+        - {pfx: 24, mask: 255.255.255.0}
+        - {pfx: 25, mask: 255.255.255.128}
+        - {pfx: 26, mask: 255.255.255.192}
+        - {pfx: 27, mask: 255.255.255.224}
+    form: [prefix, netmask]
+    v6: [static, static, disabled]
+    h6: {int: [20, 99]}
   text: |
     On node1 the interface eth2 is not configured. Create a NetworkManager
     connection for it:
 
-      - connection name: backend
-      - IPv4 address 10.10.10.10/24, static
-      - IPv6 address fd00:10::10/64, static
+      - connection name: @con@
+      - IPv4 address {{if eq .form "prefix"}}10.10.10.@host@/@pfx@, static{{else}}10.10.10.@host@, netmask @mask@, static{{end}}
+      - {{if eq .v6 "static"}}IPv6 address fd00:10::@h6@/64, static{{else}}IPv6 is disabled: eth2 has no IPv6 address at all{{end}}
       - no gateway on this network
       - it comes up automatically at boot
 
-    node2 is on the same network as 10.10.10.11 and fd00:10::11, so you can
+    node2 is on the same network as 10.10.10.11{{if eq .v6 "static"}} and fd00:10::11{{end}}, so you can
     test with ping. Do not change eth0 or eth1.
   checks:
-    - name: eth2 is up with the connection named backend
+    - name: eth2 is up with the connection named @con@
       run: |
         c=$(nmcli -g GENERAL.CONNECTION device show eth2)
-        [ "$c" = backend ] || fail "eth2 is using connection '${c:-none}'"
-    - name: eth2 has 10.10.10.10/24, configured as static
+        [ "$c" = @con@ ] || fail "eth2 is using connection '${c:-none}'"
+      why: |
+        NetworkManager keeps settings in connections (profiles); a device uses one of
+        them at a time. `nmcli con show` lists the profiles with the device each is
+        active on, `nmcli device` the devices. An address given with `ip addr add` belongs
+        to no profile and is gone after a reboot.
+    - name: eth2 has 10.10.10.@host@/@pfx@, configured as static
       run: |
-        ip -4 -o addr show dev eth2 | grep -q 'inet 10.10.10.10/24' || fail "ip addr: $(ip -4 -o addr show dev eth2 | awk '{print $4}')"
-        [ "$(nmcli -g ipv4.method con show backend)" = manual ] || fail "ipv4.method is $(nmcli -g ipv4.method con show backend)"
-    - name: eth2 has fd00:10::10/64, configured as static
+        ip -4 -o addr show dev eth2 | grep -qF 'inet 10.10.10.@host@/@pfx@ ' || fail "IPv4 on eth2: $(ip -4 -o addr show dev eth2 | awk '{print $4}' | grep . || echo none)"
+        m=$(nmcli -g ipv4.method con show @con@ 2>&1)
+        [ "$m" = manual ] || fail "ipv4.method is $m"
+      why: |
+        Compare `ip addr show eth2` with the task, including the part after the slash: it
+        says which addresses are on the same network, and without it nmcli assumes /32.
+        A netmask is the same thing written out (255.255.255.0 is /24; `ipcalc` converts).
+        A profile also has a method: "auto" keeps asking for DHCP even if an address is set.
+    - name: eth2 has fd00:10::@h6@/64, configured as static
+      when: v6=static
       run: |
-        ip -6 -o addr show dev eth2 | grep -q 'inet6 fd00:10::10/64' || fail "ip -6 addr: $(ip -6 -o addr show dev eth2 | awk '{print $4}' | tr '\n' ' ')"
-        [ "$(nmcli -g ipv6.method con show backend)" = manual ] || fail "ipv6.method is $(nmcli -g ipv6.method con show backend)"
+        ip -6 -o addr show dev eth2 | grep -qF 'inet6 fd00:10::@h6@/64 ' || fail "IPv6 on eth2: $(ip -6 -o addr show dev eth2 | awk '{print $4}' | tr '\n' ' ')"
+        m=$(nmcli -g ipv6.method con show @con@ 2>&1)
+        [ "$m" = manual ] || fail "ipv6.method is $m"
+      why: |
+        IPv6 has its own set of properties, next to the IPv4 ones: an address and a
+        method. `nmcli con show @con@ | grep ipv6` shows what is stored,
+        `ip -6 addr show eth2` what is in use. The fe80:: address is always there and is
+        not the one asked for.
+    - name: eth2 has no IPv6 address
+      when: v6=disabled
+      run: |
+        a=$(ip -6 -o addr show dev eth2 | awk '{print $4}' | tr '\n' ' ')
+        [ -z "$a" ] || fail "IPv6 on eth2: $a"
+      why: |
+        Leaving IPv6 unconfigured is not the same as switching it off: an active interface
+        still gets a link-local fe80:: address. `ip -6 addr show eth2` shows it. The method
+        property for IPv6 has a value for this; nm-settings-nmcli(5) lists them all.
     - name: the connection starts at boot
       run: |
-        [ "$(nmcli -g connection.autoconnect con show backend)" = yes ] || fail "connection.autoconnect is not yes"
-    - name: node2 answers on both addresses
+        a=$(nmcli -g connection.autoconnect con show @con@ 2>&1)
+        [ "$a" = yes ] || fail "connection.autoconnect: $a"
+      why: |
+        A profile that you activate by hand does not come back by itself. The property
+        connection.autoconnect decides that; `nmcli -f NAME,AUTOCONNECT con show` lists it.
+    - name: node2 answers{{if eq .v6 "static"}} on both addresses{{else}} on 10.10.10.11{{end}}
       run: |
-        ping -c 2 -W 2 10.10.10.11 >/dev/null || fail "no reply from 10.10.10.11"
-        ping -6 -c 2 -W 2 fd00:10::11 >/dev/null || fail "no reply from fd00:10::11"
-    - name: eth0 and eth1 still work
+        ping -c 2 -W 3 10.10.10.11 >/dev/null || fail "no reply from 10.10.10.11"
+        {{if eq .v6 "static"}}ping -6 -c 2 -W 3 fd00:10::11 >/dev/null || fail "no reply from fd00:10::11"{{end}}
+      why: |
+        If the addresses look right and ping fails, look at the route: `ip route get
+        10.10.10.11` must say "dev eth2". If it says eth0, the prefix length does not cover
+        node2's address or the connection is not active.
+    - name: no gateway on eth2; eth0 and eth1 still work
       run: |
-        ip -4 -o addr show dev eth1 | grep -q '172.25.250.10/24' || fail "eth1 lost 172.25.250.10/24"
-        ip route | grep -q '^default .* dev eth0' || fail "the default route is no longer on eth0"
+        g=$(nmcli -g ipv4.gateway,ipv6.gateway con show @con@ 2>/dev/null | tr -d '\n')
+        [ -z "$g" ] || fail "@con@ has the gateway $g"
+        ip -4 -o addr show dev eth1 | grep -qF '172.25.250.10/24' || fail "eth1 lost 172.25.250.10/24"
+        ip route | grep -q '^default .* dev eth0' || fail "there is no default route on eth0"
+      why: |
+        A gateway creates a default route. This network leads nowhere else, so a gateway
+        here could draw the machine's outside traffic into a dead end. `ip route` should
+        show exactly one line starting with "default", on eth0.
   hints:
-    - "nmcli con add type ethernet ifname eth2 con-name backend ... `man nmcli-examples` has complete command lines to copy from."
-    - "ipv4.method manual with ipv4.addresses; the same pair for ipv6. Setting an address without method manual leaves DHCP on."
-    - "After `nmcli con mod`, the change only applies when you run `nmcli con up backend`."
+    - "nmcli con add type ethernet ifname eth2 con-name @con@ ... `man nmcli-examples` has complete command lines to copy from."
+    - "ipv4.method manual with ipv4.addresses ADDRESS/PREFIX. Setting an address without method manual leaves DHCP on.{{if eq .v6 \"static\"}} The same pair exists for ipv6.{{else}} ipv6.method has a value that switches IPv6 off.{{end}}"
+    - "After `nmcli con mod`, the change only applies when you run `nmcli con up @con@`."
   solve:
     node1: |
-      nmcli con add type ethernet ifname eth2 con-name backend \
-        ipv4.method manual ipv4.addresses 10.10.10.10/24 \
-        ipv6.method manual ipv6.addresses fd00:10::10/64 \
+      nmcli con add type ethernet ifname eth2 con-name @con@ \
+        ipv4.method manual ipv4.addresses 10.10.10.@host@/@pfx@ \
+        ipv6.method {{if eq .v6 "static"}}manual ipv6.addresses fd00:10::@h6@/64{{else}}disabled{{end}} \
         connection.autoconnect yes
-      nmcli con up backend
+      nmcli con up @con@
   explain: |
-    Check with `nmcli con show backend | grep -E 'ipv[46]\.(method|addresses|gateway|dns)'`
+    Check with `nmcli con show @con@ | grep -E 'ipv[46]\.(method|addresses|gateway|dns)'`
     and `ip addr show eth2`. With a gateway and DNS the extra properties are
     ipv4.gateway and ipv4.dns. Tab completion works on nmcli property names,
     and nmtui does the same job with menus if you prefer. The profile is saved
     in /etc/NetworkManager/system-connections/, which is what makes it
     survive the reboot.
+  also:
+    - name: a keyfile written by hand
+      do:
+        node1: |
+          f=/etc/NetworkManager/system-connections/eth2-static.nmconnection
+          cat > $f <<'EOF'
+          [connection]
+          id=@con@
+          type=ethernet
+          interface-name=eth2
+
+          [ipv4]
+          method=manual
+          address1=10.10.10.@host@/@pfx@
+
+          [ipv6]
+          {{if eq .v6 "static"}}method=manual
+          address1=fd00:10::@h6@/64{{else}}method=disabled{{end}}
+          EOF
+          chmod 600 $f
+          nmcli con reload
+          nmcli con up @con@
+  mistakes:
+    - name: addresses set with ip addr only
+      do:
+        node1: |
+          ip link set eth2 up
+          ip addr add 10.10.10.@host@/@pfx@ dev eth2
+          ip addr add fd00:10::@h6@/64 dev eth2
+      fails: [eth2 is up with the connection, "eth2 has 10.10.10."]
+    - name: an address without method manual, IPv6 forgotten, not started at boot
+      do:
+        node1: |
+          nmcli con add type ethernet ifname eth2 con-name @con@ ipv4.addresses 10.10.10.@host@/@pfx@ connection.autoconnect no
+          nmcli --wait 5 con up @con@
+      fails: [configured as static, the connection starts at boot]
+    - name: IPv6 left at its default instead of disabled
+      when: v6=disabled
+      do:
+        node1: |
+          nmcli con add type ethernet ifname eth2 con-name @con@ ipv4.method manual ipv4.addresses 10.10.10.@host@/@pfx@
+          nmcli con up @con@
+      fails: [eth2 has no IPv6 address]
+
+- id: net-gateway-dns
+  domain: network
+  title: Static address with gateway, DNS servers and search domain
+  minutes: 7
+  watch: [network1]
+  uses: [eth2]
+  vars:
+    con: [uplink, office, corpnet, wan2, branch, transit]
+    start: [new, dhcp]
+    family:
+      rows:
+        - {fam: ipv4, N: 4, IP: IPv4, other: ipv6, Other: IPv6, peer: 10.10.10.11, far: 192.0.2.1}
+        - {fam: ipv6, N: 6, IP: IPv6, other: ipv4, Other: IPv4, peer: "fd00:10::11", far: "2001:db8::1"}
+    host: {int: [12, 29]}
+    net:
+      rows:
+        - {p4: 24, g4: 254, g6: fe}
+        - {p4: 24, g4: 1, g6: 1}
+        - {p4: 25, g4: 126, g6: ff}
+        - {p4: 26, g4: 62, g6: a1}
+        - {p4: 27, g4: 30, g6: "ffff"}
+    d1: {int: [130, 179]}
+    d2: {int: [180, 229]}
+    lan: {text: "{{if eq .fam \"ipv4\"}}10.10.10.{{else}}fd00:10::{{end}}"}
+    pfx: {text: "{{if eq .fam \"ipv4\"}}@p4@{{else}}64{{end}}"}
+    addr: {text: "@lan@@host@/@pfx@"}
+    gw: {text: "@lan@{{if eq .fam \"ipv4\"}}@g4@{{else}}@g6@{{end}}"}
+    dns1: {text: "@lan@@d1@"}
+    dns2: {text: "@lan@@d2@"}
+    search: [corp.example.com, branch.example.net, office.example.org, dev.example.com, infra.example.net]
+    metric: {int: [400, 900, 50]}
+  text: |
+    {{if eq .start "new"}}On node1, create the NetworkManager connection "@con@" for the interface
+    eth2:{{else}}On node1, the NetworkManager connection "@con@" (interface eth2) uses DHCP
+    and has to be started by hand. Change it:{{end}}
+
+      - static @IP@ address @addr@
+      - gateway @gw@, with route metric @metric@: the default route through
+        eth0 has to stay the preferred one
+      - DNS servers @dns1@ and @dns2@
+      - DNS search domain @search@
+      {{if eq .fam "ipv6"}}- IPv4 is disabled: eth2 has no IPv4 address
+      {{end}}- it comes up automatically at boot
+
+    The connection has no other @IP@ address, DNS server or search domain.
+    The gateway and the DNS servers do not exist in this lab, so they will not
+    answer. node2 (@peer@) does. Do not change eth0 or eth1.
+  setup:
+    node1: |
+      {{if eq .start "dhcp"}}nmcli con add type ethernet ifname eth2 con-name @con@ ipv4.method auto connection.autoconnect no >/dev/null{{end}}
+  checks:
+    - name: eth2 is up with the connection @con@, which starts at boot
+      run: |
+        c=$(nmcli -e no -g GENERAL.CONNECTION device show eth2)
+        [ "$c" = @con@ ] || fail "eth2 is using connection '${c:-none}'"
+        a=$(nmcli -e no -g connection.autoconnect con show @con@ 2>&1)
+        [ "$a" = yes ] || fail "connection.autoconnect: $a"
+      why: |
+        Two things: the profile has to be active on eth2 now, and it has to activate by
+        itself at boot. `nmcli -f NAME,DEVICE,AUTOCONNECT con show` shows both.
+    - name: eth2 has @addr@, configured as static
+      run: |
+        ip -@N@ -o addr show dev eth2 | grep -qF '{{if eq .fam "ipv4"}}inet{{else}}inet6{{end}} @addr@ ' || fail "@IP@ on eth2: $(ip -@N@ -o addr show dev eth2 | awk '{print $4}' | grep . || echo none)"
+        m=$(nmcli -e no -g @fam@.method con show @con@ 2>&1)
+        [ "$m" = manual ] || fail "@fam@.method is $m"
+        a=$(nmcli -e no -g @fam@.addresses con show @con@)
+        [ "$a" = @addr@ ] || fail "@con@ has the addresses $a"
+      why: |
+        `ip addr show eth2` shows what is in use, `nmcli con show @con@` what is stored.
+        If they differ, the profile was changed but not activated again. With the method
+        still on "auto", the machine also keeps waiting for a DHCP server.
+    - name: eth2 has no IPv4 address
+      when: fam=ipv6
+      run: |
+        a=$(ip -4 -o addr show dev eth2 | awk '{print $4}' | tr '\n' ' ')
+        [ -z "$a" ] || fail "IPv4 on eth2: $a"
+        m=$(nmcli -g ipv4.method con show @con@ 2>&1)
+        [ "$m" = disabled ] || fail "ipv4.method is $m"
+      why: |
+        The two families have separate settings in a connection. A new connection asks a
+        DHCP server for an IPv4 address unless you say otherwise. "Disabled" is one of the
+        values of the method; nm-settings-nmcli(5) lists them.
+    - name: the gateway is @gw@ with metric @metric@
+      run: |
+        r=$(ip -@N@ route show default dev eth2)
+        echo "$r" | grep -Eq 'via @gw@ .*metric @metric@( |$)' || fail "default route on eth2: ${r:-none}"
+      why: |
+        `ip -@N@ route` lists the default routes; when there are two, the one with the lowest
+        metric is used. The gateway and the metric are separate properties of the
+        connection. Without a metric of your own NetworkManager picks one near 100,
+        and which interface wins can change from boot to boot. See @fam@.route-metric in
+        nm-settings-nmcli(5).
+    - name: other networks are still reached through eth0
+      run: |
+        r=$(ip -@N@ route get @far@ 2>&1 | head -1)
+        echo "$r" | grep -q ' dev eth0 ' || fail "route to other networks: $r"
+      why: |
+        `ip route get ADDRESS` tells which way a packet would go. If that is eth2, the new
+        gateway has taken over the machine's default route: compare the metrics in
+        `ip -@N@ route`.
+    - name: the DNS servers are @dns1@ and @dns2@
+      run: |
+        n=$(nmcli -e no -g ipv4.dns,ipv6.dns con show @con@ 2>/dev/null | tr ', ' '\n\n' | grep -c .)
+        [ "$n" -le 2 ] || fail "@con@ has $n DNS servers: $(nmcli -e no -g ipv4.dns,ipv6.dns con show @con@ | tr '\n' ' ')"
+        d=$(nmcli -e no -g @fam@.dns con show @con@ 2>&1 | tr -d ' ')
+        for s in @dns1@ @dns2@; do
+          echo "$d" | tr ',' '\n' | grep -qxF $s || fail "DNS servers of @con@: ${d:-none}"
+          [ "$(nmcli -e no -g GENERAL.CONNECTION device show eth2)" != @con@ ] || nmcli -e no -g IP@N@.DNS device show eth2 | grep -qwF $s || fail "$s is in the profile but not in use on eth2"
+        done
+      why: |
+        DNS servers belong to the connection. NetworkManager writes /etc/resolv.conf from
+        the active connections, so anything you type into that file is overwritten. A
+        property that holds a list takes both values, separated by a space or a comma;
+        setting it a second time without + replaces the first value.
+    - name: "@search@ is a search domain"
+      run: |
+        d=$(nmcli -e no -g ipv4.dns-search,ipv6.dns-search con show @con@ 2>&1)
+        echo "$d" | tr ', ' '\n\n' | grep -qxF @search@ || fail "search domains of @con@: $(echo ${d:-none})"
+        [ "$(echo "$d" | tr ', ' '\n\n' | grep . | sort -u | wc -l)" = 1 ] || fail "@con@ has more than one search domain: $(echo $d)"
+        grep '^search' /etc/resolv.conf | grep -qwF @search@ || fail "/etc/resolv.conf: $(grep '^search' /etc/resolv.conf || echo 'no search line')"
+      why: |
+        The search domain is what gets appended to a short name like "www". It is a DNS
+        property of the connection too, next to the servers; the result is the "search"
+        line in /etc/resolv.conf.
+  hints:
+    - "Everything is a property of the connection: `nmcli con show NAME` lists them, `man nmcli-examples` has whole commands, nm-settings-nmcli(5) explains each."
+    - "@fam@.method, @fam@.addresses, @fam@.gateway, @fam@.route-metric, @fam@.dns, @fam@.dns-search, connection.autoconnect."
+    - "Activate the profile again after changing it: nmcli con up @con@. Then look at ip addr, ip route and /etc/resolv.conf."
+  solve:
+    node1: |
+      nmcli con {{if eq .start "new"}}add type ethernet ifname eth2 con-name{{else}}mod{{end}} @con@ \
+        {{if eq .fam "ipv6"}}ipv4.method disabled {{end}}@fam@.method manual @fam@.addresses @addr@ \
+        @fam@.gateway @gw@ @fam@.route-metric @metric@ \
+        @fam@.dns "@dns1@ @dns2@" @fam@.dns-search @search@ \
+        connection.autoconnect yes
+      nmcli con up @con@
+  explain: |
+    The usual exam question has one interface and no metric; the rest is the
+    same. Four things to look at afterwards:
+      ip addr show eth2       address and prefix
+      ip {{if eq .fam "ipv6"}}-6 {{end}}route             {{if eq .fam "ipv4"}}   {{end}}gateway, metric
+      cat /etc/resolv.conf    DNS servers and search domain, as written by
+                              NetworkManager
+      nmcli -f NAME,DEVICE,AUTOCONNECT con show
+    With two default routes the lowest metric wins. A second network card
+    without a metric is a classic cause of "it worked until the reboot".
+    @fam@.never-default yes goes further: no default route from this
+    connection at all.
+    Everything here exists once for each family: ipv4.addresses and
+    ipv6.addresses, ipv4.gateway and ipv6.gateway, ipv4.dns and ipv6.dns.
+  also:
+    - name: step by step on a new connection, each list value added on its own
+      do:
+        node1: |
+          nmcli con del @con@ 2>/dev/null || true
+          nmcli con add type ethernet ifname eth2 con-name @con@{{if eq .fam "ipv6"}} ipv4.method disabled{{end}} ip@N@ @addr@ gw@N@ @gw@
+          nmcli con mod @con@ +@fam@.dns @dns2@
+          nmcli con mod @con@ +@fam@.dns @dns1@
+          nmcli con mod @con@ +@fam@.dns-search @search@
+          nmcli con mod @con@ @fam@.route-metric @metric@
+          nmcli device reapply eth2 || nmcli con up @con@
+  mistakes:
+    - name: DNS written into /etc/resolv.conf, no metric
+      do:
+        node1: |
+          nmcli con del @con@ 2>/dev/null
+          nmcli con add type ethernet ifname eth2 con-name @con@{{if eq .fam "ipv6"}} ipv4.method disabled{{end}} ip@N@ @addr@ gw@N@ @gw@
+          printf 'search @search@\nnameserver @dns1@\nnameserver @dns2@\n' > /etc/resolv.conf
+      fails: [the gateway is, the DNS servers are, is a search domain]
+    - name: second DNS server replaces the first, started by hand only
+      do:
+        node1: |
+          nmcli con del @con@ 2>/dev/null
+          nmcli con add type ethernet ifname eth2 con-name @con@ autoconnect no{{if eq .fam "ipv6"}} ipv4.method disabled{{end}} ip@N@ @addr@ gw@N@ @gw@ @fam@.route-metric @metric@ @fam@.dns-search @search@
+          nmcli con mod @con@ @fam@.dns @dns1@
+          nmcli con mod @con@ @fam@.dns @dns2@
+          nmcli con up @con@
+      fails: [which starts at boot, the DNS servers are]
+    - name: added to what was there, one address, server and domain too many
+      do:
+        node1: |
+          nmcli con del @con@ 2>/dev/null
+          nmcli con add type ethernet ifname eth2 con-name @con@{{if eq .fam "ipv6"}} ipv4.method disabled{{end}} ip@N@ @addr@ gw@N@ @gw@ @fam@.route-metric @metric@ \
+            @fam@.dns "@dns1@ @dns2@ @lan@230" @fam@.dns-search "@search@ old.example.com"
+          nmcli con mod @con@ +@fam@.addresses @lan@231/24
+          nmcli con up @con@
+      fails: [configured as static, the DNS servers are, is a search domain]
+    - name: IPv4 left at its default
+      when: fam=ipv6
+      do:
+        node1: |
+          nmcli con del @con@ 2>/dev/null
+          nmcli con add type ethernet ifname eth2 con-name @con@ ip6 @addr@ gw6 @gw@ ipv6.route-metric @metric@ \
+            ipv6.dns "@dns1@ @dns2@" ipv6.dns-search @search@
+          nmcli con up @con@
+      fails: [eth2 has no IPv4 address]
+
+- id: net-repair
+  domain: network
+  title: Repair a network connection
+  minutes: 7
+  watch: [network1]
+  uses: [eth2]
+  vars:
+    con: [backend, storage, cluster, replication, private, sanlink]
+    host: {int: [20, 30]}
+    third: {int: [11, 99]}
+    case:
+      rows:
+        - {fam: ipv4, fault: prefix}
+        - {fam: ipv4, fault: address}
+        - {fam: ipv4, fault: autoconnect}
+        - {fam: ipv4, fault: method}
+        - {fam: ipv4, fault: disabled}
+        - {fam: ipv4, fault: ifname}
+        - {fam: ipv6, fault: prefix}
+        - {fam: ipv6, fault: address}
+        - {fam: ipv6, fault: method}
+        - {fam: ipv6, fault: disabled}
+    N: {text: "{{if eq .fam \"ipv4\"}}4{{else}}6{{end}}"}
+    inet: {text: "{{if eq .fam \"ipv4\"}}inet{{else}}inet6{{end}}"}
+    IP: {text: "{{if eq .fam \"ipv4\"}}IPv4{{else}}IPv6{{end}}"}
+    peer: {text: "{{if eq .fam \"ipv4\"}}10.10.10.11{{else}}fd00:10::11{{end}}"}
+    addr: {text: "{{if eq .fam \"ipv4\"}}10.10.10.@host@/24{{else}}fd00:10::@host@/64{{end}}"}
+    wrong:
+      text: "{{if eq .fault \"prefix\"}}{{if eq .fam \"ipv4\"}}10.10.10.@host@/30{{else}}fd00:10::@host@/128{{end}}{{else}}{{if eq .fam \"ipv4\"}}10.10.@third@.@host@/24{{else}}fd00:@third@::@host@/64{{end}}{{end}}"
+  text: |
+    node1 cannot reach node2 at @peer@.
+
+    node1 is connected to that network with the interface eth2, where it has
+    the static address @addr@.{{if eq .fam "ipv6"}} IPv4 works there (node1 is
+    10.10.10.@host@/24, node2 10.10.10.11) and has to keep working.{{end}}
+
+    Find out what is wrong on node1 and repair it. It must still work after a
+    reboot. node2 is in order. Do not change eth0 or eth1.
+  setup:
+    node1: |
+      nmcli con add type ethernet con-name @con@ ifname {{if eq .fault "ifname"}}eth3{{else}}eth2{{end}} \
+        {{if eq .fam "ipv6"}}ipv4.method manual ipv4.addresses 10.10.10.@host@/24{{else}}ipv6.method link-local{{end}} \
+        {{if eq .fault "prefix" "address"}}@fam@.method manual @fam@.addresses @wrong@ \
+        {{else if eq .fault "method"}}@fam@.method {{if eq .fam "ipv4"}}auto{{else}}link-local{{end}} \
+        {{else if eq .fault "disabled"}}@fam@.method disabled \
+        {{else}}@fam@.method manual @fam@.addresses @addr@ \
+        {{end}}connection.autoconnect {{if eq .fault "autoconnect"}}no{{else}}yes{{end}} >/dev/null
+      sleep 2
+  checks:
+    - name: node2 answers at @peer@
+      run: |
+        ping -c 2 -W 3 @peer@ >/dev/null || fail "no reply; ip route get @peer@: $(ip route get @peer@ 2>&1 | head -1)"
+      why: |
+        Work upwards. Is a connection active on eth2 (`nmcli device`, `nmcli con show`)?
+        Does eth2 have the address and prefix it should have (`ip addr show eth2`)? Does
+        the kernel send packets for @peer@ out of eth2 (`ip route get @peer@`)?
+        The first answer that surprises you is the fault.
+    - name: eth2 has @addr@
+      run: |
+        ip -@N@ -o addr show dev eth2 | grep -qF '@inet@ @addr@ ' || fail "@IP@ on eth2: $(ip -@N@ -o addr show dev eth2 | awk '{print $4}' | grep . || echo none)"
+      why: |
+        Compare `ip addr show eth2` with the task: every part of the
+        number and the prefix length after the slash. A prefix that is too long puts node2 outside
+        the local network, although the address itself is right.{{if eq .fam "ipv6"}} An address that
+        starts with fe80:: is link-local: every interface with IPv6 has one, and it is not
+        the one you are looking for.{{end}}
+    - name: the address comes from a static connection that starts at boot
+      run: |
+        c=$(nmcli -e no -g GENERAL.CON-UUID device show eth2)
+        [ -n "$c" ] || fail "no connection is active on eth2"
+        m=$(nmcli -e no -g @fam@.method con show "$c")
+        [ "$m" = manual ] || fail "@fam@.method is $m"
+        nmcli -e no -g @fam@.addresses con show "$c" | grep -qF '@addr@' || fail "the active connection has @fam@.addresses '$(nmcli -e no -g @fam@.addresses con show "$c")'"
+        a=$(nmcli -e no -g connection.autoconnect con show "$c")
+        [ "$a" = yes ] || fail "connection.autoconnect is $a"
+      why: |
+        A repair with `ip addr` works until the reboot. The lasting place is the
+        NetworkManager profile: go through `nmcli con show NAME` and look at the interface
+        it is for, the method, the addresses and whether it connects by itself.
+    - name: IPv4 to node2 still works
+      when: fam=ipv6
+      run: |
+        ip -4 -o addr show dev eth2 | grep -qF 'inet 10.10.10.@host@/24 ' || fail "IPv4 on eth2: $(ip -4 -o addr show dev eth2 | awk '{print $4}' | grep . || echo none)"
+        ping -c 2 -W 3 10.10.10.11 >/dev/null || fail "no reply from 10.10.10.11"
+      why: |
+        One connection holds the settings of both families, and IPv4 was right at the
+        start. If you made a new connection, it needs the IPv4 address as well. Compare
+        the ipv4 lines of `nmcli con show NAME` with the task.
+    - name: eth0 and eth1 still work
+      run: |
+        ip -4 -o addr show dev eth1 | grep -qF '172.25.250.10/24' || fail "eth1 lost 172.25.250.10/24"
+        ip -4 route get 192.0.2.1 2>/dev/null | grep -q ' dev eth0 ' || fail "the default route is no longer on eth0"
+      why: |
+        Only eth2 needed work. `nmcli con show` tells which profile belongs to which
+        interface: "mgmt" is eth0 and "lab" is eth1.
+  hints:
+    - "Start with: nmcli device; nmcli con show; ip addr show eth2; ip route get @peer@."
+    - "There is a connection called \"@con@\" for this network. Compare `nmcli con show @con@` with what the task says: connection.interface-name, connection.autoconnect, @fam@.method, @fam@.addresses."
+    - "{{if eq .fault \"prefix\"}}The prefix length of @wrong@ leaves node2 outside the network.{{else if eq .fault \"address\"}}The network part of the address is wrong.{{else if eq .fault \"autoconnect\"}}The connection is fine but is not activated at boot.{{else if eq .fault \"ifname\"}}The connection is bound to an interface that does not exist.{{else}}@fam@.method is not manual and the address is missing.{{end}} Change it with nmcli con mod, then nmcli con up @con@."
+  solve:
+    node1: |
+      {{if eq .fault "prefix" "address"}}nmcli con mod @con@ @fam@.addresses @addr@
+      {{else if eq .fault "autoconnect"}}nmcli con mod @con@ connection.autoconnect yes
+      {{else if eq .fault "ifname"}}nmcli con mod @con@ connection.interface-name eth2
+      {{else}}nmcli con mod @con@ @fam@.method manual @fam@.addresses @addr@
+      {{end}}nmcli con up @con@
+  explain: |
+    The fault this time: {{if eq .fault "prefix"}}the stored address was @wrong@. That prefix makes a
+    network too small to include @peer@, so the packets left through eth0.{{else if eq .fault "address"}}the connection had the address @wrong@, on another network.{{else if eq .fault "autoconnect"}}connection.autoconnect was "no", so nobody activated the connection
+    at boot.{{else if eq .fault "ifname"}}the connection was bound to eth3, which does not exist, so it could
+    never become active on eth2.{{else if eq .fault "method"}}@fam@.method was {{if eq .fam "ipv4"}}"auto" and there is no DHCP server on this network.{{else}}"link-local", so eth2 only had its fe80:: address.{{end}}{{else}}@fam@.method was "disabled", so the interface was up without an @IP@ address.{{end}}
+    The same four looks find all of these:
+      nmcli device                      is a connection active on eth2?
+      ip addr show eth2                 address and prefix
+      ip route get @peer@          which interface is used
+      nmcli con show @con@ | less       what is stored
+    Repair the profile, activate it, test with ping, and check
+    connection.autoconnect before you move on.
+  also:
+    - name: the broken connection deleted and a new one made
+      do:
+        node1: |
+          nmcli con del @con@
+          nmcli con add type ethernet ifname eth2 con-name eth2{{if eq .fam "ipv6"}} ip4 10.10.10.@host@/24{{end}} ip@N@ @addr@
+          nmcli con up eth2
+  mistakes:
+    - name: repaired with ip addr only
+      when: fault=prefix|address|method|disabled
+      do:
+        node1: |
+          {{if eq .fam "ipv6"}}sysctl -qw net.ipv6.conf.eth2.disable_ipv6=0
+          {{end}}ip -@N@ addr flush dev eth2 scope global
+          ip addr add @addr@ dev eth2
+      fails: [node2 answers, a static connection that starts at boot]
+    - name: the connection activated but not set to start at boot
+      when: fault=autoconnect
+      do:
+        node1: |
+          nmcli con up @con@
+      fails: [node2 answers, a static connection that starts at boot]
+    - name: a new connection with the IPv6 address only
+      when: fam=ipv6
+      do:
+        node1: |
+          nmcli con del @con@
+          nmcli con add type ethernet ifname eth2 con-name eth2 ip6 @addr@
+          nmcli con up eth2
+      fails: [IPv4 to node2 still works]
 
 - id: net-addr
   domain: network
-  title: Add a second address to an existing connection
+  title: Change the addresses of an existing connection
   minutes: 4
   watch: [network1]
   uses: [lab-conn]
+  vars:
+    what: [add, replace]
+    kind: [same, other]
+    h: {int: [100, 199]}
+    n: {int: [20, 99]}
+    new: {text: "{{if eq .kind \"same\"}}172.25.250.@h@/24{{else}}192.168.@n@.@h@/24{{end}}"}
+    o: {int: [201, 239]}
+    old: {text: "172.25.250.@o@/24"}
   text: |
     On node1, the connection "lab" (interface eth1) has the address
-    172.25.250.10/24.
+    172.25.250.10/24{{if eq .what "replace"}} and a second one, @old@{{end}}.
 
-    Add 172.25.250.110/24 as a second address on the same connection, keeping
-    the first. Both must be there after a reboot.
+    {{if eq .what "add"}}Add @new@ as a second address on the same connection, keeping
+    the first. Both must be there after a reboot.{{else}}Replace the second address with @new@ and keep the first. This
+    must be the state after a reboot, too.{{end}}
+  setup:
+    node1: |
+      {{if eq .what "replace"}}nmcli con mod lab +ipv4.addresses @old@
+      nmcli con up lab >/dev/null{{end}}
   checks:
     - name: eth1 still has 172.25.250.10/24
       run: |
-        ip -4 -o addr show dev eth1 | grep -q 'inet 172.25.250.10/24' || fail "addresses on eth1: $(ip -4 -o addr show dev eth1 | awk '{print $4}' | tr '\n' ' ')"
-    - name: eth1 also has 172.25.250.110/24
+        ip -4 -o addr show dev eth1 | grep -qF 'inet 172.25.250.10/24 ' || fail "addresses on eth1: $(ip -4 -o addr show dev eth1 | awk '{print $4}' | tr '\n' ' ')"
+      why: |
+        ipv4.addresses is a list. Assigning to it replaces the whole list, so the address
+        that was there is gone. nmcli can also add one value to a list or take one away:
+        look for "+property" in nmcli(1), under `connection modify`.
+    - name: "eth1 also has @new@{{if eq .what \"replace\"}} and no longer @old@{{end}}"
       run: |
-        ip -4 -o addr show dev eth1 | grep -q 'inet 172.25.250.110/24' || fail "addresses on eth1: $(ip -4 -o addr show dev eth1 | awk '{print $4}' | tr '\n' ' ')"
-    - name: both addresses are saved in the connection "lab"
+        now=$(ip -4 -o addr show dev eth1 | awk '{print $4}' | tr '\n' ' ')
+        if ! echo " $now" | grep -qF ' @new@ '; then
+          nmcli -g ipv4.addresses con show lab | grep -qF '@new@' && fail "the connection has @new@, but eth1 does not use it yet: $now"
+          fail "addresses on eth1: $now"
+        fi
+        {{if eq .what "replace"}}if echo " $now" | grep -qF ' @old@ '; then
+          nmcli -g ipv4.addresses con show lab | grep -qF '@old@' || fail "the connection no longer has @old@, but eth1 still uses it: $now"
+          fail "addresses on eth1: $now"
+        fi{{end}}
+      why: |
+        Compare `ip addr show eth1` (in use) with `nmcli -g ipv4.addresses con show lab`
+        (stored). If the stored list is right and the one in use is not, the profile is
+        fine and only has to be applied: a changed profile does nothing until the
+        connection is activated again. In use but not stored: it was set with `ip addr`
+        and is lost at the next boot.
+    - name: "{{if eq .what \"add\"}}both addresses are{{else}}exactly these two are{{end}} saved in the connection \"lab\""
       run: |
         a=$(nmcli -g ipv4.addresses con show lab)
-        echo "$a" | grep -q '172.25.250.10/24' && echo "$a" | grep -q '172.25.250.110/24' || fail "ipv4.addresses: $a"
+        l=$(echo "$a" | tr -d ' ' | tr ',' '\n')
+        echo "$l" | grep -qxF 172.25.250.10/24 && echo "$l" | grep -qxF @new@ || fail "ipv4.addresses: $a"
+        {{if eq .what "replace"}}! echo "$l" | grep -qxF @old@ || fail "@old@ is still there: $a"{{end}}
+      why: |
+        What NetworkManager applies at boot is in the profile:
+        `nmcli -g ipv4.addresses con show lab` must list {{if eq .what "add"}}both addresses{{else}}the first address and the
+        new one, and no longer the one that was replaced{{end}}. Lists are changed with a prefix in
+        front of the property name; see nmcli(1), `connection modify`.
   hints:
-    - "nmcli con mod NAME +property value appends to a list property instead of replacing it."
+    - "nmcli con mod NAME +property value appends to a list property instead of replacing it.{{if eq .what \"replace\"}} -property value removes one.{{end}}"
     - "`ip addr add` would work until the next reboot only. The change has to be in the NetworkManager profile, and the profile re-activated."
   solve:
     node1: |
-      nmcli con mod lab +ipv4.addresses 172.25.250.110/24
+      nmcli con mod lab {{if eq .what "replace"}}-ipv4.addresses @old@ {{end}}+ipv4.addresses @new@
       nmcli con up lab
   explain: |
     The + prefix appends, - removes, and no prefix replaces the whole value.
     The same works for +ipv4.dns and +ipv4.routes. `nmcli con up lab`
     re-applies the profile; until then `ip addr` still shows the old state.
+  also:
+    - name: the whole list written at once, applied with device reapply
+      do:
+        node1: |
+          nmcli con mod lab ipv4.addresses "172.25.250.10/24, @new@"
+          nmcli device reapply eth1
+  mistakes:
+    - name: ip addr add only
+      do:
+        node1: |
+          ip addr add @new@ dev eth1
+      fails: [eth1 also has, saved in the connection]
+    - name: the list replaced instead of extended
+      do:
+        node1: |
+          nmcli con mod lab ipv4.addresses @new@
+          nmcli con up lab
+      fails: [eth1 still has 172.25.250.10/24, saved in the connection]
 
 - id: net-hostname
   domain: network
@@ -102,32 +601,68 @@
   minutes: 4
   watch: [hostname, network2]
   uses: [hostname]
+  vars:
+    host: [web01, app02, db01, proxy03, mail01, files02, build04, mon01]
+    dom: [lab.example.com, prod.example.com, corp.example.net, dc1.example.org]
+    peer: [backup, registry, wiki, metrics, gitsrv, ldapsrv, vault01, archive02]
+    n: {int: [31, 250]}
+    stale: ["no", "yes"]
+    o: {int: [2, 9]}
   text: |
     On node1:
 
-    1. Set the hostname to web01.lab.example.com.
-    2. Make the names backup.lab.example.com and backup resolve to
-       10.10.10.11 on this machine. There is no DNS server for them.
+    1. Set the hostname to @host@.@dom@.
+    2. {{if eq .stale "no"}}Make the names @peer@.@dom@ and @peer@ resolve to
+       10.10.10.@n@ on this machine. There is no DNS server for them.{{else}}The names @peer@.@dom@ and @peer@ resolve to an old
+       address on this machine. They must resolve to 10.10.10.@n@ and no longer
+       to 10.10.10.@o@. There is no DNS server for them.{{end}}
+
+    All other names keep resolving as they do now.
+  setup:
+    node1: |
+      {{if eq .stale "yes"}}echo "10.10.10.@o@ @peer@.@dom@ @peer@" >> /etc/hosts{{end}}
   checks:
-    - name: the static hostname is web01.lab.example.com
+    - name: the static hostname is @host@.@dom@
       run: |
-        [ "$(hostnamectl --static)" = web01.lab.example.com ] || fail "hostnamectl --static says $(hostnamectl --static)"
-    - name: backup.lab.example.com resolves to 10.10.10.11
+        [ "$(hostnamectl --static)" = @host@.@dom@ ] || fail "hostnamectl --static says $(hostnamectl --static)"
+      why: |
+        A machine has a transient hostname (the running kernel's) and a static one (read
+        from /etc/hostname at boot). `hostname NAME` changes the first only. Look at the
+        output of `hostnamectl`, and note that the task asks for the full name with domain.
+    - name: "@peer@.@dom@ resolves to 10.10.10.@n@"
       run: |
-        [ "$(getent hosts backup.lab.example.com | awk '{print $1}')" = 10.10.10.11 ] || fail "getent hosts backup.lab.example.com: $(getent hosts backup.lab.example.com || echo nothing)"
-    - name: backup resolves to 10.10.10.11
+        a=$(getent hosts @peer@.@dom@ | awk '{print $1}' | sort -u | tr '\n' ' ')
+        [ "$a" = "10.10.10.@n@ " ] || fail "getent hosts @peer@.@dom@: ${a:-nothing}"
+      why: |
+        Without DNS the answer comes from /etc/hosts. Every line is an address followed by
+        its names, in that order. {{if eq .stale "yes"}}All lines with the name count, and the first one wins,
+        so a new line below an old one changes nothing. {{end}}Test with `getent hosts NAME`;
+        `dig` and `host` do not look in this file. Format: hosts(5).
+    - name: "@peer@ resolves to 10.10.10.@n@"
       run: |
-        [ "$(getent hosts backup | awk '{print $1}')" = 10.10.10.11 ] || fail "getent hosts backup: $(getent hosts backup || echo nothing)"
-    - name: node2 still resolves
+        a=$(getent hosts @peer@ | awk '{print $1}' | sort -u | tr '\n' ' ')
+        [ "$a" = "10.10.10.@n@ " ] || fail "getent hosts @peer@: ${a:-nothing}"
+      why: |
+        The short name is a name of its own in /etc/hosts: it only resolves if it is on
+        the line as well. One address can have any number of names after it.
+    - name: node1 and node2 still resolve
       run: |
-        [ "$(getent hosts node2 | awk '{print $1}')" = 172.25.250.11 ] || fail "node2 no longer resolves: the existing /etc/hosts lines were damaged"
+        for h in node1:172.25.250.10 node2:172.25.250.11; do
+          a=$(getent hosts ${h%%:*} | awk '{print $1}' | head -1)
+          [ "$a" = ${h##*:} ] || fail "${h%%:*} resolves to ${a:-nothing}: the existing /etc/hosts lines were damaged"
+        done
+        getent hosts localhost >/dev/null || fail "localhost no longer resolves"
+      why: |
+        /etc/hosts already had lines that other things rely on. Writing the file with >
+        instead of >> throws them away. The lines of this lab: 172.25.250.10 and .11, each
+        with the full name and the short name.
   hints:
     - "hostnamectl set-hostname NAME writes /etc/hostname."
-    - "/etc/hosts: one line per address, the address first, then every name for it."
+    - "/etc/hosts: one line per address, the address first, then every name for it.{{if eq .stale \"yes\"}} Change the line that is there instead of adding another.{{end}}"
   solve:
     node1: |
-      hostnamectl set-hostname web01.lab.example.com
-      echo "10.10.10.11 backup.lab.example.com backup" >> /etc/hosts
+      hostnamectl set-hostname @host@.@dom@
+      {{if eq .stale "yes"}}sed -i 's/^10\.10\.10\.@o@ @peer@\./10.10.10.@n@ @peer@./' /etc/hosts{{else}}echo "10.10.10.@n@ @peer@.@dom@ @peer@" >> /etc/hosts{{end}}
   explain: |
     The order of lookups is set by the hosts: line in /etc/nsswitch.conf:
     `files` (that is /etc/hosts) comes before `dns`, so /etc/hosts wins.
@@ -135,56 +670,313 @@
     ask DNS directly and ignore /etc/hosts. DNS servers themselves are set on
     the connection (nmcli con mod NAME ipv4.dns ...), never by editing
     /etc/resolv.conf, which NetworkManager rewrites.
+  also:
+    - name: /etc/hostname edited, the names on two lines
+      do:
+        node1: |
+          echo @host@.@dom@ > /etc/hostname
+          sed -i '/@peer@/d' /etc/hosts
+          sed -i '1i 10.10.10.@n@\t@peer@' /etc/hosts
+          printf '10.10.10.@n@\t@peer@.@dom@\n' >> /etc/hosts
+  mistakes:
+    - name: transient hostname, short name forgotten
+      do:
+        node1: |
+          hostname @host@.@dom@
+          sed -i '/@peer@/d' /etc/hosts
+          echo "10.10.10.@n@ @peer@.@dom@" >> /etc/hosts
+      fails: [the static hostname, "@peer@ resolves to"]
+    - name: a second line added below the old one, short hostname
+      when: stale=yes
+      do:
+        node1: |
+          hostnamectl set-hostname @host@
+          echo "10.10.10.@n@ @peer@.@dom@ @peer@" >> /etc/hosts
+      fails: [the static hostname, "@peer@.@dom@ resolves to", "@peer@ resolves to"]
+    - name: /etc/hosts overwritten
+      do:
+        node1: |
+          hostnamectl set-hostname @host@.@dom@
+          echo "10.10.10.@n@ @peer@.@dom@ @peer@" > /etc/hosts
+      fails: [node1 and node2 still resolve]
 
 - id: net-firewall
   domain: network
   title: Open services and ports in the firewall
   minutes: 5
   watch: [firewall1]
+  vars:
+    svcs:
+      rows:
+        - {s1: http, s2: https, sp: 80/tcp 443/tcp, least: 80/tcp 443/tcp, need: "the web server, with and without encryption"}
+        - {s1: ftp, s2: tftp, sp: 21/tcp 69/udp, least: 21/tcp 69/udp, need: "the FTP server and the TFTP server"}
+        - {s1: imaps, s2: smtps, sp: 993/tcp 465/tcp, least: 993/tcp 465/tcp, need: "the mail server, with IMAP over TLS and SMTP over TLS"}
+        - {s1: ldap, s2: ldaps, sp: 389/tcp 636/tcp, least: 389/tcp 636/tcp, need: "the LDAP directory server, with and without TLS"}
+        - {s1: postgresql, s2: redis, sp: 5432/tcp 6379/tcp, least: 5432/tcp 6379/tcp, need: "the PostgreSQL server and the Redis server"}
+        - {s1: nfs, s2: mountd, sp: 2049/tcp 20048/tcp 20048/udp, least: 2049/tcp 20048/tcp, need: "the NFS server and its mount daemon mountd"}
+        - {s1: dns, s2: ntp, sp: 53/tcp 53/udp 123/udp, least: 53/udp 123/udp, need: "the DNS server and the NTP time server"}
+        - {s1: samba, s2: snmp, sp: 139/tcp 445/tcp 161/udp, least: 445/tcp 161/udp, need: "the Samba file server and the SNMP agent"}
+        - {s1: syslog, s2: ipp, sp: 514/udp 631/tcp, least: 514/udp 631/tcp, need: "the central log server (syslog over UDP) and the IPP print server"}
+    ask: [name, need]
+    want: {text: "{{if eq .ask \"name\"}}@sp@{{else}}@least@{{end}}"}
+    what: {text: "{{if eq .ask \"name\"}}the services @s1@ and @s2@{{else}}@need@{{end}}"}
+    form: [single, range]
+    port: {pick: [3000, 4000, 7001, 8000, 8080, 8181, 8888, 9100], unique: port}
+    base: {int: [5100, 5900, 100]}
+    more: {int: [2, 10]}
+    second: {calc: "@base@ + 1"}
+    end: {calc: "@base@ + @more@"}
+    lo: {text: "{{if eq .form \"single\"}}@port@{{else}}@base@{{end}}"}
+    hi: {text: "{{if eq .form \"single\"}}@port@{{else}}@end@{{end}}"}
+    below: {calc: "@lo@ - 1"}
+    above: {calc: "@hi@ + 1"}
+    ports: {text: "{{if eq .form \"single\"}}@port@{{else}}@base@-@end@{{end}}"}
+    proto: [tcp, tcp, udp]
+    gone: [cockpit, cockpit, dhcpv6-client, telnet, vnc-server]
   text: |
     On node1, in the default firewall zone:
 
-    1. Allow the services http and https.
-    2. Allow TCP port 8080.
-    3. Remove the cockpit service.
+    1. {{if eq .ask "name"}}Allow the services @s1@ and @s2@.{{else}}Clients must be able to reach @need@
+       on node1, on the usual ports. (The software is installed later.){{end}}
+    2. Allow {{if eq .proto "tcp"}}TCP{{else}}UDP{{end}} {{if eq .form "single"}}port @port@{{else}}ports @base@ to @end@{{end}}.
+    3. Remove the @gone@ service.
 
-    The rules must be in effect now and after a reboot.
+    Whatever else the zone allows now stays allowed. The rules must be in
+    effect now and after a reboot.
+  setup:
+    node1: |
+      firewall-cmd -q --permanent --add-service=@gone@
+      firewall-cmd -q --add-service=@gone@
   checks:
-    - name: http and https are allowed (running firewall)
+    - name: "clients can reach @what@"
+      node: node2
+      run: |
+        ip addr add 172.25.250.250/24 dev eth1 2>/dev/null
+        trap 'ip addr del 172.25.250.250/24 dev eth1 2>/dev/null' EXIT
+        probe=$(cat <<'EOF'
+        import errno, socket, sys
+        def reaches(src, port, udp):  # an answer from the closed port counts: the firewall let it through
+            for attempt in range(4 if udp else 2):
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+                s.settimeout(1.5 if udp else 4); s.bind((src, 0))
+                s.setsockopt(socket.IPPROTO_IP, 11, 0 if udp else 1)  # IP_RECVERR
+                try:
+                    s.connect(("172.25.250.10", port))
+                    if udp: s.send(b"x"); s.recv(512)
+                    return True
+                except socket.timeout: continue
+                except OSError as e:
+                    if e.errno != errno.ECONNREFUSED: return False
+                    if udp: return True
+                    try: s.recvmsg(1, 512, socket.MSG_ERRQUEUE); return False  # refused by a firewall rule, not by the port
+                    except OSError: return True
+            return False
+        bad = []
+        for spec in sys.argv[3:]:
+            ports, proto = spec.split("/"); a, _, b = ports.partition("-")
+            bad += ["%d/%s" % (p, proto) for p in range(int(a), int(b or a) + 1)
+                    if reaches(sys.argv[1], p, proto == "udp") != (sys.argv[2] == "open")]
+        print(" ".join(bad)); sys.exit(len(bad) > 0)
+        EOF
+        )
+        o=$(python3 -c "$probe" 172.25.250.250 open @want@) || fail "from another machine, node1 does not let in: $o"
+      why: |
+        `firewall-cmd --list-all` shows what the running firewall allows in the default
+        zone, `firewall-cmd --info-service=NAME` which ports a service stands for.{{if eq .ask "need"}} The
+        known names are in `firewall-cmd --get-services`, usual port numbers in
+        /etc/services; mind TCP and UDP.{{end}} If it
+        was there before the reboot and is missing now, the change was made in the running
+        firewall only: read about --permanent in firewall-cmd(1).
+    - name: "@ports@/@proto@ is let in, and the ports next to it are not"
+      node: node2
+      run: |
+        ip addr add 172.25.250.250/24 dev eth1 2>/dev/null
+        trap 'ip addr del 172.25.250.250/24 dev eth1 2>/dev/null' EXIT
+        probe=$(cat <<'EOF'
+        import errno, socket, sys
+        def reaches(src, port, udp):  # an answer from the closed port counts: the firewall let it through
+            for attempt in range(4 if udp else 2):
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+                s.settimeout(1.5 if udp else 4); s.bind((src, 0))
+                s.setsockopt(socket.IPPROTO_IP, 11, 0 if udp else 1)  # IP_RECVERR
+                try:
+                    s.connect(("172.25.250.10", port))
+                    if udp: s.send(b"x"); s.recv(512)
+                    return True
+                except socket.timeout: continue
+                except OSError as e:
+                    if e.errno != errno.ECONNREFUSED: return False
+                    if udp: return True
+                    try: s.recvmsg(1, 512, socket.MSG_ERRQUEUE); return False  # refused by a firewall rule, not by the port
+                    except OSError: return True
+            return False
+        bad = []
+        for spec in sys.argv[3:]:
+            ports, proto = spec.split("/"); a, _, b = ports.partition("-")
+            bad += ["%d/%s" % (p, proto) for p in range(int(a), int(b or a) + 1)
+                    if reaches(sys.argv[1], p, proto == "udp") != (sys.argv[2] == "open")]
+        print(" ".join(bad)); sys.exit(len(bad) > 0)
+        EOF
+        )
+        o=$(python3 -c "$probe" 172.25.250.250 open @ports@/@proto@) || fail "from another machine, node1 does not let in: $o"
+        o=$(python3 -c "$probe" 172.25.250.250 closed @below@/@proto@ @above@/@proto@) || fail "from another machine, node1 also lets in: $o"
+      why: |
+        Ports are listed apart from services, each with its protocol: TCP and UDP are
+        different ports, even with the same number. A range is one entry, first and last
+        port with a dash. A rule that rejects wins over one that allows, so look at the
+        rich rules in `firewall-cmd --list-all` as well.
+    - name: no rule shuts out what is asked for
+      run: |
+        python3 - @want@ @ports@/@proto@ <<'EOF' || exit 1
+        import sys
+        from firewall.client import FirewallClient
+        from firewall.core.rich import Rich_Drop, Rich_Port, Rich_Protocol, Rich_Reject, Rich_Rule, Rich_Service
+        fw = FirewallClient()
+        def ports(spec): a, _, b = str(spec).partition("-"); return set(range(int(a), int(b or a) + 1))
+        want = {(p, s.split("/")[1]) for s in sys.argv[1:] for p in ports(s.split("/")[0])}
+        def hit(e):
+            if e is None: return want
+            if isinstance(e, Rich_Port): have = [(e.port, e.protocol)]
+            elif isinstance(e, Rich_Service): have = fw.getServiceSettings(e.name).getPorts()
+            elif isinstance(e, Rich_Protocol): return {w for w in want if w[1] == e.value}
+            else: return set()
+            return want & {(p, proto) for spec, proto in have for p in ports(spec)}
+        for text in fw.getZoneSettings(fw.getDefaultZone()).getRichRules():
+            r = Rich_Rule(rule_str=text)
+            if isinstance(r.action, (Rich_Drop, Rich_Reject)) and r.priority <= 0 and hit(r.element):
+                print("this rule is in the way:", text); sys.exit(1)
+        EOF
+      why: |
+        Rich rules that reject or drop are looked at before the services and ports that
+        are allowed. `firewall-cmd --list-rich-rules` shows them; the order is explained in
+        firewalld.richlanguage(5).
+    - name: "@gone@ is removed (running firewall)"
+      run: |
+        s=$(firewall-cmd --list-services) || fail "firewalld does not answer"
+        ! echo "$s" | tr ' ' '\n' | grep -qx @gone@ || fail "@gone@ is still allowed"
+      why: |
+        The service was allowed in both configurations, the running and the permanent one.
+        Removed from the running one only, it returns at the next reload or reboot.
+    - name: the permanent configuration is the same as the running one
+      run: |
+        python3 - <<'EOF' || exit 1
+        import subprocess, sys
+        def conf(*opts):
+            zone, out = "", set()
+            for line in subprocess.run(["firewall-cmd", *opts, "--list-all"], capture_output=True, text=True).stdout.splitlines():
+                if line[:1].strip(): zone = line.split()[0]
+                elif line.strip() and not line.strip().startswith("interfaces:"):
+                    key, *rest = line.split()
+                    out.add((zone, " ".join([key, *(sorted(rest) if key.endswith(":") else rest)])))
+            return out
+        run, perm = conf(), conf("--permanent")
+        if not run: print("firewalld is not running"); sys.exit(1)
+        if run != perm:
+            show = lambda s: "; ".join(z + " " + l for z, l in sorted(s)) or "nothing"
+            print("only running:", show(run - perm)); print("only permanent:", show(perm - run)); sys.exit(1)
+        EOF
+      why: |
+        firewalld has two configurations: the running one and the permanent one that is
+        loaded at boot and by --reload. A command changes only one of them. Compare
+        `firewall-cmd --list-all` with `firewall-cmd --permanent --list-all`: they should
+        agree when you are done.
+    - name: what else was allowed is still allowed
       run: |
         s=$(firewall-cmd --list-services)
-        echo "$s" | tr ' ' '\n' | grep -qx http || fail "services: $s"
-        echo "$s" | tr ' ' '\n' | grep -qx https || fail "services: $s"
-    - name: 8080/tcp is allowed (running firewall)
-      run: |
-        firewall-cmd --list-ports | tr ' ' '\n' | grep -qx 8080/tcp || fail "ports: $(firewall-cmd --list-ports)"
-    - name: cockpit is removed (running firewall)
-      run: |
-        ! firewall-cmd --list-services | tr ' ' '\n' | grep -qx cockpit || fail "cockpit is still allowed"
-    - name: the same rules are in the permanent configuration
-      run: |
-        s=$(firewall-cmd --permanent --list-services); p=$(firewall-cmd --permanent --list-ports)
-        echo "$s" | tr ' ' '\n' | grep -qx http && echo "$s" | tr ' ' '\n' | grep -qx https || fail "permanent services: $s"
-        echo "$p" | tr ' ' '\n' | grep -qx 8080/tcp || fail "permanent ports: $p"
-        ! echo "$s" | tr ' ' '\n' | grep -qx cockpit || fail "cockpit is still in the permanent configuration"
-    - name: ssh is still allowed
-      run: |
-        firewall-cmd --list-services | tr ' ' '\n' | grep -qx ssh || fail "you removed ssh"
+        for x in ssh cockpit dhcpv6-client; do
+          [ $x = @gone@ ] || echo "$s" | tr ' ' '\n' | grep -qx $x || fail "$x is no longer allowed; services now: $s"
+        done
+      why: |
+        The task names one service to remove; the rest of the zone was to stay as it was:
+        ssh, cockpit and dhcpv6-client were there at the start, apart from the one you had
+        to remove. Compare with `firewall-cmd --list-services`.
   hints:
     - "firewall-cmd --list-all shows the default zone. --add-service, --add-port and --remove-service change it."
+    - "{{if eq .ask \"need\"}}firewall-cmd --get-services | tr ' ' '\\n' | less lists the service names. The two for this task are @s1@ and @s2@.{{end}}"
     - "Without --permanent a change is lost at the next reload or reboot. With --permanent it is not active until `firewall-cmd --reload`."
   solve:
     node1: |
-      firewall-cmd --permanent --add-service=http --add-service=https
-      firewall-cmd --permanent --add-port=8080/tcp
-      firewall-cmd --permanent --remove-service=cockpit
+      firewall-cmd --permanent --add-service=@s1@ --add-service=@s2@
+      firewall-cmd --permanent --add-port=@ports@/@proto@
+      firewall-cmd --permanent --remove-service=@gone@
       firewall-cmd --reload
   explain: |
     Two ways to get both runtime and permanent right: make every change with
     --permanent and finish with --reload, or make the changes at runtime, test
     them, and then `firewall-cmd --runtime-to-permanent`. Check both views:
     `firewall-cmd --list-all` and `firewall-cmd --permanent --list-all`.
-    `firewall-cmd --get-services` lists the service names it knows.
+    `firewall-cmd --get-services` lists the service names it knows, and
+    `firewall-cmd --info-service=@s1@` the ports behind one. A range of
+    ports is written with a dash: --add-port=5000-5010/tcp.
+  also:
+    - name: changed at runtime, ports one by one, then runtime-to-permanent
+      do:
+        node1: |
+          z=$(firewall-cmd --get-default-zone)
+          firewall-cmd --zone=$z --add-service={@s1@,@s2@}
+          args=; for p in $(seq @lo@ @hi@); do args="$args --add-port=$p/@proto@"; done
+          firewall-cmd --zone=$z $args
+          firewall-cmd --zone=$z --remove-service=@gone@
+          firewall-cmd --runtime-to-permanent
+    - name: rich rules for a service and for a part of the ports
+      do:
+        node1: |
+          firewall-cmd --permanent --add-service=@s1@
+          firewall-cmd --permanent --add-rich-rule='rule service name="@s2@" accept'
+          {{if eq .form "range"}}firewall-cmd --permanent --add-port=@base@/@proto@
+          {{end}}firewall-cmd --permanent --add-rich-rule='rule port port="{{if eq .form "range"}}@second@-@end@{{else}}@port@{{end}}" protocol="@proto@" accept'
+          firewall-cmd --permanent --remove-service=@gone@
+          firewall-cmd --reload
+    - name: the servers' ports opened by number
+      when: ask=need
+      do:
+        node1: |
+          for p in @least@; do firewall-cmd --permanent --add-port=$p; done
+          firewall-cmd --permanent --add-port=@ports@/@proto@
+          firewall-cmd --permanent --remove-service=@gone@
+          firewall-cmd --reload
+  mistakes:
+    - name: one of the two servers forgotten
+      when: ask=need
+      do:
+        node1: |
+          firewall-cmd --permanent --add-service=@s1@
+          firewall-cmd --permanent --add-port=@ports@/@proto@
+          firewall-cmd --permanent --remove-service=@gone@
+          firewall-cmd --reload
+      fails: [clients can reach]
+    - name: runtime only
+      do:
+        node1: |
+          firewall-cmd --add-service=@s1@ --add-service=@s2@
+          firewall-cmd --add-port=@ports@/@proto@
+          firewall-cmd --remove-service=@gone@
+      fails: [clients can reach, "@ports@/@proto@ is let in", "@gone@ is removed"]
+    - name: the wrong protocol
+      do:
+        node1: |
+          firewall-cmd --permanent --add-service=@s1@ --add-service=@s2@
+          firewall-cmd --permanent --add-port=@ports@/{{if eq .proto "tcp"}}udp{{else}}tcp{{end}}
+          firewall-cmd --permanent --remove-service=@gone@
+          firewall-cmd --reload
+      fails: ["@ports@/@proto@ is let in"]
+    - name: more services removed than asked
+      do:
+        node1: |
+          firewall-cmd --permanent --add-service=@s1@ --add-service=@s2@
+          firewall-cmd --permanent --add-port=@ports@/@proto@
+          for s in @gone@ cockpit dhcpv6-client; do firewall-cmd --permanent --remove-service=$s; done
+          firewall-cmd --reload
+      fails: [what else was allowed]
+    - name: a rich rule that rejects one of the ports
+      do:
+        node1: |
+          firewall-cmd --permanent --add-service=@s1@ --add-service=@s2@
+          firewall-cmd --permanent --add-port=@ports@/@proto@
+          firewall-cmd --permanent --add-rich-rule='rule port port="@hi@" protocol="@proto@" reject'
+          firewall-cmd --permanent --remove-service=@gone@
+          firewall-cmd --reload
+      fails: [no rule shuts out]
 
 - id: net-firewall-zone
   domain: network
@@ -192,48 +984,241 @@
   minutes: 7
   watch: [firewall2]
   exam: false
+  vars:
+    zones:
+      rows:
+        - {zone: internal, other: work}
+        - {zone: work, other: home}
+        - {zone: home, other: dmz}
+        - {zone: dmz, other: internal}
+    src: [10.10.10.0/24, 10.10.20.0/24, 192.168.50.0/24, 10.20.0.0/16]
+    svc: [mysql, postgresql, ldap, nfs, http, syslog]
+    third: [ping, iface, default]
   text: |
     On node1:
 
-    1. Traffic from the network 10.10.10.0/24 must be handled by the
-       "internal" zone.
-    2. The internal zone allows the mysql service, in addition to what it
+    1. Traffic from the network @src@ must be handled by the
+       "@zone@" zone.
+    2. The @zone@ zone allows the @svc@ service, in addition to what it
        allows now.
-    3. Pings (ICMP echo requests) are blocked in the default zone.
+    3. {{if eq .third "ping"}}Pings (ICMP echo requests) are blocked in the default zone.{{else if eq .third "iface"}}The interface eth1 belongs to the "@other@" zone.{{else}}The default zone is "@other@".{{end}}
 
     All of it must survive a reboot.
   checks:
-    - name: 10.10.10.0/24 is a source of the internal zone
+    - name: "@src@ is a source of the @zone@ zone"
       run: |
-        firewall-cmd --zone=internal --list-sources | tr ' ' '\n' | grep -qx 10.10.10.0/24 || fail "internal sources: $(firewall-cmd --zone=internal --list-sources)"
-    - name: the internal zone allows mysql
+        firewall-cmd --zone=@zone@ --list-sources | tr ' ' '\n' | grep -qxF @src@ || fail "@zone@ sources: $(firewall-cmd --zone=@zone@ --list-sources)"
+      why: |
+        A packet is handled by the zone its source address is bound to; if there is none,
+        by the zone of the interface it came in on. `firewall-cmd --get-active-zones` shows
+        both kinds of binding. A command without --zone acts on the default zone.
+    - name: the @zone@ zone allows @svc@
       run: |
-        firewall-cmd --zone=internal --list-services | tr ' ' '\n' | grep -qx mysql || fail "internal services: $(firewall-cmd --zone=internal --list-services)"
-    - name: echo-request is blocked in the default zone
-      run: |
-        firewall-cmd --list-icmp-blocks | tr ' ' '\n' | grep -qx echo-request || fail "icmp blocks in $(firewall-cmd --get-default-zone): $(firewall-cmd --list-icmp-blocks)"
-    - name: node2 really gets no ping reply on the lab network
+        s=$(firewall-cmd --zone=@zone@ --list-services)
+        echo "$s" | tr ' ' '\n' | grep -qx @svc@ || fail "@zone@ services: $s"
+        echo "$s" | tr ' ' '\n' | grep -qx ssh || fail "@zone@ no longer allows ssh: $s"
+      why: |
+        Every zone has its own list of services. Compare `firewall-cmd --zone=@zone@
+        --list-all` with plain `firewall-cmd --list-all`: did the service end up in the
+        default zone?
+    - name: node2 gets no ping reply from node1
+      when: third=ping
       node: node2
       run: |
         ! ping -c 2 -W 2 172.25.250.10 >/dev/null 2>&1 || fail "node1 still answers ping"
-    - name: all three are in the permanent configuration
+      why: |
+        Zones let pings through unless told otherwise: ICMP types are not services. A zone
+        has a list of blocked types: see "icmp-blocks" in `firewall-cmd --list-all` and
+        --get-icmptypes for the names.
+    - name: eth1 is in the @other@ zone
+      when: third=iface
       run: |
-        firewall-cmd --permanent --zone=internal --list-sources | tr ' ' '\n' | grep -qx 10.10.10.0/24 || fail "source is not permanent"
-        firewall-cmd --permanent --zone=internal --list-services | tr ' ' '\n' | grep -qx mysql || fail "mysql is not permanent"
-        firewall-cmd --permanent --list-icmp-blocks | tr ' ' '\n' | grep -qx echo-request || fail "icmp block is not permanent"
+        z=$(firewall-cmd --get-zone-of-interface=eth1 2>&1)
+        [ "$z" = @other@ ] || fail "eth1 is in: $z"
+      why: |
+        NetworkManager puts an interface into a zone when it activates the connection: the
+        zone is a property of the connection (connection.zone), and an empty one means
+        the default zone. `firewall-cmd --get-active-zones` shows where eth1 is now.
+    - name: the default zone is @other@
+      when: third=default
+      run: |
+        [ "$(firewall-cmd --get-default-zone)" = @other@ ] || fail "the default zone is $(firewall-cmd --get-default-zone)"
+      why: |
+        The default zone is one setting of its own, used for every interface without a
+        zone and every command without --zone. `firewall-cmd --get-default-zone` shows it.
+    - name: the source and the service are in the permanent configuration
+      run: |
+        firewall-cmd --permanent --zone=@zone@ --list-sources | tr ' ' '\n' | grep -qxF @src@ || fail "the source is not permanent"
+        firewall-cmd --permanent --zone=@zone@ --list-services | tr ' ' '\n' | grep -qx @svc@ || fail "@svc@ is not permanent"
+      why: |
+        The running firewall and the permanent configuration are separate. Compare
+        `firewall-cmd --zone=@zone@ --list-all` with the same command plus --permanent.
   hints:
     - "A zone applies to traffic by interface or by source address. --zone=NAME --add-source=CIDR binds a source network to a zone."
     - "If you leave out --zone, the command acts on the default zone."
-    - "firewall-cmd --get-icmptypes lists the names; --add-icmp-block=NAME blocks one."
+    - "{{if eq .third \"ping\"}}firewall-cmd --get-icmptypes lists the names; --add-icmp-block=NAME blocks one.{{else if eq .third \"iface\"}}--change-interface=eth1 with --zone, or the property connection.zone of the NetworkManager connection \"lab\".{{else}}--set-default-zone=NAME changes both the running and the permanent configuration.{{end}}"
   solve:
     node1: |
-      firewall-cmd --permanent --zone=internal --add-source=10.10.10.0/24
-      firewall-cmd --permanent --zone=internal --add-service=mysql
-      firewall-cmd --permanent --add-icmp-block=echo-request
-      firewall-cmd --reload
+      firewall-cmd --permanent --zone=@zone@ --add-source=@src@
+      firewall-cmd --permanent --zone=@zone@ --add-service=@svc@
+      {{if eq .third "ping"}}firewall-cmd --permanent --add-icmp-block=echo-request
+      firewall-cmd --reload{{else if eq .third "iface"}}firewall-cmd --reload
+      nmcli con mod lab connection.zone @other@
+      nmcli con up lab{{else}}firewall-cmd --reload
+      firewall-cmd --set-default-zone=@other@{{end}}
   explain: |
     firewall-cmd --get-active-zones shows which zone each interface and source
     lands in; a source binding wins over the interface's zone.
     --set-default-zone=NAME is permanent on its own and needs no --permanent.
     To put a NetworkManager interface in a zone so that it sticks:
     nmcli con mod NAME connection.zone ZONE.
+  also:
+    - name: at runtime first, then runtime-to-permanent
+      do:
+        node1: |
+          {{if eq .third "ping"}}firewall-cmd --add-rich-rule='rule icmp-block name="echo-request"'
+          {{else if eq .third "iface"}}firewall-cmd --zone=@other@ --change-interface=eth1
+          {{else}}firewall-cmd --set-default-zone=@other@
+          {{end}}firewall-cmd --zone=@zone@ --add-source=@src@
+          firewall-cmd --zone=@zone@ --add-service=@svc@
+          firewall-cmd --runtime-to-permanent
+    - name: the interface zone set with firewall-cmd --permanent
+      when: third=iface
+      do:
+        node1: |
+          firewall-cmd --permanent --zone=@zone@ --add-source=@src@
+          firewall-cmd --permanent --zone=@zone@ --add-service=@svc@
+          firewall-cmd --permanent --zone=@other@ --change-interface=eth1
+          firewall-cmd --reload
+  mistakes:
+    - name: "--zone forgotten"
+      do:
+        node1: |
+          firewall-cmd --permanent --add-source=@src@
+          firewall-cmd --permanent --add-service=@svc@
+          firewall-cmd --reload
+      fails: ["@src@ is a source", the @zone@ zone allows, "{{if eq .third \"ping\"}}no ping reply{{else if eq .third \"iface\"}}eth1 is in{{else}}the default zone is{{end}}"]
+    - name: runtime only
+      do:
+        node1: |
+          firewall-cmd --zone=@zone@ --add-source=@src@
+          firewall-cmd --zone=@zone@ --add-service=@svc@
+      fails: ["@src@ is a source", the permanent configuration]
+
+- id: net-service-boot
+  domain: network
+  title: Run a network service and let other machines in
+  minutes: 6
+  watch: [firewall1]
+  uses: ["{{if eq .unit \"httpd\"}}httpd{{end}}"]
+  vars:
+    svc:
+      rows:
+        - {pkg: vsftpd, unit: vsftpd, fw: ftp, port: 21, desc: FTP server}
+        - {pkg: rsync-daemon, unit: rsyncd, fw: rsyncd, port: 873, desc: rsync server}
+        - {pkg: nfs-utils, unit: nfs-server, fw: nfs, port: 2049, desc: NFS server}
+        - {pkg: squid, unit: squid, fw: squid, port: 3128, desc: Squid proxy server}
+        - {pkg: httpd, unit: httpd, fw: http, port: 80, desc: Apache web server}
+    state: [fresh, masked]
+  text: |
+    node1 is to be the @desc@ (package @pkg@) for the lab network.
+    Its default configuration is fine as it is.
+
+    The service must be running now and after every reboot, and node2 must be
+    able to connect to it on TCP port @port@. The firewall stays on.
+  setup:
+    node1: |
+      {{if eq .state "masked"}}rpm -q @pkg@ >/dev/null 2>&1 || dnf -y -q install @pkg@
+      systemctl disable --now @unit@ >/dev/null 2>&1 || true
+      systemctl mask @unit@ >/dev/null 2>&1{{end}}
+  checks:
+    - name: the package @pkg@ is installed
+      run: |
+        rpm -q @pkg@ >/dev/null || fail "@pkg@ is not installed"
+      why: |
+        `systemctl` can only start what is there. `rpm -q PACKAGE` tells whether a package
+        is installed, `rpm -ql PACKAGE | grep systemd` which units it brings.
+    - name: "@unit@ is running and listens on port @port@"
+      run: |
+        systemctl is-active -q @unit@.service || systemctl is-active -q @unit@.socket || fail "@unit@ is $(systemctl is-active @unit@.service)"
+        ss -Hltn | awk '{print $4}' | grep -q ':@port@$' || fail "nothing listens on TCP port @port@"
+      why: |
+        `systemctl status @unit@` says whether it runs and, if a start failed, why.
+        "masked" means the unit is linked to /dev/null and cannot be started at all until
+        that is undone. `ss -ltn` shows the TCP ports something listens on.
+    - name: "@unit@ starts at boot"
+      run: |
+        systemctl is-enabled -q @unit@.service 2>/dev/null || systemctl is-enabled -q @unit@.socket 2>/dev/null || fail "@unit@ is $(systemctl is-enabled @unit@.service 2>&1 | tail -1)"
+      why: |
+        Running and enabled are two separate facts. Starting a service says nothing about
+        the next boot. `systemctl is-enabled @unit@` shows what happens then.
+    - name: node2 can connect to port @port@
+      node: node2
+      run: |
+        e=$(timeout 8 bash -c 'exec 3<>/dev/tcp/node1.lab.example.com/@port@' 2>&1) || fail "from node2: $(echo "${e:-timed out}" | tail -1 | sed 's/.*: //')"
+      why: |
+        "No route to host" from node2, while the service runs on node1, is the firewall
+        saying no. "Connection refused" would mean that nothing listens. Look at
+        `firewall-cmd --list-all` on node1, and at the same with --permanent, which is
+        what counts after a reboot.
+    - name: the firewall is on
+      run: |
+        systemctl is-active -q firewalld || fail "firewalld is $(systemctl is-active firewalld)"
+        systemctl is-enabled -q firewalld || fail "firewalld is $(systemctl is-enabled firewalld 2>&1)"
+      why: |
+        Without a firewall every port is open, which gets this connection through and
+        everything else as well. Switch it back on, now and at boot, and let in only
+        what was asked for. `systemctl status firewalld` shows both.
+  hints:
+    - "Three parts: the package, the service (now and at boot), the firewall (now and permanent)."
+    - "The unit is called @unit@.{{if eq .state \"masked\"}} If systemctl says it is masked, there is an opposite of `systemctl mask`.{{end}} `systemctl enable --now` does both halves of the second part."
+    - "The firewall has a predefined service \"@fw@\": firewall-cmd --permanent --add-service=@fw@, then --reload."
+  solve:
+    node1: |
+      {{if eq .state "masked"}}systemctl unmask @unit@{{else}}dnf -y install @pkg@{{end}}
+      systemctl enable --now @unit@
+      firewall-cmd --permanent --add-service=@fw@
+      firewall-cmd --reload
+  explain: |
+    Installing, starting, enabling and opening the firewall are four separate
+    steps, and nothing reminds you of a missing one. Check from the outside:
+      ss -ltnp                            on node1: is it listening?
+      curl -v telnet://node1:@port@       from node2: does it connect?
+    A masked unit is linked to /dev/null in /etc/systemd/system; `systemctl
+    status` shows it. `firewall-cmd --info-service=@fw@` shows which
+    ports a service name stands for. The files that define them are in
+    /usr/lib/firewalld/services.
+  also:
+    - name: port instead of service in the firewall, runtime-to-permanent, enable and start apart
+      do:
+        node1: |
+          dnf -y install @pkg@
+          systemctl unmask @unit@
+          systemctl enable @unit@
+          systemctl start @unit@
+          firewall-cmd --add-port=@port@/tcp
+          firewall-cmd --runtime-to-permanent
+  mistakes:
+    - name: started but not enabled, firewall forgotten
+      do:
+        node1: |
+          dnf -y install @pkg@
+          systemctl unmask @unit@
+          systemctl start @unit@
+      fails: ["@unit@ is running", "@unit@ starts at boot", node2 can connect]
+    - name: firewall opened at runtime only
+      do:
+        node1: |
+          dnf -y install @pkg@
+          systemctl unmask @unit@
+          systemctl enable --now @unit@
+          firewall-cmd --add-service=@fw@
+      fails: [node2 can connect]
+    - name: the firewall switched off
+      do:
+        node1: |
+          dnf -y install @pkg@
+          systemctl unmask @unit@
+          systemctl enable --now @unit@
+          systemctl disable --now firewalld
+      fails: [the firewall is on]

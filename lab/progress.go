@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"time"
 )
@@ -28,27 +31,52 @@ type ExamRecord struct {
 	Total   int       `json:"total"`
 	Minutes int       `json:"minutes"`
 	Failed  []string  `json:"failed,omitempty"`
+	Partial int       `json:"partial,omitempty"` // the score with credit for part of a task
+	Over    bool      `json:"over,omitempty"`    // submitted after the time limit
+	IDs     []string  `json:"ids,omitempty"`
 }
 
+func (e ExamRecord) pass() bool { return e.Score >= passMark && !e.Over }
+
 type Progress struct {
-	Tasks map[string]*TaskProgress `json:"tasks"`
-	Exams []ExamRecord             `json:"exams,omitempty"`
+	Tasks map[string]*TaskProgress     `json:"tasks"`
+	Exams []ExamRecord                 `json:"exams,omitempty"`
+	Seen  map[string]map[string]string `json:"seen,omitempty"` // each task's latest values, to vary them
 }
 
 func loadProgress() *Progress {
-	p := &Progress{}
-	readJSON(progressPath(), p)
-	if p.Tasks == nil {
-		p.Tasks = map[string]*TaskProgress{}
+	p, err := readProgress()
+	if err != nil {
+		die("your progress cannot be read, and going on would overwrite it: %v\nFix or remove %s. The version before the last change is in %s.bak.", err, progressPath(), progressPath())
 	}
 	return p
 }
 
+func readProgress() (*Progress, error) {
+	p := &Progress{}
+	if err := readJSON(progressPath(), p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if p.Tasks == nil {
+		p.Tasks = map[string]*TaskProgress{}
+	}
+	if p.Seen == nil {
+		p.Seen = map[string]map[string]string{}
+	}
+	return p, nil
+}
+
 func (p *Progress) save() {
+	if old, err := os.ReadFile(progressPath()); err == nil && json.Valid(old) {
+		os.WriteFile(progressPath()+".bak", old, 0o644)
+	}
 	if err := writeJSON(progressPath(), p); err != nil {
 		die("saving progress: %v", err)
 	}
 }
+
+// passMark is what third parties report for EX200; Red Hat does not publish it.
+const passMark = 210
 
 // Grades. "again": failed or needed the solution. "hard": passed with hints
 // or far over the time budget. "good": passed unaided in time.
@@ -66,16 +94,21 @@ func (p *Progress) record(id, grade string, took time.Duration) *TaskProgress {
 		p.Tasks[id] = tp
 	}
 	now := time.Now()
+	// Passing again before the review is due shows little: it counts as a
+	// pass, but the review stays where it is.
+	ahead := grade != gradeAgain && tp.Reps > 0 && now.Before(tp.Due)
 	tp.LastSeen = now
 	tp.LastGrade = grade
-	switch grade {
-	case gradeAgain:
+	switch {
+	case ahead:
+		tp.Passes++
+	case grade == gradeAgain:
 		tp.Fails++
 		tp.Reps = 0
 		tp.IntervalDays = 0
 		tp.Ease = math.Max(1.5, tp.Ease-0.2)
 		tp.Due = now.Add(10 * time.Minute)
-	case gradeHard:
+	case grade == gradeHard:
 		tp.Passes++
 		tp.Reps++
 		tp.Ease = math.Max(1.5, tp.Ease-0.1)
@@ -215,18 +248,22 @@ func cmdStats() {
 	if len(p.Exams) == 0 {
 		fmt.Println("Mock exams: none yet (`rhcsa-lab exam`).")
 	} else {
-		fmt.Println("Mock exams (pass mark 210/300):")
+		fmt.Println(fmt.Sprintf("Mock exams (pass mark %d/300, within the time limit):", passMark))
 		for _, e := range p.Exams {
 			verdict := red("fail")
-			if e.Score >= 210 {
+			if e.pass() {
 				verdict = green("pass")
 			}
-			fmt.Printf("  %s  %3d/300 %s  %d of %d tasks, %d min\n", e.When.Format("2006-01-02"), e.Score, verdict, e.Passed, e.Total, e.Minutes)
+			late := ""
+			if e.Over {
+				late = yellow(", over the time limit")
+			}
+			fmt.Printf("  %s  %3d/300 %s  %d of %d tasks, %d min%s\n", e.When.Format("2006-01-02"), e.Score, verdict, e.Passed, e.Total, e.Minutes, late)
 		}
 	}
 	passes := 0
 	for _, e := range p.Exams {
-		if e.Score >= 210 {
+		if e.pass() {
 			passes++
 		}
 	}

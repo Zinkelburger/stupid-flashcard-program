@@ -6,26 +6,31 @@
   minutes: 12
   watch: [selinux2]
   uses: [httpd]
+  vars:
+    port: {pick: [82, 83, 85, 86, 87, 90, 91, 92, 1080, 7080, 8090, 8899], unique: port}
+    where: [srv, top]
+    dir: {pool: dir}
+    root: {text: "{{if eq .where \"srv\"}}/srv/@dir@{{else}}/@dir@{{end}}"}
   text: |
     The Apache web server on node1 has been configured to serve the directory
-    /srv/web on port 82, but it does not start.
+    @root@ on port @port@, but it does not start.
 
     Make it work:
-      - http://node1.lab.example.com:82/ returns the page in /srv/web, also
+      - http://node1.lab.example.com:@port@/ returns the page in @root@, also
         when fetched from node2
       - httpd starts at boot
-      - SELinux stays enforcing
-      - the httpd configuration stays as it is (port 82, /srv/web)
+      - SELinux stays enforcing and the firewall stays on
+      - the httpd configuration stays as it is (port @port@, @root@)
   setup:
     node1: |
       rpm -q httpd >/dev/null 2>&1 || dnf -y -q install httpd
-      mkdir -p /srv/web
-      echo "welcome to the lab web server @NONCE@" > /srv/web/index.html
+      mkdir -p @root@
+      echo "welcome to the lab web server @NONCE@" > @root@/index.html
       cat > /etc/httpd/conf.d/lab.conf <<'EOF'
-      Listen 82
-      <VirtualHost *:82>
-          DocumentRoot /srv/web
-          <Directory /srv/web>
+      Listen @port@
+      <VirtualHost *:@port@>
+          DocumentRoot @root@
+          <Directory @root@>
               Require all granted
           </Directory>
       </VirtualHost>
@@ -37,73 +42,160 @@
       run: |
         [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
         grep -Eq '^SELINUX=enforcing' /etc/selinux/config || fail "/etc/selinux/config: $(grep ^SELINUX= /etc/selinux/config)"
+      why: |
+        Switching SELinux off (setenforce 0) makes the symptom go away, but the task
+        rules it out, as the exam does. Put it back and give SELinux the two facts it
+        is missing: which port httpd may use, and what kind of files are in @root@.
     - name: the httpd configuration is unchanged
       run: |
         sha256sum -c --status /etc/lab-agent/httpd-lab.sum || fail "/etc/httpd/conf.d/lab.conf was edited"
+      why: |
+        The configuration is what was asked for, so the fault is elsewhere. Undo your
+        edit (Listen @port@, DocumentRoot @root@) or `lab restart` for clean nodes.
     - name: httpd is enabled and running
       run: |
         systemctl is-enabled -q httpd || fail "httpd is $(systemctl is-enabled httpd 2>&1)"
         systemctl is-active -q httpd || fail "httpd is $(systemctl is-active httpd): $(journalctl -u httpd -n 3 --no-pager -o cat | tail -2)"
-    - name: port 82 is labelled for httpd in the SELinux policy
+      why: |
+        Two separate facts: running now, and enabled at boot. If it refuses to start,
+        read why: `journalctl -u httpd -n 20`. "Permission denied ... could not bind"
+        while you are root means SELinux, not file permissions.
+    - name: port @port@ is labelled for httpd in the SELinux policy
       run: |
-        semanage port -l | awk '$1=="http_port_t" && $2=="tcp"' | grep -Eq '(\s|,)82(,|$)' || fail "http_port_t tcp: $(semanage port -l | awk '$1=="http_port_t" && $2=="tcp"{$1=$2=""; print}')"
-    - name: /srv/web has a web content label that survives a relabel
+        semanage port -l | awk '$1=="http_port_t" && $2=="tcp"' | grep -Eq '(\s|,)@port@(,|$)' || fail "http_port_t tcp: $(semanage port -l | awk '$1=="http_port_t" && $2=="tcp"{$1=$2=""; print}')"
+      why: |
+        SELinux only lets httpd listen on ports of type http_port_t. Compare your port
+        with `semanage port -l | grep http`. `man semanage-port` has an example.
+    - name: "@root@ has a web content label that survives a relabel"
       run: |
-        t=$(stat -c %C /srv/web/index.html | cut -d: -f3)
+        t=$(stat -c %C @root@/index.html | cut -d: -f3)
         [[ "$t" == httpd_sys_content_t || "$t" == httpd_sys_rw_content_t || "$t" == public_content_t ]] || fail "index.html has type $t"
-        matchpathcon -V /srv/web/index.html >/dev/null || fail "the label was set with chcon only; a relabel would undo it ($(matchpathcon -V /srv/web/index.html | tail -1))"
-    - name: the page is served on port 82 locally
+        matchpathcon -V @root@/index.html >/dev/null || fail "the label was set with chcon only; a relabel would undo it ($(matchpathcon -V @root@/index.html | tail -1))"
+      why: |
+        httpd may only read files with a web content type. Compare `ls -dZ @root@` with
+        `ls -dZ /var/www/html`. The policy also has an opinion on what the label of a path
+        should be: `matchpathcon -V @root@` compares it with the label the directory has.
+        Both have to be right, or the next relabel undoes your work. See selinux(8) and
+        its SEE ALSO.
+    - name: the page is served on port @port@ locally
       run: |
-        curl -s --max-time 5 http://localhost:82/ | grep -q '@NONCE@' || fail "curl http://localhost:82/: $(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://localhost:82/ 2>&1 | tail -1)"
-    - name: node2 can fetch the page (the firewall lets port 82 in)
+        curl -s --max-time 5 http://localhost:@port@/ | grep -q '@NONCE@' || fail "curl http://localhost:@port@/: $(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://localhost:@port@/ 2>&1 | tail -1)"
+      why: |
+        Work from the inside out: is httpd running (systemctl status httpd), is it
+        listening (ss -ltnp | grep @port@), and what does `curl -v
+        http://localhost:@port@/` say? 403 is about reading the files, "refused" about
+        the service.
+    - name: node2 can fetch the page (the firewall lets port @port@ in)
       node: node2
       run: |
-        curl -s --max-time 5 http://node1.lab.example.com:82/ | grep -q '@NONCE@' || fail "curl from node2: $(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://node1.lab.example.com:82/ 2>&1 | tail -1)"
+        curl -s --max-time 5 http://node1.lab.example.com:@port@/ | grep -q '@NONCE@' || fail "curl from node2: $(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://node1.lab.example.com:@port@/ 2>&1 | tail -1)"
+      why: |
+        If curl works on node1 but not from node2, the firewall is in between: local
+        traffic does not pass it. `firewall-cmd --list-all` shows what is open now,
+        with --permanent what will be open after a reboot.
+    - name: the firewall is on
+      run: |
+        systemctl is-active -q firewalld || fail "firewalld is $(systemctl is-active firewalld)"
+        systemctl is-enabled -q firewalld || fail "firewalld is $(systemctl is-enabled firewalld 2>&1)"
+      why: |
+        Without a firewall every port is open, which gets this connection through and
+        everything else as well. Switch it back on, now and at boot, and let in only
+        what was asked for. `systemctl status firewalld` shows both.
   hints:
     - "systemctl start httpd, then read why it failed: journalctl -u httpd -n 20, and for SELinux denials: ausearch -m avc -ts recent, or sealert -a /var/log/audit/audit.log"
-    - "Three separate things block this: SELinux does not let httpd bind port 82, SELinux does not let httpd read files labelled like /srv, and the firewall blocks port 82."
-    - "semanage port -a -t http_port_t -p tcp 82 for the port. semanage fcontext -a -t httpd_sys_content_t '/srv/web(/.*)?' then restorecon -Rv /srv/web for the files."
-    - "firewall-cmd --permanent --add-port=82/tcp; firewall-cmd --reload. And enable --now httpd."
+    - "Three separate things block this: SELinux does not let httpd bind port @port@, SELinux does not let httpd read files labelled for something else, and the firewall blocks port @port@."
+    - "semanage port -a -t http_port_t -p tcp @port@ for the port. semanage fcontext -a -t httpd_sys_content_t '@root@(/.*)?' then restorecon -Rv @root@ for the files."
+    - "firewall-cmd --permanent --add-port=@port@/tcp; firewall-cmd --reload. And enable --now httpd."
   solve:
     node1: |
-      semanage port -a -t http_port_t -p tcp 82
-      semanage fcontext -a -t httpd_sys_content_t '/srv/web(/.*)?'
-      restorecon -R /srv/web
-      firewall-cmd --permanent --add-port=82/tcp
+      semanage port -a -t http_port_t -p tcp @port@
+      semanage fcontext -a -t httpd_sys_content_t '@root@(/.*)?'
+      restorecon -R @root@
+      firewall-cmd --permanent --add-port=@port@/tcp
       firewall-cmd --reload
       systemctl enable --now httpd
   explain: |
     This task is the exam in miniature: one sentence, four things to do, and
     each one fails silently if you forget it.
       semanage port -l | grep http        which ports httpd may bind
-      ls -Z /srv/web /var/www/html        compare the labels
+      ls -Z @root@ /var/www/html        compare the labels
       semanage fcontext -a ...; restorecon -R   set the rule, then apply it
     chcon -t would also make the page appear, but it does not survive a
     relabel, and the grader checks the rule. `man semanage-fcontext` and
     `man semanage-port` end with EXAMPLES you can copy.
     Verify from the other machine with curl: local curl does not go through
     the firewall.
+  also:
+    - name: with -m where the port already has a label, a custom file type, and runtime-to-permanent
+      do:
+        node1: |
+          semanage port -a -t http_port_t -p tcp @port@ || semanage port -m -t http_port_t -p tcp @port@
+          semanage fcontext -a -t httpd_sys_rw_content_t '@root@(/.*)?'
+          restorecon -RF @root@
+          firewall-cmd --add-port=@port@/tcp
+          firewall-cmd --runtime-to-permanent
+          systemctl start httpd
+          systemctl enable httpd
+  mistakes:
+    - name: chcon instead of a rule, firewall opened at runtime only
+      do:
+        node1: |
+          semanage port -a -t http_port_t -p tcp @port@ || semanage port -m -t http_port_t -p tcp @port@
+          chcon -R -t httpd_sys_content_t @root@
+          firewall-cmd --add-port=@port@/tcp
+          systemctl enable --now httpd
+      fails: [survives a relabel, node2 can fetch]
+    - name: SELinux switched to permissive, service not enabled
+      do:
+        node1: |
+          setenforce 0; sed -i 's/^SELINUX=.*/SELINUX=permissive/' /etc/selinux/config
+          systemctl start httpd
+          firewall-cmd --permanent --add-port=@port@/tcp; firewall-cmd --reload
+      fails: [SELinux is enforcing, httpd is enabled and running]
+    - name: httpd_t made permissive, the firewall switched off
+      do:
+        node1: |
+          semanage permissive -a httpd_t
+          systemctl disable --now firewalld
+          systemctl enable --now httpd
+      fails: [is labelled for httpd, survives a relabel, the firewall is on]
 
 - id: sec-selinux-restorecon
   domain: security
   title: Fix a wrong SELinux file label
   minutes: 5
+  exam_when: cause=rule   # the relabel that ends a root password reset would repair the other one
   watch: [selinux1]
   uses: [httpd]
+  vars:
+    scope: [file, dir]
+    cause: [moved, rule]
+    dir: {pool: dir}
+    page: [report, summary, budget, roster, pricelist, agenda]
+    from: [/root, /tmp, /srv]
+    type: [user_home_t, admin_home_t, var_t]
+    path: {text: "{{if eq .scope \"dir\"}}@dir@/{{end}}@page@.html"}
+    target: {text: "/var/www/html/{{if eq .scope \"dir\"}}@dir@{{else}}@page@.html{{end}}"}
+    rule: {text: "{{if eq .scope \"dir\"}}/var/www/html/@dir@(/.*)?{{else}}/var/www/html/@page@\\.html{{end}}"}
   text: |
     A web server runs on node1. http://node1.lab.example.com/ works, but
-    http://node1.lab.example.com/report.html returns "403 Forbidden".
+    http://node1.lab.example.com/@path@ returns "403 Forbidden".
 
-    Fix it. SELinux stays enforcing.
+    Fix it. SELinux stays enforcing, and the page must still be served after a
+    reboot and after a relabel of the file system.
   setup:
     node1: |
       rpm -q httpd >/dev/null 2>&1 || dnf -y -q install httpd
       echo "front page" > /var/www/html/index.html
-      rm -f /var/www/html/report.html
-      echo "quarterly report @NONCE@" > /root/report.html
-      mv /root/report.html /var/www/html/report.html
-      chmod 644 /var/www/html/report.html
-      restorecon /var/www/html/index.html
+      mkdir -p @from@/lab-new/@dir@
+      echo "@page@ @NONCE@" > @from@/lab-new/@dir@/@page@.html
+      chmod 755 @from@/lab-new/@dir@; chmod 644 @from@/lab-new/@dir@/@page@.html
+      rm -rf @target@
+      mv @from@/lab-new/{{if eq .scope "dir"}}@dir@{{else}}@dir@/@page@.html{{end}} /var/www/html/
+      rm -rf @from@/lab-new
+      restorecon /var/www/html /var/www/html/index.html
+      {{if eq .cause "rule"}}semanage fcontext -a -t @type@ '@rule@'
+      restorecon -R @target@{{end}}
       systemctl enable --now httpd >/dev/null 2>&1
       firewall-cmd -q --permanent --add-service=http; firewall-cmd -q --reload
   checks:
@@ -111,173 +203,1298 @@
       run: |
         [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
         grep -Eq '^SELINUX=enforcing' /etc/selinux/config || fail "/etc/selinux/config: $(grep ^SELINUX= /etc/selinux/config)"
-    - name: report.html is served
+      why: |
+        In permissive mode the page appears because nothing is refused any more, on the
+        whole machine. That confirms that SELinux is the reason, it does not repair it.
+        The file has the wrong label; give it the right one.
+    - name: "@page@.html is served"
       run: |
-        curl -s --max-time 5 http://localhost/report.html | grep -q '@NONCE@' || fail "curl http://localhost/report.html: HTTP $(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://localhost/report.html)"
-    - name: the file has the default label for its location
+        curl -s --max-time 8 http://localhost/@path@ | grep -q '@NONCE@' || fail "curl http://localhost/@path@: HTTP $(curl -s --max-time 8 -o /dev/null -w '%{http_code}' http://localhost/@path@)"
+        curl -s --max-time 8 http://localhost/ | grep -q 'front page' || fail "the front page no longer works"
+      why: |
+        403 means httpd found the page and may not read it. Two layers can refuse:
+        permissions (`ls -l`) and SELinux (`ls -Z`). Compare the page with its neighbour
+        index.html, which works, in both. `ausearch -m avc -ts recent` shows denials.
+    - name: the label is one httpd may read, and survives a relabel
       run: |
-        matchpathcon -V /var/www/html/report.html >/dev/null || fail "$(matchpathcon -V /var/www/html/report.html | tail -1)"
+        for f in @target@ /var/www/html/@path@; do
+          t=$(stat -c %C $f 2>/dev/null | cut -d: -f3)
+          [[ "$t" == httpd_sys_content_t || "$t" == httpd_sys_rw_content_t || "$t" == public_content_t || "$t" == public_content_rw_t ]] || fail "$f has type ${t:-none}"
+          matchpathcon -V $f >/dev/null || fail "$(matchpathcon -V $f | tail -1)"
+        done
+      why: |
+        Every path has a label that the policy expects: `matchpathcon PATH` shows it, and
+        `restorecon` applies it. If the expected label itself is wrong for this path,
+        somebody added a rule of their own: `semanage fcontext -l -C` lists only the local
+        ones. chcon changes the file but not the rule, so a relabel undoes it.
   hints:
-    - "Compare: ls -Z /var/www/html. One file has a different type from its neighbour."
-    - "The file was moved here with mv, which keeps the label it had in /root. restorecon sets the label the policy expects for the path."
+    - "Compare: ls -Z /var/www/html. One entry has a different type from its neighbour."
+    - "{{if eq .cause \"moved\"}}The page was moved here with mv, which keeps the label it had before.{{end}} restorecon sets the label the policy expects for the path."
+    - "{{if eq .cause \"rule\"}}restorecon changes nothing? Then the policy expects the wrong label here: semanage fcontext -l -C shows a local rule. Delete it with -d, then run restorecon again.{{end}}"
   solve:
     node1: |
-      restorecon -v /var/www/html/report.html
+      {{if eq .cause "rule"}}semanage fcontext -d '@rule@'
+      {{end}}restorecon -Rv @target@
   explain: |
-    cp gives the copy the label of the destination directory; mv keeps the
-    old label. That is how files end up with admin_home_t or user_home_t
+    {{if eq .cause "moved"}}cp gives the copy the label of the destination directory; mv keeps the
+    old label. That is how files end up with admin_home_t or user_tmp_t
     inside /var/www. restorecon -Rv /var/www fixes a whole tree and prints
-    what it changed. To see the denial itself:
-    ausearch -m avc -ts recent, or journalctl -t setroubleshoot.
+    what it changed.{{else}}A local rule said that this path should be @type@, so restorecon
+    kept putting the wrong label back. semanage fcontext -l -C lists the local
+    rules, -d deletes one, -m changes its type. Afterwards restorecon applies
+    what the policy now says. chcon would have worked until the next relabel.{{end}}
+    To see the denial itself: ausearch -m avc -ts recent, or
+    journalctl -t setroubleshoot.
+  also:
+    - name: the whole tree relabelled
+      when: cause=moved
+      do:
+        node1: |
+          restorecon -RF /var/www
+    - name: the wrong rule changed instead of deleted
+      when: cause=rule
+      do:
+        node1: |
+          semanage fcontext -m -t httpd_sys_content_t '@rule@'
+          restorecon -R /var/www/html
+  mistakes:
+    - name: permissions opened up instead of the label
+      do:
+        node1: |
+          chmod -R 777 @target@; chown -R apache: @target@
+          systemctl restart httpd
+      fails: ["@page@.html is served", survives a relabel]
+    - name: chcon although the rule is wrong
+      when: cause=rule
+      do:
+        node1: |
+          restorecon -R /var/www/html
+          chcon -R -t httpd_sys_content_t @target@
+      fails: [survives a relabel]
+
+- id: sec-selinux-diagnose
+  domain: security
+  title: Find out why a web site is not served
+  minutes: 10
+  watch: [selinux2, selinux3]
+  uses: [httpd]
+  vars:
+    fault: [context, port, homedir, proxy]
+    dir: {pool: dir}
+    user: {pool: user}
+    pok: [81, 488, 8008, 8009]
+    pbad: {pick: [84, 93, 94, 1081, 7081, 8091, 8280, 8380, 8898], unique: port}
+    port: {text: "{{if eq .fault \"port\"}}@pbad@{{else}}@pok@{{end}}"}
+    root: {text: "{{if eq .fault \"context\"}}/srv/@dir@{{else if eq .fault \"homedir\"}}/home/@user@/public_html{{else}}/var/www/@dir@{{end}}"}
+    want: {text: "{{if eq .fault \"proxy\"}}node2 web server{{else}}site @dir@{{end}}"}
+  text: |
+    http://node1.lab.example.com:@port@/ should return a page that contains
+    the words "@want@". It does not.
+
+    The site is defined in /etc/httpd/conf.d/site.conf on node1. That file, the
+    file permissions and the firewall are correct and stay as they are. The
+    page must be there for node2 too, after a reboot and after a relabel of the
+    file system. SELinux stays enforcing, for httpd too.
+  setup:
+    node1: |
+      rpm -q httpd >/dev/null 2>&1 || dnf -y -q install httpd
+      {{if eq .fault "proxy"}}cat > /etc/httpd/conf.d/site.conf <<'EOF'
+      Listen @port@
+      <VirtualHost *:@port@>
+          ProxyPass        / http://node2.lab.example.com/
+          ProxyPassReverse / http://node2.lab.example.com/
+      </VirtualHost>
+      EOF
+      {{else}}{{if eq .fault "homedir"}}id @user@ >/dev/null 2>&1 || useradd @user@
+      chmod 711 /home/@user@
+      {{end}}mkdir -p @root@
+      echo "site @dir@ @NONCE@" > @root@/index.html
+      chmod 755 @root@; chmod 644 @root@/index.html
+      {{if eq .fault "homedir"}}chown -R @user@: @root@
+      {{end}}restorecon -R @root@
+      cat > /etc/httpd/conf.d/site.conf <<'EOF'
+      Listen @port@
+      <VirtualHost *:@port@>
+          DocumentRoot @root@
+          <Directory @root@>
+              Require all granted
+          </Directory>
+      </VirtualHost>
+      EOF
+      {{end}}sha256sum /etc/httpd/conf.d/site.conf > /etc/lab-agent/httpd-site.sum
+      firewall-cmd -q --permanent --add-port=@port@/tcp; firewall-cmd -q --add-port=@port@/tcp
+      systemctl enable httpd >/dev/null 2>&1
+      systemctl restart httpd >/dev/null 2>&1 || true
+  checks:
+    - name: SELinux is enforcing, also for httpd
+      run: |
+        [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
+        grep -Eq '^SELINUX=enforcing' /etc/selinux/config || fail "/etc/selinux/config: $(grep ^SELINUX= /etc/selinux/config)"
+        ! semanage permissive -l | grep -qx '\s*httpd_t\s*' || fail "httpd_t is a permissive domain (semanage permissive -l)"
+      why: |
+        `setenforce 0`, or a permissive httpd_t, is a good test: if the page appears,
+        SELinux was the reason. As a repair it lets httpd do anything. Switch it back on
+        and read what was refused: `ausearch -m avc -ts recent`.
+    - name: site.conf is unchanged
+      run: |
+        sha256sum -c --status /etc/lab-agent/httpd-site.sum || fail "/etc/httpd/conf.d/site.conf was edited"
+      why: |
+        Moving the site to another port or directory avoids the fault instead of repairing
+        it, and the task says that the file is right. Undo the edit, or `lab restart`.
+    - name: httpd is running and starts at boot
+      run: |
+        systemctl is-active -q httpd || fail "httpd is $(systemctl is-active httpd): $(journalctl -u httpd -n 6 --no-pager -o cat | grep -i -m1 -e denied -e 'could not')"
+        systemctl is-enabled -q httpd || fail "httpd is $(systemctl is-enabled httpd 2>&1)"
+      why: |
+        If it does not start, the journal has the reason: `journalctl -u httpd -n 20`.
+        "Permission denied" for something root may normally do, such as binding a port,
+        points to SELinux. `semanage port -l | grep http` shows which ports httpd may use.
+    - name: the page is served on node1
+      run: |
+        curl -s --max-time 8 http://localhost:@port@/ | grep -q '{{if eq .fault "proxy"}}@want@{{else}}@NONCE@{{end}}' || fail "curl http://localhost:@port@/: HTTP $(curl -s --max-time 8 -o /dev/null -w '%{http_code}' http://localhost:@port@/)"
+      why: |
+        The status code narrows it down. 000: nothing listens, httpd did not start. 403:
+        httpd may not read the files; compare `ls -Z` of the directory in site.conf with
+        /var/www/html, and if the label is right, think of booleans (`getsebool -a | grep
+        httpd`). 503: httpd is a proxy here and cannot reach the server behind it.
+        /var/log/httpd/error_log and `ausearch -m avc -ts recent` name the culprit.
+    - name: node2 gets the page
+      node: node2
+      run: |
+        curl -s --max-time 8 http://node1.lab.example.com:@port@/ | grep -q '{{if eq .fault "proxy"}}@want@{{else}}@NONCE@{{end}}' || fail "curl from node2: HTTP $(curl -s --max-time 8 -o /dev/null -w '%{http_code}' http://node1.lab.example.com:@port@/)"
+      why: |
+        The firewall was open at the start. If the page works on node1 and not from here,
+        something was changed there: `firewall-cmd --list-all`.
+    - name: the file labels survive a relabel
+      when: fault=context|homedir
+      run: |
+        for f in @root@ @root@/index.html; do
+          matchpathcon -V $f >/dev/null || fail "$(matchpathcon -V $f | tail -1)"
+        done
+      why: |
+        chcon changes the label of the file, but not the policy's idea of what it should
+        be, so the next relabel puts the old one back. `matchpathcon -V FILE` compares the
+        two. What the policy expects can be changed as well: see semanage(8).
+  hints:
+    - "Start with systemctl status httpd and curl -i http://localhost:@port@/. Then ask SELinux: ausearch -m avc -ts recent, or sealert -a /var/log/audit/audit.log."
+    - "SELinux has three kinds of settings for a service: the type of the files it reads, the type of the port it uses, and booleans that switch whole abilities on or off."
+    - "{{if eq .fault \"context\"}}The files in @root@ are var_t. They need httpd_sys_content_t: a rule with semanage fcontext, then restorecon.{{else if eq .fault \"port\"}}Port @port@ is not in http_port_t: semanage port.{{else if eq .fault \"homedir\"}}The site is in a home directory. There is a boolean for that: getsebool -a | grep httpd.*home.{{else}}httpd has to open a network connection to node2. There is a boolean for that: getsebool -a | grep httpd_can.{{end}}"
+  solve:
+    node1: |
+      {{if eq .fault "context"}}semanage fcontext -a -t httpd_sys_content_t '@root@(/.*)?'
+      restorecon -Rv @root@
+      {{else if eq .fault "port"}}semanage port -a -t http_port_t -p tcp @port@
+      systemctl restart httpd
+      {{else if eq .fault "homedir"}}setsebool -P httpd_enable_homedirs on
+      {{else}}setsebool -P httpd_can_network_connect on
+      {{end}}curl -s http://localhost:@port@/
+  explain: |
+    The fault this time: {{if eq .fault "context"}}the files in @root@ had the type var_t, which httpd
+    may not read (403).{{else if eq .fault "port"}}port @port@ was not labelled http_port_t, so httpd could not
+    bind it and did not start.{{else if eq .fault "homedir"}}the site is in a home directory. The labels there were right,
+    but httpd may only go into home directories when the boolean
+    httpd_enable_homedirs is on (403).{{else}}httpd passes the requests on to node2, and may only open
+    connections of its own when httpd_can_network_connect is on (503).{{end}}
+    The way to it is always the same:
+      systemctl status httpd; curl -i ...      what does not work?
+      ausearch -m avc -ts recent               what was refused?
+      sealert -a /var/log/audit/audit.log      with suggestions
+    In a denial, scontext is who (httpd_t), tcontext is what (the type of the
+    file or port), tclass the kind of thing. A wrong tcontext is repaired
+    with semanage fcontext or semanage port; if it is right, look for a
+    boolean.
+  also:
+    - name: a rule that copies the rules of /var/www
+      when: fault=context
+      do:
+        node1: |
+          semanage fcontext -a -e /var/www @root@
+          restorecon -RF @root@
+    - name: the boolean set with semanage
+      when: fault=homedir|proxy
+      do:
+        node1: |
+          semanage boolean -m --on {{if eq .fault "homedir"}}httpd_enable_homedirs{{else}}httpd_can_network_connect{{end}}
+  mistakes:
+    - name: SELinux permissive
+      do:
+        node1: |
+          setenforce 0; sed -i 's/^SELINUX=.*/SELINUX=permissive/' /etc/selinux/config
+          systemctl restart httpd
+      fails: [SELinux is enforcing]
+    - name: httpd_t made a permissive domain
+      do:
+        node1: |
+          semanage permissive -a httpd_t
+          systemctl restart httpd
+      fails: [SELinux is enforcing]
+    - name: chcon without a rule
+      when: fault=context
+      do:
+        node1: |
+          chcon -R -t httpd_sys_content_t @root@
+      fails: [the file labels survive a relabel]
+    - name: the boolean set without -P
+      when: fault=homedir|proxy
+      do:
+        node1: |
+          setsebool {{if eq .fault "homedir"}}httpd_enable_homedirs{{else}}httpd_can_network_connect{{end}} on
+      fails: [the page is served on node1, node2 gets the page]
+    - name: the site moved to a port that works
+      when: fault=port
+      do:
+        node1: |
+          sed -i 's/@port@/8008/' /etc/httpd/conf.d/site.conf
+          systemctl restart httpd
+      fails: [site.conf is unchanged, the page is served on node1]
+
+- id: sec-selinux-context
+  domain: security
+  title: Read SELinux contexts and set a lasting one
+  minutes: 6
+  watch: [selinux1, selinux2]
+  vars:
+    note: {pool: word}
+    proc:
+      rows:
+        - {pname: crond, ptype: crond_t}
+        - {pname: chronyd, ptype: chronyd_t}
+        - {pname: firewalld, ptype: firewalld_t}
+        - {pname: rsyslogd, ptype: syslogd_t}
+        - {pname: auditd, ptype: auditd_t}
+        - {pname: NetworkManager, ptype: NetworkManager_t}
+    thing:
+      rows:
+        - {what: the file /etc/shadow, look: "ls -Z /etc/shadow", ttype: shadow_t}
+        - {what: the file /etc/hosts, look: "ls -Z /etc/hosts", ttype: net_conf_t}
+        - {what: the file /usr/bin/passwd, look: "ls -Z /usr/bin/passwd", ttype: passwd_exec_t}
+        - {what: the file /var/log/audit/audit.log, look: "ls -Z /var/log/audit/audit.log", ttype: auditd_log_t}
+        - {what: TCP port 3306, look: "semanage port -l | grep -w 3306", ttype: mysqld_port_t}
+        - {what: TCP port 5432, look: "semanage port -l | grep -w 5432", ttype: postgresql_port_t}
+        - {what: TCP port 5672, look: "semanage port -l | grep -w 5672", ttype: amqp_port_t}
+        - {what: TCP port 2049, look: "semanage port -l | grep -w 2049", ttype: nfs_port_t}
+    dir: {pool: dir}
+    top: [/srv, /opt, ""]
+    root: {text: "@top@/@dir@"}
+    type: [httpd_sys_content_t, httpd_sys_rw_content_t, samba_share_t, public_content_t, public_content_rw_t]
+  text: |
+    On node1:
+
+    1. Write two SELinux types into the file /root/@note@.txt, one per line and
+       nothing else:
+         - first line: the type that the process @pname@ runs with
+         - second line: the type of @what@
+    2. The directory @root@ and everything in it, now and in the future, must
+       have the SELinux type @type@. This must
+       survive a relabel of the file system.
+  setup:
+    node1: |
+      mkdir -p @root@/docs
+      echo one > @root@/first.txt
+      echo two > @root@/docs/second.txt
+      restorecon -R @root@
+  checks:
+    - name: "the first line of /root/@note@.txt is the type of @pname@"
+      run: |
+        [ -f /root/@note@.txt ] || fail "/root/@note@.txt does not exist"
+        l=$(grep -v '^\s*$' /root/@note@.txt | sed -n 1p | tr -d ' \t\r')
+        [ "$l" = @ptype@ ] || fail "first line: '$l'"
+      why: |
+        A context has four parts, user:role:type:level, and the type is the third. For
+        processes most commands take -Z: `ps -eZ`. The type of the running process
+        (..._t) is not the type of its program file (..._exec_t).
+    - name: "the second line is the type of @what@"
+      run: |
+        l=$(grep -v '^\s*$' /root/@note@.txt 2>/dev/null | sed -n 2p | tr -d ' \t\r')
+        [ "$l" = @ttype@ ] || fail "second line: '$l'"
+      why: |
+        Files show their context with `ls -Z`. Ports have no file to look at: the policy
+        has a table, `semanage port -l`. A port can be inside a broad range such as
+        unreserved_port_t as well; the specific entry is the one that counts.
+    - name: "@root@ and its contents have the type @type@"
+      run: |
+        [ -f @root@/first.txt ] && [ -f @root@/docs/second.txt ] || fail "files in @root@ are missing"
+        find @root@ -printf '%Z %p\n' | while read -r c p; do
+          t=$(echo "$c" | cut -d: -f3)
+          [ "$t" = @type@ ] || { echo "$p has type $t"; exit 1; }
+        done || exit 1
+      why: |
+        A rule in the policy changes no file by itself; it says what the label should be.
+        A second command goes through the files and applies it. `ls -lRZ @root@` shows the
+        labels now, `matchpathcon @root@/first.txt` what the policy expects.
+    - name: a rule gives @type@ to everything under @root@
+      run: |
+        for f in @root@ @root@/first.txt @root@/docs/second.txt @root@/later/new.txt; do
+          t=$(matchpathcon -n $f | cut -d: -f3)
+          [ "$t" = @type@ ] || fail "the policy expects ${t:-nothing} for $f"
+        done
+      why: |
+        A label set with chcon has no rule behind it. `semanage fcontext -l -C` lists the
+        rules added on this machine. The path in a rule is a regular expression that has
+        to match the whole path: a bare directory name covers the directory only, not what
+        is in it. semanage-fcontext(8) has an example with the usual ending.
+  hints:
+    - "-Z shows contexts: ps -eZ, ls -Z, id -Z. For ports: semanage port -l."
+    - "semanage fcontext -a adds a rule, restorecon -R applies it. `man semanage-fcontext` ends with an example."
+    - "The pattern is '@root@(/.*)?' with quotes: the directory itself, and optionally a slash and anything after it."
+  solve:
+    node1: |
+      ps -eZ | grep @pname@
+      @look@
+      printf '@ptype@\n@ttype@\n' > /root/@note@.txt
+      semanage fcontext -a -t @type@ '@root@(/.*)?'
+      restorecon -Rv @root@
+  explain: |
+    ps -eZ, ls -Z and semanage port -l are the three places to read types.
+    semanage fcontext -a stores the rule, restorecon applies it, in that
+    order. Verify both halves: ls -lRZ @root@ shows the labels,
+    matchpathcon @root@/anything shows what the rule says. New files usually
+    take the type of the directory they are created in, files that are moved
+    in keep their old one, and the rule is what restorecon goes by.
+  also:
+    - name: two rules, one for the directory and one for the contents
+      do:
+        node1: |
+          ps -o label= -C @pname@ | head -1 | cut -d: -f3 > /root/@note@.txt
+          echo '@ttype@' >> /root/@note@.txt
+          semanage fcontext -a -f d -t @type@ '@root@'
+          semanage fcontext -a -t @type@ '@root@/.*'
+          restorecon -RF @root@
+  mistakes:
+    - name: chcon, and the type of the program file instead of the process
+      do:
+        node1: |
+          stat -c %C $(readlink -f $(command -v @pname@)) | cut -d: -f3 > /root/@note@.txt
+          echo 'system_u:object_r:@ttype@:s0' >> /root/@note@.txt
+          chcon -R -t @type@ @root@
+      fails: [the first line, the second line is, a rule gives]
+    - name: a rule for the directory only
+      do:
+        node1: |
+          printf '@ptype@\n@ttype@\n' > /root/@note@.txt
+          semanage fcontext -a -t @type@ '@root@'
+          restorecon -R @root@
+      fails: [and its contents have the type, a rule gives]
+    - name: the rule never applied
+      do:
+        node1: |
+          printf '@ptype@\n@ttype@\n' > /root/@note@.txt
+          semanage fcontext -a -t @type@ '@root@(/.*)?'
+      fails: [and its contents have the type]
 
 - id: sec-selinux-mode
   domain: security
   title: Set the SELinux mode
   minutes: 3
   watch: [selinux1]
+  uses: [selinux-mode, httpd, "{{if eq .start \"karg\"}}grub{{end}}"]
+  vars:
+    case:
+      rows:
+        - {want: enforcing, start: both}
+        - {want: enforcing, start: config}
+        - {want: enforcing, start: disabled}
+        - {want: enforcing, start: karg}
+        - {want: permissive, start: clean}
+    Want: {text: "{{if eq .want \"enforcing\"}}Enforcing{{else}}Permissive{{end}}"}
+    num: {text: "{{if eq .want \"enforcing\"}}1{{else}}0{{end}}"}
   text: |
-    SELinux on node1 is in permissive mode, now and in its configuration.
-    Make it enforcing, now and after every reboot.
+    {{if eq .want "enforcing"}}SELinux on node1 is not enforcing{{if eq .start "config"}} after a reboot{{else}} now, and would not be after a reboot{{end}}.
+    Make it enforcing, now and after every reboot.{{else}}SELinux on node1 is in enforcing mode. Make it permissive, now and after
+    every reboot.{{end}}
   setup:
     node1: |
-      sed -i 's/^SELINUX=.*/SELINUX=permissive/' /etc/selinux/config
-      setenforce 0
+      {{if eq .start "both" "config"}}sed -i 's/^SELINUX=.*/SELINUX=permissive/' /etc/selinux/config{{end}}
+      {{if eq .start "disabled"}}sed -i 's/^SELINUX=.*/SELINUX=disabled/' /etc/selinux/config{{end}}
+      {{if eq .start "karg"}}grubby --update-kernel=ALL --args=enforcing=0{{end}}
+      {{if eq .start "both" "disabled" "karg"}}setenforce 0{{end}}
   checks:
-    - name: SELinux is enforcing right now
+    - name: SELinux is @want@ right now
       run: |
-        [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
-    - name: /etc/selinux/config says enforcing
+        [ "$(getenforce)" = @Want@ ] || fail "getenforce says $(getenforce)"
+      why: |
+        `getenforce` shows the running mode. If it was right before the reboot and is
+        wrong now, only the running mode was changed; what the machine starts with is
+        decided elsewhere. `sestatus` shows both, "Current mode" and "Mode from config
+        file".
+    - name: the next boot will be @want@ too
       run: |
-        grep -Eq '^SELINUX=enforcing\s*$' /etc/selinux/config || fail "$(grep ^SELINUX= /etc/selinux/config)"
+        c=$(sed -n 's/^SELINUX=\([a-z]*\)[[:space:]]*$/\1/p' /etc/selinux/config | tail -1)
+        why="/etc/selinux/config says '$c'"
+        a=$(grubby --info=DEFAULT | sed -n 's/^args=//p' | tr -d '"')
+        for w in $a; do
+          case $w in
+            enforcing=1) c=enforcing; why="$why, the kernel argument $w";;
+            enforcing=0) c=permissive; why="$why, the kernel argument $w";;
+            selinux=0) c=disabled; why="$why, the kernel argument $w"; break;;
+          esac
+        done
+        [ "$c" = @want@ ] || fail "$why"
+      why: |
+        The mode at boot is the SELINUX= line in /etc/selinux/config, unless the kernel
+        command line overrides it with enforcing= or selinux=. If the file looks right and
+        the machine still starts in the wrong mode, read `cat /proc/cmdline` and
+        `grubby --info=DEFAULT`.
   hints:
-    - "setenforce 1 changes the running mode. The mode at boot is SELINUX= in /etc/selinux/config."
+    - "setenforce @num@ changes the running mode. The mode at boot is SELINUX= in /etc/selinux/config."
+    - "{{if eq .start \"karg\"}}The file is right already. Something else overrides it: cat /proc/cmdline after a reboot, or grubby --info=ALL now.{{end}}"
+    - "{{if eq .start \"karg\"}}grubby --update-kernel=ALL --remove-args=enforcing=0{{end}}"
   solve:
     node1: |
-      setenforce 1
-      sed -i 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config
+      setenforce @num@
+      {{if eq .start "karg"}}grubby --update-kernel=ALL --remove-args=enforcing=0{{else}}sed -i 's/^SELINUX=.*/SELINUX=@want@/' /etc/selinux/config{{end}}
   explain: |
     getenforce and sestatus show the current mode. setenforce 0/1 switches
     between permissive and enforcing until the next boot. Going to or from
     `disabled` needs a reboot (and coming back triggers a full relabel).
-    For one boot, the kernel arguments enforcing=0 or selinux=0 override
-    the file.
+    The kernel arguments enforcing=0 or selinux=0 override the file{{if eq .start "karg"}}, which
+    is what happened here: grubby --info=ALL shows the arguments of every
+    boot entry{{end}}.
+    Edit /etc/selinux/config itself: /etc/sysconfig/selinux is a link to it,
+    and `sed -i` on the link replaces the link and leaves the real file alone.
+  also:
+    - name: the file edited through the link, setenforce by name
+      when: start!=karg
+      do:
+        node1: |
+          sed -i --follow-symlinks 's/^SELINUX=.*/SELINUX=@want@/' /etc/sysconfig/selinux
+          setenforce @Want@
+  mistakes:
+    - name: setenforce only
+      do:
+        node1: |
+          setenforce @num@
+      fails: [right now, the next boot]
+    - name: sed -i on the link /etc/sysconfig/selinux
+      when: start!=karg
+      do:
+        node1: |
+          setenforce @num@
+          sed -i 's/^SELINUX=.*/SELINUX=@want@/' /etc/sysconfig/selinux
+      fails: [right now, the next boot]
 
 - id: sec-selinux-boolean
   domain: security
   title: Set SELinux booleans
   minutes: 4
   watch: [selinux3]
+  uses: ["{{if eq .b1 \"httpd_can_network_connect\" \"httpd_enable_homedirs\"}}httpd{{end}}"]
+  vars:
+    first:
+      rows:
+        - {b1: httpd_can_network_connect, t1: "the web server may open network connections to any port"}
+        - {b1: httpd_can_sendmail, t1: "the web server may send mail"}
+        - {b1: httpd_enable_homedirs, t1: "the web server may go into users' home directories"}
+        - {b1: httpd_use_nfs, t1: "the web server may serve files that are on NFS"}
+        - {b1: httpd_can_network_connect_db, t1: "the web server may connect to database servers, but not to everything"}
+    second:
+      rows:
+        - {b2: use_nfs_home_dirs, v2: "on", o2: "off", t2: "users' home directories may be on NFS"}
+        - {b2: use_samba_home_dirs, v2: "on", o2: "off", t2: "users' home directories may be on a Samba share"}
+        - {b2: samba_enable_home_dirs, v2: "on", o2: "off", t2: "the Samba server may share users' home directories"}
+        - {b2: ftpd_full_access, v2: "on", o2: "off", t2: "the FTP server has full access to the files on this machine"}
+        - {b2: httpd_enable_cgi, v2: "off", o2: "on", t2: "the web server may not run CGI scripts any more"}
+        - {b2: nfs_export_all_rw, v2: "off", o2: "on", t2: "the NFS server may not export everything read-write any more"}
+    trap: ["no", "yes"]
   text: |
     On node1, change SELinux policy so that, permanently:
 
-    1. the web server is allowed to make outgoing network connections
-    2. users' home directories may be on NFS
+    1. @t1@
+    2. @t2@
 
     Both are controlled by SELinux booleans.
   setup:
     node1: |
-      setsebool -P httpd_can_network_connect off
-      setsebool -P use_nfs_home_dirs off
+      setsebool -P @b1@=off @b2@=@o2@
+      {{if eq .trap "yes"}}setsebool @b1@ on{{end}}
   checks:
-    - name: httpd_can_network_connect is on
+    - name: "@b1@ is on"
       run: |
-        [ "$(getsebool httpd_can_network_connect | awk '{print $3}')" = on ] || fail "$(getsebool httpd_can_network_connect)"
-    - name: use_nfs_home_dirs is on
+        [ "$(getsebool @b1@ | awk '{print $3}')" = on ] || fail "$(getsebool @b1@)"
+      why: |
+        `getsebool -a | grep httpd` lists the switches for the web server. The names say
+        what they allow; `semanage boolean -l` adds a short description. If it was on
+        before the reboot, it was only set for the running system.
+    - name: "@b2@ is @v2@"
       run: |
-        [ "$(getsebool use_nfs_home_dirs | awk '{print $3}')" = on ] || fail "$(getsebool use_nfs_home_dirs)"
+        [ "$(getsebool @b2@ | awk '{print $3}')" = @v2@ ] || fail "$(getsebool @b2@)"
+      why: |
+        Search the list by the service or the thing that is meant, for example
+        `getsebool -a | grep -e nfs -e samba -e ftpd -e cgi`. Read the task for the
+        direction as well: some booleans are on by default and have to go off.
     - name: both are stored permanently
       run: |
-        for b in httpd_can_network_connect use_nfs_home_dirs; do
-          semanage boolean -l | awk -v b=$b '$1==b' | grep -Eq '\(\s*on\s*,\s*on\s*\)' || fail "$b: $(semanage boolean -l | awk -v b=$b '$1==b{print $2,$3,$4}') (current, default)"
+        l=$(semanage boolean -l)
+        for b in @b1@=on @b2@=@v2@; do
+          echo "$l" | awk -v b=${b%=*} '$1==b' | grep -Eq "\(\s*${b#*=}\s*,\s*${b#*=}\s*\)" || fail "${b%=*}: $(echo "$l" | awk -v b=${b%=*} '$1==b' | grep -o '([^)]*)') (current, stored)"
         done
+      why: |
+        A boolean has a current value and a stored one. `getsebool` only shows the first;
+        `semanage boolean -l` shows (current, stored). Without the right option, setsebool
+        changes the current value alone. See setsebool(8).
   hints:
     - "getsebool -a | grep httpd lists the booleans with their state; semanage boolean -l adds a description of each."
     - "setsebool NAME on lasts until reboot. There is a flag that writes it to the policy store."
   solve:
     node1: |
-      setsebool -P httpd_can_network_connect on
-      setsebool -P use_nfs_home_dirs on
+      setsebool -P @b1@ on
+      setsebool -P @b2@ @v2@
   explain: |
+    1 is @b1@, 2 is @b2@.
     Without -P the boolean resets at the next boot, and the exam grades after
-    a reboot. `semanage boolean -l | grep NAME` shows (current, default):
-    both must say on. To find the right boolean, grep the list for the
+    a reboot. `semanage boolean -l | grep NAME` shows (current, stored):
+    both must be right. To find the boolean, grep the list for the
     service name, or let `sealert -a /var/log/audit/audit.log` suggest it
     from a denial.
+  also:
+    - name: with semanage
+      do:
+        node1: |
+          semanage boolean -m --on @b1@
+          semanage boolean -m --@v2@ @b2@
+  mistakes:
+    - name: without -P
+      do:
+        node1: |
+          setsebool @b1@ on
+          setsebool @b2@ @v2@
+      fails: ["@b1@ is on", "@b2@ is @v2@", both are stored permanently]
+    - name: one -P, and the other switched the wrong way
+      do:
+        node1: |
+          setsebool -P @b1@ on
+          setsebool -P @b2@ @o2@
+      fails: ["@b2@ is @v2@", both are stored permanently]
+
+- id: sec-firewall-only
+  domain: security
+  title: Let only certain machines or zones reach a service
+  minutes: 6
+  watch: [firewall2]
+  vars:
+    mode: [source, zone]
+    form: [service, port]
+    svc:
+      rows:
+        - {name: mysql, sport: 3306}
+        - {name: git, sport: 9418}
+        - {name: amqp, sport: 5672}
+        - {name: elasticsearch, sport: 9200}
+        - {name: zabbix-agent, sport: 10050}
+    tport: {pick: [6500, 7443, 8500, 9500, 9600, 12000], unique: port}
+    range:                    # last numbers of addresses inside and just outside
+      rows:
+        - {src: 172.25.250.11, inside: "11", outside: "9 12 240"}
+        - {src: 172.25.250.8/29, inside: "9 11 15", outside: "7 16 240"}
+        - {src: 172.25.250.0/28, inside: "9 11 14", outside: "16 100 240"}
+    zone: [internal, work, home, dmz]
+    port: {text: "{{if eq .form \"service\"}}@sport@{{else}}@tport@{{end}}"}
+    what: {text: "{{if eq .form \"service\"}}the service @name@ (TCP port @sport@){{else}}TCP port @tport@{{end}}"}
+    opt: {text: "{{if eq .form \"service\"}}service=@name@{{else}}port=@tport@/tcp{{end}}"}
+    rich: {text: "{{if eq .form \"service\"}}service name=\"@name@\"{{else}}port port=\"@tport@\" protocol=\"tcp\"{{end}}"}
+  text: |
+    The firewall on node1 lets every machine reach @what@.
+
+    {{if eq .mode "source"}}Change that: only {{if eq .src "172.25.250.11"}}the machine with the address @src@ (node2){{else}}machines in @src@ (node2 is one of them){{end}}
+    may reach it. For everybody else it is closed.{{else}}Change that: @what@ is
+    allowed in the zone "@zone@" and in no other zone. Do not move interfaces
+    or sources between zones.{{end}}
+
+    Everything else in the firewall stays as it is. The change is in effect now
+    and after a reboot. (Nothing listens on that port yet, so a permitted
+    connection ends in "Connection refused".)
+  setup:
+    node1: |
+      firewall-cmd -q --permanent --add-@opt@
+      firewall-cmd -q --add-@opt@
+  checks:
+    - name: "@src@ is let through to port @port@"
+      when: mode=source
+      node: node2
+      run: |
+        probe=$(cat <<'EOF'
+        import errno, socket, sys
+        def reaches(src, port, udp):  # an answer from the closed port counts: the firewall let it through
+            for attempt in range(4 if udp else 2):
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+                s.settimeout(1.5 if udp else 4); s.bind((src, 0))
+                s.setsockopt(socket.IPPROTO_IP, 11, 0 if udp else 1)  # IP_RECVERR
+                try:
+                    s.connect(("172.25.250.10", port))
+                    if udp: s.send(b"x"); s.recv(512)
+                    return True
+                except socket.timeout: continue
+                except OSError as e:
+                    if e.errno != errno.ECONNREFUSED: return False
+                    if udp: return True
+                    try: s.recvmsg(1, 512, socket.MSG_ERRQUEUE); return False  # refused by a firewall rule, not by the port
+                    except OSError: return True
+            return False
+        bad = []
+        for spec in sys.argv[3:]:
+            ports, proto = spec.split("/"); a, _, b = ports.partition("-")
+            bad += ["%d/%s" % (p, proto) for p in range(int(a), int(b or a) + 1)
+                    if reaches(sys.argv[1], p, proto == "udp") != (sys.argv[2] == "open")]
+        print(" ".join(bad)); sys.exit(len(bad) > 0)
+        EOF
+        )
+        trap 'for n in @inside@; do [ $n = 11 ] || ip addr del 172.25.250.$n/24 dev eth1 2>/dev/null; done' EXIT
+        for n in @inside@; do
+          [ $n = 11 ] || ip addr add 172.25.250.$n/24 dev eth1 2>/dev/null
+          python3 -c "$probe" 172.25.250.$n open @port@/tcp >/dev/null || fail "172.25.250.$n is not let through to port @port@"
+        done
+      why: |
+        A rule for one source is either a rich rule (`firewall-cmd --list-rich-rules`,
+        firewalld.richlanguage(5)) or a zone that the source is bound to
+        (`--get-active-zones`) and that allows the port. Compare the address and the part
+        after the slash with the task, and look at the permanent configuration too.
+    - name: "nobody outside @src@ is let through"
+      when: mode=source
+      node: node2
+      run: |
+        probe=$(cat <<'EOF'
+        import errno, socket, sys
+        def reaches(src, port, udp):  # an answer from the closed port counts: the firewall let it through
+            for attempt in range(4 if udp else 2):
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+                s.settimeout(1.5 if udp else 4); s.bind((src, 0))
+                s.setsockopt(socket.IPPROTO_IP, 11, 0 if udp else 1)  # IP_RECVERR
+                try:
+                    s.connect(("172.25.250.10", port))
+                    if udp: s.send(b"x"); s.recv(512)
+                    return True
+                except socket.timeout: continue
+                except OSError as e:
+                    if e.errno != errno.ECONNREFUSED: return False
+                    if udp: return True
+                    try: s.recvmsg(1, 512, socket.MSG_ERRQUEUE); return False  # refused by a firewall rule, not by the port
+                    except OSError: return True
+            return False
+        bad = []
+        for spec in sys.argv[3:]:
+            ports, proto = spec.split("/"); a, _, b = ports.partition("-")
+            bad += ["%d/%s" % (p, proto) for p in range(int(a), int(b or a) + 1)
+                    if reaches(sys.argv[1], p, proto == "udp") != (sys.argv[2] == "open")]
+        print(" ".join(bad)); sys.exit(len(bad) > 0)
+        EOF
+        )
+        trap 'for n in @outside@; do [ $n = 11 ] || ip addr del 172.25.250.$n/24 dev eth1 2>/dev/null; done' EXIT
+        for n in @outside@; do
+          [ $n = 11 ] || ip addr add 172.25.250.$n/24 dev eth1 2>/dev/null
+          python3 -c "$probe" 172.25.250.$n closed @port@/tcp >/dev/null || fail "172.25.250.$n is let through to port @port@"
+        done
+      why: |
+        The task says "only". Something still allows the port for this address: the
+        original rule in the default zone, or a source that is wider than asked (`ipcalc
+        172.25.250.0/28` prints the first and last address of a network). Go through
+        `firewall-cmd --list-all` and `firewall-cmd --list-all-zones`.
+    - name: nothing else was opened for node2
+      when: mode=source
+      node: node2
+      run: |
+        probe=$(cat <<'EOF'
+        import errno, socket, sys
+        def reaches(src, port, udp):  # an answer from the closed port counts: the firewall let it through
+            for attempt in range(4 if udp else 2):
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+                s.settimeout(1.5 if udp else 4); s.bind((src, 0))
+                s.setsockopt(socket.IPPROTO_IP, 11, 0 if udp else 1)  # IP_RECVERR
+                try:
+                    s.connect(("172.25.250.10", port))
+                    if udp: s.send(b"x"); s.recv(512)
+                    return True
+                except socket.timeout: continue
+                except OSError as e:
+                    if e.errno != errno.ECONNREFUSED: return False
+                    if udp: return True
+                    try: s.recvmsg(1, 512, socket.MSG_ERRQUEUE); return False  # refused by a firewall rule, not by the port
+                    except OSError: return True
+            return False
+        bad = []
+        for spec in sys.argv[3:]:
+            ports, proto = spec.split("/"); a, _, b = ports.partition("-")
+            bad += ["%d/%s" % (p, proto) for p in range(int(a), int(b or a) + 1)
+                    if reaches(sys.argv[1], p, proto == "udp") != (sys.argv[2] == "open")]
+        print(" ".join(bad)); sys.exit(len(bad) > 0)
+        EOF
+        )
+        python3 -c "$probe" 172.25.250.11 closed 6099/tcp >/dev/null || fail "node2 is let through to port 6099 as well"
+      why: |
+        A source bound to a zone is handled by that zone for all its traffic, and the zone
+        "trusted" accepts everything. Look at the zone node2 lands in:
+        `firewall-cmd --get-active-zones`, then --zone=NAME --list-all.
+    - name: node2 still reaches node1 with ssh
+      node: node2
+      run: |
+        timeout 8 bash -c 'exec 3<>/dev/tcp/172.25.250.10/22 && head -c 4 <&3' 2>/dev/null | grep -q SSH || fail "node2 no longer reaches port 22"
+      why: |
+        This worked at the start. Either ssh was removed from the default zone, or node2 is
+        now handled by a zone that does not allow it: a source bound to a zone follows
+        that zone for all its traffic. `firewall-cmd --get-active-zones` shows which one.
+    - name: the zone @zone@ allows it, and no other zone
+      when: mode=zone
+      run: |
+        python3 - <<'EOF' || exit 1
+        import sys
+        from firewall.client import FirewallClient
+        from firewall.core.rich import Rich_Accept, Rich_Drop, Rich_Port, Rich_Protocol, Rich_Reject, Rich_Rule, Rich_Service
+        fw = FirewallClient()
+        def covers(ports):
+            for p, proto in ports:
+                a, _, b = str(p).partition("-")
+                if proto == "tcp" and int(a) <= @port@ <= int(b or a): return True
+            return False
+        def service(name):
+            s = fw.getServiceSettings(name)
+            return covers(s.getPorts()) or any(service(i) for i in s.getIncludes())
+        def matches(e):
+            if isinstance(e, Rich_Service): return service(e.name)
+            if isinstance(e, Rich_Port): return covers([(e.port, e.protocol)])
+            if isinstance(e, Rich_Protocol): return e.value == "tcp"
+            return e is None
+        def allows(zone):  # for everybody, for anybody
+            z, steps = fw.getZoneSettings(zone), []
+            for r in (Rich_Rule(rule_str=s) for s in z.getRichRules()):
+                if r.family != "ipv6" and matches(r.element) and isinstance(r.action, (Rich_Accept, Rich_Drop, Rich_Reject)):
+                    ok = isinstance(r.action, Rich_Accept)
+                    steps.append((r.priority, ok, r.source is not None or r.destination is not None))
+            if any(service(s) for s in z.getServices()) or covers(z.getPorts()) or "tcp" in z.getProtocols():
+                steps.append((0, True, False))
+            if z.getTarget() == "ACCEPT": steps.append((99999, True, False))
+            some = refused = False
+            for _, ok, limited in sorted(steps):
+                if ok: some = True
+                if not limited: return ok and not refused, some
+                if not ok: refused = True
+            return False, some
+        if not allows("@zone@")[0]:
+            print("the zone @zone@ does not allow port @port@/tcp for everybody"); sys.exit(1)
+        more = [z for z in fw.getZones() if z not in ("@zone@", "trusted") and allows(z)[1]]
+        if more: print("port @port@/tcp is also allowed in:", " ".join(more)); sys.exit(1)
+        EOF
+      why: |
+        Each zone has its own services, ports and rich rules, and a command without --zone
+        acts on the default zone. Allowing something in one zone does not take it away from
+        another. `firewall-cmd --list-all-zones` shows all of them; a port can also be
+        open as part of a range.
+    - name: ssh and eth1 are still in the default zone
+      run: |
+        s=$(firewall-cmd --list-services)
+        echo "$s" | tr ' ' '\n' | grep -qx ssh || fail "ssh is no longer allowed in the default zone: $s"
+        {{if eq .mode "zone"}}z=$(firewall-cmd --get-zone-of-interface=eth1 2>&1)
+        [ "$z" = "$(firewall-cmd --get-default-zone)" ] || fail "eth1 is now in: $z"
+        z=$(firewall-cmd --zone=@zone@ --list-services)
+        echo "$z" | tr ' ' '\n' | grep -qx ssh || fail "@zone@ no longer allows ssh: $z"{{end}}
+      why: |
+        Only one permission was to be changed. `firewall-cmd --list-all` shows the default
+        zone; ssh was allowed there, and eth1 used it, at the start.
+    - name: the permanent configuration is the same as the running one
+      run: |
+        python3 - <<'EOF' || exit 1
+        import subprocess, sys
+        def conf(*opts):
+            zone, out = "", set()
+            for line in subprocess.run(["firewall-cmd", *opts, "--list-all-zones"], capture_output=True, text=True).stdout.splitlines():
+                if line[:1].strip(): zone = line.split()[0]
+                elif line.strip() and not line.strip().startswith("interfaces:"):
+                    key, *rest = line.split()
+                    out.add((zone, " ".join([key, *(sorted(rest) if key.endswith(":") else rest)])))
+            return out
+        run, perm = conf(), conf("--permanent")
+        if not run: print("firewalld is not running"); sys.exit(1)
+        if run != perm:
+            show = lambda s: "; ".join(z + " " + l for z, l in sorted(s)) or "nothing"
+            print("only running:", show(run - perm)); print("only permanent:", show(perm - run)); sys.exit(1)
+        EOF
+      why: |
+        The running firewall and the permanent configuration are changed separately, and
+        only the permanent one is there after a reboot. Compare
+        `firewall-cmd --list-all-zones` with the same command plus --permanent.
+  hints:
+    - "Two steps: take the permission for everybody away, and add the narrow one."
+    - "{{if eq .mode \"source\"}}A rich rule names a source and a service or port: man firewalld.richlanguage, section EXAMPLES. Or bind the source to another zone and allow it there.{{else}}--zone=@zone@ makes a command act on that zone; without it the default zone is changed.{{end}}"
+    - "{{if eq .mode \"source\"}}--add-rich-rule='rule family=\"ipv4\" source address=\"@src@\" ... accept'{{else}}--remove-@opt@ for the default zone, --zone=@zone@ --add-@opt@ for the other.{{end}} Both with --permanent, then --reload."
+  solve:
+    node1: |
+      firewall-cmd --permanent --remove-@opt@
+      {{if eq .mode "source"}}firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="@src@" @rich@ accept'{{else}}firewall-cmd --permanent --zone=@zone@ --add-@opt@{{end}}
+      firewall-cmd --reload
+  explain: |
+    {{if eq .mode "source"}}A rich rule adds a condition to a permission. The same can be done with
+    zones: bind the source to a zone (--zone=internal --add-source=@src@)
+    and allow the port there. Remember that all traffic from that source then
+    follows that zone, not only this port.{{else}}A permission belongs to a zone, and a packet is handled by exactly one zone:
+    the one its source is bound to, else the one of its interface. So a
+    service in @zone@ is open only to what lands in @zone@
+    (firewall-cmd --get-active-zones).{{end}}
+    Allow rules add up, which is why the old one had to go. Seen from
+    another machine: "No route to host" is the firewall, "Connection
+    refused" means the packet got through and nothing listens there.
+  also:
+    - name: the source bound to another zone
+      when: mode=source
+      do:
+        node1: |
+          firewall-cmd --remove-@opt@
+          firewall-cmd --zone=internal --add-source=@src@
+          firewall-cmd --zone=internal --add-port=@port@/tcp
+          firewall-cmd --runtime-to-permanent
+    - name: changed at runtime, then runtime-to-permanent
+      when: mode=zone
+      do:
+        node1: |
+          firewall-cmd --zone=@zone@ --add-@opt@
+          firewall-cmd --zone=$(firewall-cmd --get-default-zone) --remove-@opt@
+          firewall-cmd --runtime-to-permanent
+    - name: a rich rule for the port in the zone
+      when: mode=zone
+      do:
+        node1: |
+          firewall-cmd --permanent --remove-@opt@
+          firewall-cmd --permanent --zone=@zone@ --add-rich-rule='rule family="ipv4" port port="@port@" protocol="tcp" accept'
+          firewall-cmd --reload
+    - name: "everybody else {{if eq .form \"service\"}}dropped{{else}}rejected{{end}} with a rich rule"
+      when: mode=source
+      do:
+        node1: |
+          firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source NOT address="@src@" port port="@port@" protocol="tcp" {{if eq .form "service"}}drop{{else}}reject{{end}}'
+          firewall-cmd --reload
+  mistakes:
+    - name: the narrow rule added, the wide one left in place
+      do:
+        node1: |
+          {{if eq .mode "source"}}firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="@src@" @rich@ accept'{{else}}firewall-cmd --permanent --zone=@zone@ --add-@opt@{{end}}
+          firewall-cmd --reload
+      fails: ["{{if eq .mode \"source\"}}nobody outside{{else}}and no other zone{{end}}"]
+    - name: runtime only
+      do:
+        node1: |
+          firewall-cmd --remove-@opt@
+          {{if eq .mode "source"}}firewall-cmd --add-rich-rule='rule family="ipv4" source address="@src@" @rich@ accept'{{else}}firewall-cmd --zone=@zone@ --add-@opt@{{end}}
+      fails: ["{{if eq .mode \"source\"}}nobody outside{{else}}and no other zone{{end}}"]
+    - name: the source bound to the trusted zone
+      when: mode=source
+      do:
+        node1: |
+          firewall-cmd --permanent --remove-@opt@
+          firewall-cmd --permanent --zone=trusted --add-source=@src@
+          firewall-cmd --reload
+      fails: [nothing else was opened]
+    - name: a network that is too wide
+      when: src=172.25.250.0/28, mode=source
+      do:
+        node1: |
+          firewall-cmd --permanent --remove-@opt@
+          firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="172.25.250.0/25" @rich@ accept'
+          firewall-cmd --reload
+      fails: [nobody outside]
+    - name: also allowed in another zone, by a rich rule
+      when: mode=zone
+      do:
+        node1: |
+          firewall-cmd --permanent --remove-@opt@
+          firewall-cmd --permanent --zone=@zone@ --add-@opt@
+          firewall-cmd --permanent --zone=external --add-rich-rule='rule port port="@port@" protocol="tcp" accept'
+          firewall-cmd --reload
+      fails: [and no other zone]
+    - name: also allowed in another zone, as part of a range
+      when: mode=zone
+      do:
+        node1: |
+          firewall-cmd --permanent --remove-@opt@
+          firewall-cmd --permanent --zone=@zone@ --add-@opt@
+          firewall-cmd --permanent --zone=external --add-port=3000-13000/tcp
+          firewall-cmd --reload
+      fails: [and no other zone]
 
 - id: sec-ssh-keys
   domain: security
+  nodes: [node1, node2]
   title: Set up key-based ssh authentication
   minutes: 6
   watch: [openssh]
+  vars:
+    u1: {pool: user}
+    u2: {pool: user}
+    who: [same, other]
+    ru: {text: "{{if eq .who \"same\"}}@u1@{{else}}@u2@{{end}}"}
+    pw: {pool: password}
+    key:
+      rows:
+        - {kdesc: an Ed25519 key, kopt: "-t ed25519", kfile: id_ed25519, kre: "^256 .*[(]ED25519[)]$", other: "-t ecdsa -f ~/.ssh/id_ecdsa"}
+        - {kdesc: an RSA key of 4096 bits, kopt: "-t rsa -b 4096", kfile: id_rsa, kre: "^4096 .*[(]RSA[)]$", other: "-t rsa -f ~/.ssh/id_rsa"}
+        - {kdesc: an ECDSA key of 521 bits, kopt: "-t ecdsa -b 521", kfile: id_ecdsa, kre: "^521 .*[(]ECDSA[)]$", other: "-t ecdsa -f ~/.ssh/id_ecdsa"}
   text: |
-    The user devops exists on node1 and on node2 with the password
-    "devops123".
+    The user @u1@ exists on node1 and the user @ru@ on node2, both with the
+    password "@pw@".
 
-    Set things up so that devops on node1 can run
-        ssh devops@node2.lab.example.com
-    and get a shell without being asked for a password.
+    Set things up so that @u1@ on node1 can run
+        ssh @ru@@node2.lab.example.com
+    and get a shell without being asked for a password or a passphrase. Use
+    @kdesc@.
   setup:
     node1: |
-      id devops >/dev/null 2>&1 || useradd devops
-      echo devops:devops123 | chpasswd
-      rm -rf /home/devops/.ssh
+      id @u1@ >/dev/null 2>&1 || useradd @u1@
+      echo @u1@:@pw@ | chpasswd
+      # What the solution does by hand, for the unattended test of this task.
+      cat > /etc/lab-agent/keys-unattended <<'EOF'
+      printf '#!/bin/sh\necho @pw@\n' > /tmp/askpass; chmod 755 /tmp/askpass
+      runuser -l @u1@ -c 'ssh-keygen -q @kopt@ -N "" -f ~/.ssh/@kfile@
+        SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force ssh-copy-id -o StrictHostKeyChecking=no @ru@@node2.lab.example.com' >/dev/null 2>&1
+      rm -f /tmp/askpass
+      EOF
     node2: |
-      id devops >/dev/null 2>&1 || useradd devops
-      echo devops:devops123 | chpasswd
-      rm -rf /home/devops/.ssh
+      id @ru@ >/dev/null 2>&1 || useradd @ru@
+      echo @ru@:@pw@ | chpasswd
   checks:
-    - name: devops on node1 has a key pair
+    - name: "@u1@ on node1 has @kdesc@"
       run: |
-        ls /home/devops/.ssh/id_*.pub >/dev/null 2>&1 || fail "no public key in /home/devops/.ssh"
-    - name: devops logs in to node2 with the key, no password
+        found=
+        for f in /home/@u1@/.ssh/*.pub; do
+          [ -f "$f" ] || continue
+          k=$(ssh-keygen -lf "$f" 2>/dev/null); found="$found $(echo "$k" | awk '{print $1, $NF}')"
+          ! echo "$k" | grep -Eq '@kre@' || exit 0
+        done
+        fail "public keys in /home/@u1@/.ssh:${found:- none}"
+      why: |
+        The key pair belongs to the user who logs in, so it is made as @u1@ and
+        lands in that user's ~/.ssh, not in root's. `ssh-keygen -l -f FILE.pub` shows the
+        length and the type; ssh-keygen(1) lists the options for both.
+    - name: "@u1@ logs in to node2 as @ru@ with the key, no password"
       run: |
-        out=$(runuser -l devops -c 'ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5 devops@node2.lab.example.com "id -un; hostname -s"' 2>&1)
-        [ "$(echo "$out" | tr '\n' ' ')" = "devops node2 " ] || fail "ssh as devops: $(echo "$out" | tail -1)"
-    - name: the key on node2 belongs to devops with safe permissions
+        out=$(runuser -l @u1@ -c 'ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 @ru@@node2.lab.example.com "id -un; hostname -s"' 2>&1)
+        [ "$(echo "$out" | tail -2 | tr '\n' ' ')" = "@ru@ node2 " ] || fail "ssh as @u1@: $(echo "$out" | tail -1)"
+      why: |
+        "Permission denied (publickey,password)" means that no key was accepted. `ssh -v`
+        shows which keys are offered. On node2 the public half must be a line in
+        ~@ru@/.ssh/authorized_keys, and neither the home directory nor ~/.ssh may be
+        writable for others; the journal of sshd on node2 names the reason.
+    - name: the login works with @kdesc@ alone
+      run: |
+        why="no private key of that kind in /home/@u1@/.ssh"
+        for f in /home/@u1@/.ssh/*.pub; do
+          ssh-keygen -lf "$f" 2>/dev/null | grep -Eq '@kre@' && [ -f "${f%.pub}" ] || continue
+          out=$(runuser -l @u1@ -c "ssh -F /dev/null -i '${f%.pub}' -o IdentitiesOnly=yes -o BatchMode=yes -o PreferredAuthentications=publickey -o StrictHostKeyChecking=no -o ConnectTimeout=10 @ru@@node2.lab.example.com id -un" 2>&1)
+          [ "$(echo "$out" | tail -1)" != @ru@ ] || exit 0
+          why="with ${f%.pub} only: $(echo "$out" | tail -1)"
+        done
+        fail "$why"
+      why: |
+        If the login works but not with this key, another key is doing the work. `ssh -v`
+        shows which one is accepted, `ssh -i FILE -o IdentitiesOnly=yes` tries a single
+        one. A key with a passphrase asks for it: `ssh-keygen -y -f FILE` prints the
+        public half without a question only if there is none.
+    - name: the key on node2 belongs to @ru@ with safe permissions
       node: node2
       run: |
-        f=/home/devops/.ssh/authorized_keys
+        f=/home/@ru@/.ssh/authorized_keys
         [ -f $f ] || fail "$f does not exist"
-        [ "$(stat -c %U $f)" = devops ] || fail "$f is owned by $(stat -c %U $f)"
-        m=$(stat -c %a $f); (( (8#$m & 8#022) == 0 )) || fail "$f has mode $m (group or others can write)"
+        [ "$(stat -c %U $f)" = @ru@ ] || fail "$f is owned by $(stat -c %U $f)"
+        for p in $f /home/@ru@/.ssh; do
+          m=$(stat -c %a $p); (( (8#$m & 8#022) == 0 )) || fail "$p has mode $m (group or others can write)"
+        done
+        ssh-keygen -lf $f 2>/dev/null | grep -Eq '@kre@' || fail "$f holds: $(ssh-keygen -lf $f 2>/dev/null | awk '{print $1, $NF}' | tr '\n' ' ')"
+      why: |
+        sshd ignores an authorized_keys file that somebody else could have written: it
+        must belong to the user, and it and ~/.ssh must not be writable for group or
+        others. `ls -la ~@ru@/.ssh` on node2 shows it. The key has to be the type that was
+        asked for.
   hints:
-    - "Work as devops (su - devops), not as root: the key has to be devops's key."
-    - "ssh-keygen creates the pair; ssh-copy-id devops@node2.lab.example.com installs the public half on the other side."
+    - "Work as @u1@ (su - @u1@), not as root: the key has to be that user's key."
+    - "ssh-keygen creates the pair (-t type, -b bits); ssh-copy-id @ru@@node2.lab.example.com installs the public half on the other side."
   solve:
     node1: |
-      # As devops:   ssh-keygen          (Enter three times)
-      #              ssh-copy-id devops@node2.lab.example.com
-      # Below: the same, with the password supplied for the unattended test.
-      runuser -l devops -c 'ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519'
-      printf '#!/bin/sh\necho devops123\n' > /tmp/askpass; chmod 755 /tmp/askpass
-      runuser -l devops -c 'SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force ssh-copy-id -o StrictHostKeyChecking=no devops@node2.lab.example.com' >/dev/null 2>&1
-      rm -f /tmp/askpass
+      # su - @u1@
+      #   ssh-keygen @kopt@        (Enter for the file name, Enter twice for no passphrase)
+      #   ssh-copy-id @ru@@node2.lab.example.com        (asks for the password, once)
+      #   ssh @ru@@node2.lab.example.com                (no longer asks)
+      bash /etc/lab-agent/keys-unattended     # the same without typing, for the lab's selftest
   explain: |
     ssh-copy-id appends the public key to ~/.ssh/authorized_keys on the
     server and sets the permissions sshd insists on: ~/.ssh mode 700,
     authorized_keys mode 600, both owned by the user. If you copy the key by
     hand and it still asks for a password, wrong permissions or a wrong
     SELinux label (restorecon -R ~/.ssh) are the usual reasons.
-    Test with: ssh -o BatchMode=yes devops@node2 true   (fails instead of
+    Test with: ssh -o BatchMode=yes @ru@@node2 true   (fails instead of
     prompting).
+  also:
+    - name: the public key appended by hand, over ssh
+      do:
+        node1: |
+          printf '#!/bin/sh\necho @pw@\n' > /tmp/askpass; chmod 755 /tmp/askpass
+          runuser -l @u1@ -c 'ssh-keygen -q @kopt@ -N "" -C "" -f ~/.ssh/@kfile@
+            export SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force
+            ssh -o StrictHostKeyChecking=no @ru@@node2.lab.example.com "mkdir -m 755 .ssh; cat >> .ssh/authorized_keys; chmod 644 .ssh/authorized_keys" < ~/.ssh/@kfile@.pub'
+          rm -f /tmp/askpass
+  mistakes:
+    - name: made and copied as root
+      do:
+        node1: |
+          mkdir -p -m 700 /root/.ssh
+          ssh-keygen -q @kopt@ -N "" -f /root/.ssh/@kfile@
+          printf '#!/bin/sh\necho @pw@\n' > /tmp/askpass; chmod 755 /tmp/askpass
+          SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force ssh-copy-id -o StrictHostKeyChecking=no @ru@@node2.lab.example.com
+          rm -f /tmp/askpass
+      fails: ["@u1@ on node1 has", with the key]
+    - name: another kind of key, authorized_keys writable for all
+      do:
+        node1: |
+          runuser -l @u1@ -c 'ssh-keygen -q @other@ -N ""'
+          printf '#!/bin/sh\necho @pw@\n' > /tmp/askpass; chmod 755 /tmp/askpass
+          runuser -l @u1@ -c 'export SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force
+            ssh-copy-id -o StrictHostKeyChecking=no @ru@@node2.lab.example.com
+            ssh @ru@@node2.lab.example.com "chmod 777 .ssh; chmod 666 .ssh/authorized_keys"'
+          rm -f /tmp/askpass
+      fails: ["@u1@ on node1 has", with the key, safe permissions]
+    - name: the login works with another key, the right kind has a passphrase
+      do:
+        node1: |
+          runuser -l @u1@ -c 'ssh-keygen -q @other@ -N ""; ssh-keygen -q @kopt@ -N "a secret" -f ~/.ssh/extra_key'
+          printf '#!/bin/sh\necho @pw@\n' > /tmp/askpass; chmod 755 /tmp/askpass
+          runuser -l @u1@ -c 'export SSH_ASKPASS=/tmp/askpass SSH_ASKPASS_REQUIRE=force
+            cat ~/.ssh/*.pub | ssh -o StrictHostKeyChecking=no @ru@@node2.lab.example.com "umask 077; mkdir -p .ssh; cat >> .ssh/authorized_keys"'
+          rm -f /tmp/askpass
+      fails: [the login works with]
+
+- id: sec-ssh-client
+  domain: security
+  nodes: [node1, node2]
+  title: Give a user a short name for an ssh connection
+  minutes: 5
+  watch: [openssh]
+  vars:
+    u1: {pool: user}
+    u2: {pool: user}
+    alias: {pool: word}
+    kfile: [lab_key, work_key, deploy_key, node2_key]
+    extra:
+      rows:
+        - {xkey: serveraliveinterval, xopt: ServerAliveInterval, xval: "30", xtext: "ssh sends a keep-alive message after 30 seconds of silence"}
+        - {xkey: serveraliveinterval, xopt: ServerAliveInterval, xval: "60", xtext: "ssh sends a keep-alive message after 60 seconds of silence"}
+        - {xkey: compression, xopt: Compression, xval: "yes", xtext: "the connection is compressed"}
+        - {xkey: connecttimeout, xopt: ConnectTimeout, xval: "15", xtext: "ssh gives up after 15 seconds if node2 does not answer"}
+  text: |
+    The user @u1@ on node1 has the private key ~/.ssh/@kfile@. The user
+    @u2@ on node2 already accepts it.
+
+    Configure the ssh client on node1 so that, when @u1@ runs just
+
+        ssh @alias@
+
+      - the connection goes to node2.lab.example.com, as the user @u2@, with
+        that key and without a password
+      - @xtext@
+  setup:
+    node2: |
+      id @u2@ >/dev/null 2>&1 || useradd @u2@
+    node1: |
+      id @u1@ >/dev/null 2>&1 || useradd @u1@
+      runuser -l @u1@ -c 'mkdir -p -m 700 ~/.ssh; ssh-keygen -q -t ed25519 -N "" -C @u1@ -f ~/.ssh/@kfile@'
+      printf '#!/bin/sh\necho redhat\n' > /etc/lab-agent/askpass; chmod 700 /etc/lab-agent/askpass
+      SSH_ASKPASS=/etc/lab-agent/askpass SSH_ASKPASS_REQUIRE=force ssh -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@172.25.250.11 \
+        'cd /home/@u2@ && mkdir -p -m 700 .ssh && cat >> .ssh/authorized_keys && chmod 600 .ssh/authorized_keys && chown -R @u2@: .ssh && restorecon -R .ssh' < /home/@u1@/.ssh/@kfile@.pub
+      rm -f /etc/lab-agent/askpass
+  checks:
+    - name: "`ssh @alias@` run by @u1@ ends up on node2 as @u2@"
+      run: |
+        out=$(runuser -l @u1@ -c 'ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 @alias@ "id -un; hostname -s"' 2>&1)
+        [ "$(echo "$out" | tail -2 | tr '\n' ' ')" = "@u2@ node2 " ] || fail "ssh @alias@: $(echo "$out" | tail -1)"
+      why: |
+        `ssh -G @alias@`, run as @u1@, prints the settings ssh would use: look at
+        hostname, user and identityfile. "Could not resolve hostname" means no Host entry
+        matched the name; "Permission denied" points to the user or the key. "Bad owner or
+        permissions" is about the configuration file itself: it must belong to the user
+        and not be writable for others. See ssh_config(5).
+    - name: "@xtext@"
+      run: |
+        v=$(runuser -l @u1@ -c 'ssh -G @alias@' 2>&1 | awk '$1=="@xkey@"{print $2}')
+        [ "$v" = @xval@ ] || fail "ssh -G @alias@ says @xkey@ ${v:-nothing}"
+      why: |
+        This is an option of the client configuration, in the same Host block. ssh_config(5)
+        describes every option; search it for a word from the task. `ssh -G @alias@`
+        shows the value in effect. For each option the first value found counts.
+  hints:
+    - "The user's client configuration is ~/.ssh/config, one block per name: Host NAME, then indented options. `man ssh_config`."
+    - "HostName, User, IdentityFile, and @xopt@."
+    - "Test with ssh -G @alias@ | grep -E '^(hostname|user|identityfile|@xkey@) ', then with ssh @alias@."
+  solve:
+    node1: |
+      cat > /home/@u1@/.ssh/config <<'EOF'
+      Host @alias@
+          HostName node2.lab.example.com
+          User @u2@
+          IdentityFile ~/.ssh/@kfile@
+          @xopt@ @xval@
+      EOF
+      chown @u1@: /home/@u1@/.ssh/config
+      chmod 600 /home/@u1@/.ssh/config
+  explain: |
+    ~/.ssh/config is for one user, /etc/ssh/ssh_config and the files in
+    /etc/ssh/ssh_config.d for everybody. A block starts with Host and the
+    name you type; the indented lines apply to that name only. A key with a
+    name of its own is never tried unless IdentityFile (or -i) names it.
+    `ssh -G NAME` prints the result without connecting.
+    Work as the user, or fix the owner afterwards: a file that root made
+    with mode 600 cannot be read by @u1@.
+  also:
+    - name: in a file for the whole system
+      do:
+        node1: |
+          cat > /etc/ssh/ssh_config.d/10-@alias@.conf <<'EOF'
+          Match originalhost @alias@
+              Hostname 172.25.250.11
+              User @u2@
+              IdentityFile /home/@u1@/.ssh/@kfile@
+              @xopt@=@xval@
+          EOF
+          chmod 644 /etc/ssh/ssh_config.d/10-@alias@.conf
+  mistakes:
+    - name: the User line forgotten, and the option
+      do:
+        node1: |
+          printf 'Host @alias@\n  HostName node2.lab.example.com\n  IdentityFile ~/.ssh/@kfile@\n' > /home/@u1@/.ssh/config
+          chown @u1@: /home/@u1@/.ssh/config
+      fails: [ends up on node2, "@xtext@"]
+    - name: the file written by root, unreadable for the user
+      do:
+        node1: |
+          printf 'Host @alias@\n  HostName node2.lab.example.com\n  User @u2@\n  IdentityFile ~/.ssh/@kfile@\n  @xopt@ @xval@\n' > /home/@u1@/.ssh/config
+          chmod 600 /home/@u1@/.ssh/config
+      fails: [ends up on node2]
+
+- id: sec-ssh-repair
+  domain: security
+  nodes: [node1, node2]
+  title: Repair a key-based ssh login
+  minutes: 7
+  watch: [openssh]
+  vars:
+    u: {pool: user}
+    fault: [keymode, sshdir, authmode, owner, home]
+  text: |
+    The user @u@ has accounts on node1 and node2 and used to log in from node1
+    to node2 (ssh node2.lab.example.com) with a key. Since somebody "tidied up
+    the permissions", ssh asks for a password.
+
+    Make the login with the key work again. Keep the existing key pair and the
+    configuration of sshd. The fault can be on either machine. You are root on
+    both (node2: password "redhat").
+  setup:
+    node2: |
+      id @u@ >/dev/null 2>&1 || useradd @u@
+      sha256sum /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* > /etc/lab-agent/sshd-repair.sum
+    node1: |
+      id @u@ >/dev/null 2>&1 || useradd @u@
+      runuser -l @u@ -c 'mkdir -p -m 700 ~/.ssh; ssh-keygen -q -t ed25519 -N "" -C @u@ -f ~/.ssh/id_ed25519; ssh-keyscan -t ed25519 node2.lab.example.com > ~/.ssh/known_hosts 2>/dev/null'
+      cp /home/@u@/.ssh/id_ed25519.pub /etc/lab-agent/repair-key.pub
+      printf '#!/bin/sh\necho redhat\n' > /etc/lab-agent/askpass; chmod 700 /etc/lab-agent/askpass
+      SSH_ASKPASS=/etc/lab-agent/askpass SSH_ASKPASS_REQUIRE=force ssh -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@172.25.250.11 \
+        'cd /home/@u@ && mkdir -p -m 700 .ssh && cat >> .ssh/authorized_keys && chmod 600 .ssh/authorized_keys && chown -R @u@: .ssh && restorecon -R .ssh
+        {{if eq .fault "sshdir"}}chmod 777 .ssh{{else if eq .fault "authmode"}}chmod 666 .ssh/authorized_keys{{else if eq .fault "owner"}}chown root:root .ssh/authorized_keys{{else if eq .fault "home"}}chmod 770 /home/@u@{{else}}true{{end}}' < /home/@u@/.ssh/id_ed25519.pub
+      rm -f /etc/lab-agent/askpass
+      {{if eq .fault "keymode"}}chmod 644 /home/@u@/.ssh/id_ed25519{{end}}
+  checks:
+    - name: "@u@ logs in from node1 to node2 with the key"
+      run: |
+        out=$(runuser -l @u@ -c 'ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 node2.lab.example.com "id -un; hostname -s"' 2>&1)
+        [ "$(echo "$out" | tail -2 | tr '\n' ' ')" = "@u@ node2 " ] || fail "ssh as @u@: $(echo "$out" | tail -1)"
+      why: |
+        Both sides check permissions and quietly fall back to the password. The client says
+        so itself: run ssh as @u@ and read the warning, or use `ssh -v`. The server only
+        tells its own log: `journalctl -u sshd` on node2 names the file or directory with
+        "bad ownership or modes".
+    - name: it is still the same key
+      run: |
+        [ "$(cut -d' ' -f2 /home/@u@/.ssh/id_ed25519.pub 2>/dev/null)" = "$(cut -d' ' -f2 /etc/lab-agent/repair-key.pub)" ] || fail "/home/@u@/.ssh/id_ed25519.pub is another key"
+        k=$(ssh-keygen -y -P '' -f /home/@u@/.ssh/id_ed25519 2>/dev/null </dev/null | cut -d' ' -f2)
+        [ -z "$k" ] || [ "$k" = "$(cut -d' ' -f2 /etc/lab-agent/repair-key.pub)" ] || fail "the private key was replaced"
+      why: |
+        A new key pair works here, but every other machine that knows the old one would
+        refuse this user. The key itself was never the problem: look at who may read it
+        and who owns it.
+    - name: the configuration of sshd on node2 is unchanged
+      node: node2
+      run: |
+        sha256sum -c --status /etc/lab-agent/sshd-repair.sum || fail "$(sha256sum -c /etc/lab-agent/sshd-repair.sum 2>/dev/null | grep -v ': OK')"
+        v=$(sshd -T 2>/dev/null | awk '$1=="strictmodes"{print $2}')
+        [ "$v" = yes ] || fail "sshd -T says strictmodes $v"
+      why: |
+        "StrictModes no" makes sshd accept the unsafe permissions, for every user of the
+        machine. The task asks for the cause to be repaired: the modes and owners of the
+        user's files.
+  hints:
+    - "Run as @u@ on node1: ssh -v node2.lab.example.com. Then look at the other side: journalctl -u sshd -n 20 on node2."
+    - "The rules: the private key must be private (600). On the server the home directory, ~/.ssh and authorized_keys must belong to the user and must not be writable for group or others."
+    - "{{if eq .fault \"keymode\"}}On node1: ls -l ~@u@/.ssh{{else}}On node2: ls -ld ~@u@ ~@u@/.ssh ~@u@/.ssh/authorized_keys{{end}}"
+  solve:
+    node1: |
+      {{if eq .fault "keymode"}}chmod 600 /home/@u@/.ssh/id_ed25519{{end}}
+    node2: |
+      {{if eq .fault "sshdir"}}chmod 700 /home/@u@/.ssh{{else if eq .fault "authmode"}}chmod 600 /home/@u@/.ssh/authorized_keys{{else if eq .fault "owner"}}chown @u@: /home/@u@/.ssh/authorized_keys{{else if eq .fault "home"}}chmod 700 /home/@u@{{end}}
+  explain: |
+    The fault this time: {{if eq .fault "keymode"}}the private key on node1 was readable for everybody, so
+    ssh refused to use it.{{else if eq .fault "sshdir"}}~/.ssh on node2 was writable for everybody.{{else if eq .fault "authmode"}}authorized_keys on node2 was writable for everybody.{{else if eq .fault "owner"}}authorized_keys on node2 belonged to root, and @u@ could not read it.{{else}}the home directory on node2 was writable for its group.{{end}}
+    What ssh wants to see:
+      client   private key 600 (or 400)
+      server   home directory not writable for group and others,
+               ~/.ssh 700, authorized_keys 600, all owned by the user
+    `ssh -v` tells the client's side of the story, `journalctl -u sshd` on
+    the server the other one ("Authentication refused: bad ownership or
+    modes for ..."). A wrong SELinux label looks the same:
+    restorecon -Rv ~/.ssh.
+  also:
+    - name: owners and modes set again on both sides
+      do:
+        node1: |
+          chmod 700 /home/@u@/.ssh; chmod 400 /home/@u@/.ssh/id_ed25519
+        node2: |
+          chown -R @u@: /home/@u@/.ssh
+          chmod -R go-w /home/@u@
+  mistakes:
+    - name: StrictModes switched off
+      when: fault=sshdir|authmode|home
+      do:
+        node2: |
+          echo 'StrictModes no' > /etc/ssh/sshd_config.d/05-strict.conf
+          systemctl restart sshd
+      fails: [the configuration of sshd on node2]
+    - name: a new key pair
+      do:
+        node1: |
+          runuser -l @u@ -c 'cd ~/.ssh; rm -f id_ed25519 id_ed25519.pub; ssh-keygen -q -t ed25519 -N "" -f id_ed25519'
+      fails: [it is still the same key, with the key]
 
 - id: sec-sshd
   domain: security
   title: Restrict logins in the sshd configuration
   minutes: 7
   watch: [openssh]
+  uses: [sshd]
+  vars:
+    u1: {pool: user}
+    u2: {pool: user}
+    opt: [nopass, nopass, deny, allow, tries, x11]
+    tries: {int: [2, 5]}
+    name2: {text: "{{if eq .opt \"nopass\"}}nobody can log in with a password{{else if eq .opt \"deny\"}}@u1@ cannot log in, everybody else still can{{else if eq .opt \"allow\"}}root and @u1@ can log in, nobody else{{else if eq .opt \"tries\"}}connections are closed after @tries@ failed attempts{{else}}X11 forwarding is off{{end}}"}
   text: |
     On node1, configure the OpenSSH server so that:
 
     1. root can log in over ssh with a key but never with a password
-    2. password authentication is switched off for everybody
+    2. {{if eq .opt "nopass"}}password authentication is switched off for everybody{{else if eq .opt "deny"}}the user @u1@ cannot log in over ssh, whatever the method; other
+       users still can{{else if eq .opt "allow"}}only root and the user @u1@ can log in over ssh{{else if eq .opt "tries"}}a connection is closed after @tries@ failed authentication
+       attempts{{else}}X11 forwarding is not possible{{end}}
 
     The service must be running with these settings, now and after a reboot.
     (Your own `ssh` into node1 from the lab uses a key, so it keeps working.)
   setup:
     node1: |
-      echo "PasswordAuthentication yes" > /etc/ssh/sshd_config.d/10-site.conf
+      cat > /etc/ssh/sshd_config.d/10-site.conf <<'EOF'
+      PasswordAuthentication yes
+      {{if eq .opt "tries"}}MaxAuthTries 10{{end}}
+      EOF
       chmod 600 /etc/ssh/sshd_config.d/10-site.conf
+      {{if eq .opt "deny" "allow"}}ssh-keygen -q -t ed25519 -N '' -C lab-login-test -f /etc/lab-agent/login-test
+      for u in @u1@ @u2@; do id $u >/dev/null 2>&1 || useradd $u; done{{end}}
       systemctl reload sshd
   checks:
     - name: the sshd configuration is valid and the service runs
@@ -285,28 +1502,95 @@
         sshd -t 2>/dev/null || fail "sshd -t: $(sshd -t 2>&1 | tail -1)"
         systemctl is-active -q sshd || fail "sshd is $(systemctl is-active sshd)"
         systemctl is-enabled -q sshd || fail "sshd is not enabled"
-    - name: 'effective setting: PermitRootLogin prohibit-password'
+        read=$(journalctl -b -u sshd --no-pager -o short-unix -g 'Server listening' 2>/dev/null | tail -1 | cut -d. -f1)
+        edited=$(stat -c %Y /etc/ssh/sshd_config /etc/ssh/sshd_config.d /etc/ssh/sshd_config.d/* | sort -n | tail -1)
+        [[ ! "$read" =~ ^[0-9]+$ ]] || (( edited <= read )) || fail "the configuration was changed after sshd last read it"
+      why: |
+        With an error in its configuration sshd does not start again. `sshd -t` checks the
+        files without touching the running service, and prints file and line. Use it
+        before every reload; without it the next reboot can lock you out. And a change
+        does nothing until the running service has read it.
+    - name: the configuration lets root in with a key, not with a password
       run: |
-        v=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2}')
-        [ "$v" = without-password ] || [ "$v" = prohibit-password ] || fail "sshd -T says permitrootlogin $v"
-    - name: 'effective setting: PasswordAuthentication no'
+        # for connections from node2, the other lab network, outside and node1 itself
+        for addr in 172.25.250.11 10.10.10.11 10.0.2.2 127.0.0.1; do
+          v=$(sshd -T -C user=root,host=node2.lab.example.com,addr=$addr,laddr=172.25.250.10,lport=22 2>/dev/null)
+          r=$(echo "$v" | awk '$1=="permitrootlogin"{print $2}')
+          [ "$(echo "$v" | awk '$1=="pubkeyauthentication"{print $2}')" = yes ] || fail "from $addr: pubkeyauthentication is off"
+          case "$r" in
+            without-password|prohibit-password) ;;
+            yes) [ "$(echo "$v" | awk '$1=="passwordauthentication"||$1=="kbdinteractiveauthentication"{print $2}' | sort -u)" = no ] || fail "from $addr: permitrootlogin yes, and passwords are accepted";;
+            *) fail "from $addr: permitrootlogin ${r:-unknown}";;
+          esac
+        done
+      why: |
+        PermitRootLogin has more values than yes and no; sshd_config(5) lists them.
+        `sshd -T | grep -i permitroot` shows the value in effect. If that is not what you
+        wrote, another file won: for each option sshd uses the first value it reads, and
+        /etc/ssh/sshd_config.d/*.conf is read before the rest of sshd_config. A Match block
+        can make an exception for some users or addresses: `sshd -T -C user=root,addr=...`
+        shows what holds for them.
+    - name: node2 cannot log in as root with the password
+      node: node2
       run: |
-        v=$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication"{print $2}')
+        d=$(mktemp -d); trap 'rm -rf $d' EXIT
+        printf '#!/bin/sh\necho redhat\n' > $d/ask; chmod 700 $d/ask
+        out=$(SSH_ASKPASS=$d/ask SSH_ASKPASS_REQUIRE=force ssh -F /dev/null -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@172.25.250.10 echo in 2>&1)
+        [ "$out" != in ] || fail "root got in with the password"
+      why: |
+        This is a real login with root's password. If the files look right and it still
+        works, the running sshd has not read them yet: a service keeps the configuration
+        it started with. If that is not it, look for a Match block.
+    - name: "@name2@"
+      run: |
+        eff() { sshd -T -C user=@u1@,host=node2.lab.example.com,addr=172.25.250.11,laddr=172.25.250.10,lport=22 2>/dev/null; }
+        {{if eq .opt "nopass"}}v=$(eff | awk '$1=="passwordauthentication"{print $2}')
         [ "$v" = no ] || fail "sshd -T says passwordauthentication $v"
-    - name: the running server really refuses passwords
-      run: |
         out=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=none -o LogLevel=ERROR root@localhost true 2>&1)
         echo "$out" | grep -q 'Permission denied' || fail "unexpected answer: $out"
-        ! echo "$out" | grep -q 'password' || fail "the server still offers password authentication: $out"
+        ! echo "$out" | grep -q -e password -e keyboard || fail "the running server still offers password authentication: $out"
+        {{else if eq .opt "tries"}}v=$(eff | awk '$1=="maxauthtries"{print $2}')
+        [ "$v" = @tries@ ] || fail "sshd -T says maxauthtries $v"
+        {{else if eq .opt "x11"}}v=$(eff | awk '$1=="x11forwarding"{print $2}')
+        [ "$v" = no ] || fail "sshd -T says x11forwarding $v"
+        {{else}}# Lends each account a key for the time of the check, whatever is in ~/.ssh.
+        saved=$(mktemp -d); trap 'for u in root @u1@ @u2@; do back $u; done; rm -rf $saved' EXIT
+        lend() {
+          local h; h=$(getent passwd $1 | cut -d: -f6); local f=$h/.ssh/authorized_keys
+          [ -d $h/.ssh ] || { install -d -m 700 -o $1 -g $(id -g $1) $h/.ssh; touch $saved/$1.dir; }
+          if [ -e $f ]; then cp $f $saved/$1; echo >> $f; else install -m 600 -o $1 -g $(id -g $1) /dev/null $f; touch $saved/$1.file; fi
+          echo "from=\"127.0.0.1,::1\" $(cat /etc/lab-agent/login-test.pub)" >> $f
+          restorecon -R $h/.ssh
+        }
+        back() {
+          local h; h=$(getent passwd $1 | cut -d: -f6); local f=$h/.ssh/authorized_keys
+          if [ -e $saved/$1 ]; then cat $saved/$1 > $f; elif [ -e $saved/$1.file ]; then rm -f $f; fi
+          [ ! -e $saved/$1.dir ] || rmdir $h/.ssh 2>/dev/null
+        }
+        for u in root @u1@ @u2@; do lend $u; done
+        login() { ssh -i /etc/lab-agent/login-test -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR $1@localhost id -un 2>&1 | tail -1; }
+        o=$(login root); [ "$o" = root ] || fail "root cannot log in with a key: $o"
+        o1=$(login @u1@); o2=$(login @u2@)
+        {{if eq .opt "deny"}}[ "$o1" != @u1@ ] || fail "@u1@ can still log in"
+        [ "$o2" = @u2@ ] || fail "@u2@ cannot log in with a key: $o2"
+        {{else}}[ "$o1" = @u1@ ] || fail "@u1@ cannot log in with a key: $o1"
+        [ "$o2" != @u2@ ] || fail "@u2@ can still log in"{{end}}{{end}}
+      why: |
+        {{if eq .opt "nopass" "tries" "x11"}}`sshd -T` prints every option as the server sees it. If your line is in the file but
+        not in that output, an earlier file sets the same option: the first value read
+        counts, and `grep -ri OPTION /etc/ssh/sshd_config*` finds all of them. sshd_config(5)
+        describes the options.{{else}}sshd_config(5) has a pair of options that list who may log in, and who may not. A
+        list of who may log in shuts out everybody who is not on it, including root.
+        `sshd -T | grep -i -e allow -e deny` shows the lists in effect.{{end}}
   hints:
-    - "The options are PermitRootLogin and PasswordAuthentication (`man sshd_config`). After editing: sshd -t to check the syntax, then systemctl reload sshd."
-    - "Edited /etc/ssh/sshd_config and nothing changed? `sshd -T | grep -i -e permitroot -e passwordauth` shows the values in effect."
+    - "The options are PermitRootLogin and {{if eq .opt \"nopass\"}}PasswordAuthentication{{else if eq .opt \"deny\"}}DenyUsers{{else if eq .opt \"allow\"}}AllowUsers{{else if eq .opt \"tries\"}}MaxAuthTries{{else}}X11Forwarding{{end}} (`man sshd_config`). After editing: sshd -t to check the syntax, then systemctl reload sshd."
+    - "Edited /etc/ssh/sshd_config and nothing changed? `sshd -T | grep -i OPTION` shows the value in effect."
     - "/etc/ssh/sshd_config starts by including /etc/ssh/sshd_config.d/*.conf, and for each option the FIRST value read wins. Look at what those files set."
   solve:
     node1: |
       cat > /etc/ssh/sshd_config.d/00-hardening.conf <<'EOF'
       PermitRootLogin prohibit-password
-      PasswordAuthentication no
+      {{if eq .opt "nopass"}}PasswordAuthentication no{{else if eq .opt "deny"}}DenyUsers @u1@{{else if eq .opt "allow"}}AllowUsers root @u1@{{else if eq .opt "tries"}}MaxAuthTries @tries@{{else}}X11Forwarding no{{end}}
       EOF
       chmod 600 /etc/ssh/sshd_config.d/00-hardening.conf
       sshd -t
@@ -315,100 +1599,285 @@
     The trap: sshd uses the first value it reads for each option, and the
     Include of /etc/ssh/sshd_config.d/*.conf is at the top of sshd_config.
     Here 01-permitrootlogin.conf says "PermitRootLogin yes" (the RHEL
-    installer creates that file when you allow root logins) and 10-site.conf
-    says "PasswordAuthentication yes". A line at the bottom of sshd_config
-    loses to both. Either edit those files or add a file that sorts before
+    installer creates that file when you allow root logins){{if eq .opt "nopass"}} and 10-site.conf
+    says "PasswordAuthentication yes"{{else if eq .opt "tries"}} and 10-site.conf
+    says "MaxAuthTries 10"{{else if eq .opt "x11"}} and 50-redhat.conf
+    says "X11Forwarding yes"{{end}}. A line at the bottom of sshd_config
+    loses to them. Either edit those files or add a file that sorts before
     them, as the solution does. `sshd -T` prints the configuration in effect
-    and is the only reliable check.
+    and is the only reliable check.{{if eq .opt "deny" "allow"}}
+    AllowUsers and DenyUsers are lists and add up over all files. As soon as
+    there is an AllowUsers, everybody who is not on it is shut out.{{end}}
+  also:
+    - name: the existing files edited, restart instead of reload
+      do:
+        node1: |
+          cd /etc/ssh/sshd_config.d
+          echo 'PermitRootLogin without-password' > 01-permitrootlogin.conf
+          {{if eq .opt "nopass"}}sed -i 's/^PasswordAuthentication.*/PasswordAuthentication no/' 10-site.conf
+          {{else if eq .opt "tries"}}sed -i 's/^MaxAuthTries.*/MaxAuthTries @tries@/' 10-site.conf
+          {{else if eq .opt "x11"}}sed -i 's/^X11Forwarding.*/X11Forwarding no/' 50-redhat.conf
+          {{else if eq .opt "deny"}}echo 'DenyGroups @u1@' >> ../sshd_config
+          {{else}}echo 'AllowGroups root @u1@' >> ../sshd_config
+          {{end}}systemctl restart sshd
+  mistakes:
+    - name: lines added at the end of sshd_config
+      do:
+        node1: |
+          printf '\nPermitRootLogin prohibit-password\nPasswordAuthentication no\nMaxAuthTries @tries@\nX11Forwarding no\n' >> /etc/ssh/sshd_config
+          systemctl reload sshd
+      fails: [the configuration lets root in, "@name2@"]
+    - name: root shut out completely
+      do:
+        node1: |
+          printf 'PermitRootLogin no\n{{if eq .opt "allow"}}AllowUsers @u1@{{else}}PasswordAuthentication no{{end}}\n' > /etc/ssh/sshd_config.d/00-hardening.conf
+          systemctl reload sshd
+      fails: [the configuration lets root in]
+    - name: an exception for the lab network
+      do:
+        node1: |
+          printf 'Match Address 172.25.250.*\n    PermitRootLogin yes\nMatch all\nPermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/00-hardening.conf
+          systemctl reload sshd
+      fails: [the configuration lets root in, node2 cannot log in as root]
 
 - id: sec-ssh-port
   domain: security
   title: Run sshd on an additional port
   minutes: 8
   watch: [openssh]
+  uses: [sshd, selinux-mode]
+  vars:
+    label: [free, free, taken]
+    pfree: {pick: [2022, 2200, 2222, 2244, 2522, 4422, 10022, 20022, 22022], unique: port}
+    ptaken: {pick: [2401, 5050, 7100, 8022, 9292], unique: port}
+    port: {text: "{{if eq .label \"free\"}}@pfree@{{else}}@ptaken@{{end}}"}
   text: |
-    On node1, make the OpenSSH server listen on port 2222 in addition to
-    port 22. node2 must be able to connect to node1 on port 2222.
-    SELinux stays enforcing. It must still work after a reboot.
+    On node1, make the OpenSSH server listen on port @port@ in addition to
+    port 22. node2 must be able to connect to node1 on both ports.
+    SELinux stays enforcing and the firewall stays on. It must still work after
+    a reboot.
   checks:
     - name: SELinux is enforcing
       run: |
         [ "$(getenforce)" = Enforcing ] || fail "getenforce says $(getenforce)"
-    - name: sshd is running and listens on 22 and 2222
+      why: |
+        In permissive mode sshd may use any port, but so may everything else. The policy
+        has a table of ports for each service; add yours there instead.
+    - name: sshd is running and listens on 22 and @port@
       run: |
         systemctl is-active -q sshd || fail "sshd is $(systemctl is-active sshd): $(journalctl -u sshd -n 2 --no-pager -o cat | tail -1)"
-        p=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | sort -n | tr '\n' ' ')
-        [ "$p" = "22 2222 " ] || fail "sshd -T ports: $p"
-        ss -ltn | grep -q ':2222 ' || fail "nothing listens on 2222"
-    - name: port 2222 is labelled ssh_port_t
+        for p in 22 @port@; do
+          ss -Hltnp | grep '"sshd"' | awk '{print $4}' | grep -q ":$p\$" || fail "sshd does not listen on $p: $(journalctl -b -u sshd --no-pager -o cat | grep -m1 "port $p .*failed")"
+        done
+      why: |
+        `ss -ltnp | grep sshd` shows the ports in use, `sshd -T | grep ^port` the ones that
+        are configured. Configured but not in use: read `journalctl -u sshd`. "Bind to port
+        ... failed: Permission denied" is SELinux; sshd then carries on with the ports it
+        got. If 22 is missing: any Port line replaces the default.
+    - name: port @port@ is labelled ssh_port_t
       run: |
-        semanage port -l | awk '$1=="ssh_port_t" && $2=="tcp"' | grep -Eq '(\s|,)2222(,|$)' || fail "ssh_port_t tcp: $(semanage port -l | awk '$1=="ssh_port_t" && $2=="tcp"{$1=$2=""; print}')"
-    - name: node2 reaches node1 on port 2222
+        semanage port -l | awk '$1=="ssh_port_t" && $2=="tcp"' | grep -Eq '(\s|,)@port@(,|$)' || fail "ssh_port_t tcp: $(semanage port -l | awk '$1=="ssh_port_t" && $2=="tcp"{$1=$2=""; print}')"
+      why: |
+        sshd may only bind ports of the type ssh_port_t. `semanage port -l | grep ssh` lists
+        them. If adding the port is refused as "already defined", it belongs to another
+        type: `semanage port -l | grep -w @port@`. semanage-port(8) has an option for
+        changing an entry.
+    - name: node2 reaches node1 on port @port@
       node: node2
       run: |
-        timeout 5 bash -c 'exec 3<>/dev/tcp/node1.lab.example.com/2222 && head -c 4 <&3' 2>/dev/null | grep -q SSH || fail "cannot connect to node1 port 2222 from node2 (firewall?)"
+        timeout 8 bash -c 'exec 3<>/dev/tcp/node1.lab.example.com/@port@ && head -c 4 <&3' 2>/dev/null | grep -q SSH || fail "cannot connect to node1 port @port@ from node2"
+      why: |
+        If sshd listens on the port and node2 gets "No route to host", the firewall is in
+        between: the ssh service in firewalld stands for port 22 only. Compare
+        `firewall-cmd --list-all` with and without --permanent.
     - name: node2 still reaches node1 on port 22
       node: node2
       run: |
-        timeout 5 bash -c 'exec 3<>/dev/tcp/node1.lab.example.com/22 && head -c 4 <&3' 2>/dev/null | grep -q SSH || fail "port 22 no longer answers"
+        timeout 8 bash -c 'exec 3<>/dev/tcp/node1.lab.example.com/22 && head -c 4 <&3' 2>/dev/null | grep -q SSH || fail "port 22 no longer answers"
+      why: |
+        The new port comes in addition. sshd listens on 22 only as long as no Port line
+        says otherwise; once there is one, every port has to be listed.
+    - name: the firewall is on
+      run: |
+        systemctl is-active -q firewalld || fail "firewalld is $(systemctl is-active firewalld)"
+        systemctl is-enabled -q firewalld || fail "firewalld is $(systemctl is-enabled firewalld 2>&1)"
+      why: |
+        Without a firewall every port is open, which gets this connection through and
+        everything else as well. Switch it back on, now and at boot, and let in only
+        what was asked for. `systemctl status firewalld` shows both.
   hints:
     - "Port may be given more than once in the sshd configuration. Once you set any Port, the default 22 is no longer implied: list both."
-    - "sshd then fails to start, and journalctl -u sshd says why: SELinux only lets it bind ports labelled ssh_port_t. /etc/ssh/sshd_config has a comment about exactly this, with the command."
+    - "journalctl -u sshd says why the new port is not used: SELinux only lets sshd bind ports labelled ssh_port_t. /etc/ssh/sshd_config has a comment about exactly this, with the command.{{if eq .label \"taken\"}} Port @port@ already has another label, so it has to be modified (-m) instead of added.{{end}}"
     - "Then the firewall: the ssh service only covers port 22."
   solve:
     node1: |
-      semanage port -a -t ssh_port_t -p tcp 2222
-      printf 'Port 22\nPort 2222\n' > /etc/ssh/sshd_config.d/20-ports.conf
+      semanage port {{if eq .label "free"}}-a{{else}}-m{{end}} -t ssh_port_t -p tcp @port@
+      printf 'Port 22\nPort @port@\n' > /etc/ssh/sshd_config.d/20-ports.conf
       chmod 600 /etc/ssh/sshd_config.d/20-ports.conf
-      firewall-cmd --permanent --add-port=2222/tcp
+      firewall-cmd --permanent --add-port=@port@/tcp
       firewall-cmd --reload
       systemctl restart sshd
   explain: |
     Same shape as the web server on a non-standard port: service config,
-    SELinux port label, firewall. Do the SELinux label before restarting
-    sshd, or the restart fails and takes your ssh access with it (the
-    console still works: `console node1`).
+    SELinux port label, firewall. If the label is missing, sshd still starts
+    on port 22 and only the journal mentions the port it did not get, so look
+    at `ss -ltnp` after the restart. With a single forbidden port it would not
+    start at all and take your ssh access with it (the console still works:
+    `console node1`).
     semanage port -l | grep ssh shows the labelled ports;
-    semanage port -m changes a port that already has another label.
+    semanage port -m changes a port that already has another label{{if eq .label "taken"}}, as
+    @port@ had here{{end}}.
+  also:
+    - name: ListenAddress lines in sshd_config, the port added to the firewall's ssh service
+      do:
+        node1: |
+          semanage port -a -t ssh_port_t -p tcp @port@ || semanage port -m -t ssh_port_t -p tcp @port@
+          printf '\nListenAddress 0.0.0.0:22\nListenAddress 0.0.0.0:@port@\n' >> /etc/ssh/sshd_config
+          firewall-cmd --permanent --service=ssh --add-port=@port@/tcp
+          firewall-cmd --reload
+          systemctl restart sshd
+  mistakes:
+    - name: no SELinux label, firewall opened at runtime only
+      do:
+        node1: |
+          printf 'Port 22\nPort @port@\n' > /etc/ssh/sshd_config.d/20-ports.conf
+          systemctl restart sshd
+          firewall-cmd --add-port=@port@/tcp
+      fails: ["listens on 22 and @port@", is labelled ssh_port_t, "node2 reaches node1 on port @port@"]
+    - name: only the new port configured, firewall forgotten
+      do:
+        node1: |
+          semanage port -a -t ssh_port_t -p tcp @port@ || semanage port -m -t ssh_port_t -p tcp @port@
+          printf 'Port @port@\n' > /etc/ssh/sshd_config.d/20-ports.conf
+          systemctl restart sshd
+      fails: ["listens on 22 and @port@", "node2 reaches node1 on port @port@", still reaches node1 on port 22]
+    - name: the firewall switched off
+      do:
+        node1: |
+          semanage port -a -t ssh_port_t -p tcp @port@ || semanage port -m -t ssh_port_t -p tcp @port@
+          printf 'Port 22\nPort @port@\n' > /etc/ssh/sshd_config.d/20-ports.conf
+          systemctl restart sshd
+          systemctl disable --now firewalld
+      fails: [the firewall is on]
 
 - id: sec-umask
   domain: security
-  title: Change a user's default file permissions
+  title: Change the default file permissions
   minutes: 4
   reboot: false
+  uses: ["{{if eq .who \"everyone\"}}logindefs{{end}}"]
+  exam_when: who=user   # the others change what later work on the node creates
+  vars:
+    u1: {pool: user}
+    u2: {pool: user}
+    mode:
+      rows:
+        - {who: user, mask: "0027", fm: "640", dm: "750", fs: "rw-r-----", ds: "rwxr-x---"}
+        - {who: user, mask: "0077", fm: "600", dm: "700", fs: "rw-------", ds: "rwx------"}
+        - {who: user, mask: "0007", fm: "660", dm: "770", fs: "rw-rw----", ds: "rwxrwx---"}
+        - {who: everyone, mask: "0027", fm: "640", dm: "750", fs: "rw-r-----", ds: "rwxr-x---"}
+        - {who: everyone, mask: "0002", fm: "664", dm: "775", fs: "rw-rw-r--", ds: "rwxrwxr-x"}
+        - {who: new, mask: "0027", fm: "640", dm: "750", fs: "rw-r-----", ds: "rwxr-x---"}
+        - {who: new, mask: "0077", fm: "600", dm: "700", fs: "rw-------", ds: "rwx------"}
+        - {who: new, mask: "0007", fm: "660", dm: "770", fs: "rw-rw----", ds: "rwxrwx---"}
   text: |
-    On node1, the user ursula should create files that are, by default,
-    readable and writable by her, readable by her group, and inaccessible to
-    others (rw-r-----), and directories with rwxr-x---.
+    On node1, {{if eq .who "user"}}change what the user @u1@ creates{{else if eq .who "everyone"}}change what every user creates{{else}}change what the users added from now on create{{end}}: by default,
+    files get the permissions @fs@ and directories @ds@.
 
-    This applies to ursula's login shells only. Other users keep the system
-    default.
+    {{if eq .who "user"}}This applies to @u1@ only. Other users keep the system default.{{else if eq .who "everyone"}}This applies to every login from now on: root, the users that exist and users
+    who are added later.{{else}}Existing users keep the system default. (The grader adds a user with a plain
+    `useradd` and logs in as that user.){{end}}
   setup:
     node1: |
-      id ursula >/dev/null 2>&1 || useradd ursula
-      id plainuser >/dev/null 2>&1 || useradd plainuser
-      sed -i '/umask/d' /home/ursula/.bashrc /home/ursula/.bash_profile
+      for u in @u1@ @u2@; do id $u >/dev/null 2>&1 || useradd $u; done
   checks:
-    - name: ursula's login shell has umask 027
+    - name: "{{if eq .who \"user\"}}@u1@'s login shell has{{else if eq .who \"everyone\"}}the login shells of root and the existing users have{{else}}the login shell of a new user has{{end}} umask @mask@"
       run: |
-        u=$(su - ursula -c umask)
-        [ "$u" = 0027 ] || fail "umask is $u"
-    - name: a file ursula creates is rw-r-----
+        {{if eq .who "new"}}new=labnew$RANDOM; useradd $new || fail "useradd does not work"
+        trap 'userdel -r $new 2>/dev/null' EXIT
+        {{else}}new=@u1@
+        {{end}}for u in $new{{if eq .who "everyone"}} @u2@ root{{end}}; do
+          m=$(su - $u -c umask 2>&1 | tail -1)
+          [ "$m" = @mask@ ] || fail "umask of {{if eq .who "new"}}a new user{{else}}$u{{end}} is $m"
+        done
+      why: |
+        The umask holds the permissions to take away: subtract the mode you want from 666
+        for files and from 777 for directories, digit by digit. {{if eq .who "user"}}A login shell of bash reads
+        ~/.bash_profile, which reads ~/.bashrc; `umask` typed at a prompt is gone with
+        that shell.{{else if eq .who "everyone"}}A system-wide setting belongs in a file that every login reads, not in one
+        user's files: see "INVOCATION" in bash(1), and UMASK in login.defs(5).{{else}}useradd copies the contents of one directory into every new home directory; see
+        "SKEL" in useradd(8). Accounts that exist already are not touched by that.{{end}}
+        Check with `su - USER -c umask`; plain `su USER` is no login.
+    - name: new files are @fs@ and new directories @ds@
       run: |
-        m=$(su - ursula -c 'rm -f /tmp/.lab-umask; touch /tmp/.lab-umask; stat -c %a /tmp/.lab-umask; rm -f /tmp/.lab-umask')
-        [ "$m" = 640 ] || fail "new file has mode $m"
-    - name: other users keep the default
+        {{if eq .who "new"}}new=labnew$RANDOM; useradd $new || fail "useradd does not work"
+        trap 'userdel -r $new 2>/dev/null' EXIT
+        {{else}}new=@u1@
+        {{end}}m=$(su - $new -c 'd=$(mktemp -d) && cd $d && touch f && mkdir d && stat -c %a f d | tr "\n" " "; cd /; rm -rf $d' 2>&1 | tail -1)
+        [ "$m" = "@fm@ @dm@ " ] || fail "a new file and directory have the modes $m"
+      why: |
+        touch asks for 666 and mkdir for 777; the umask removes bits from that. A umask can
+        never add the x bit to a file. `umask -S` prints what is left in the notation of
+        chmod, which is easier to compare with the task.
+    - name: "{{if eq .who \"user\"}}other users keep{{else if eq .who \"new\"}}existing users keep{{else}}a user who is added later gets the same umask, not{{end}} the default"
       run: |
-        u=$(su - plainuser -c umask)
-        [ "$u" = 0022 ] || fail "plainuser now has umask $u: the change was made system-wide"
+        {{if eq .who "everyone"}}new=labnew$RANDOM; useradd $new || fail "useradd does not work"
+        trap 'userdel -r $new 2>/dev/null' EXIT
+        m=$(su - $new -c umask 2>&1 | tail -1)
+        [ "$m" = @mask@ ] || fail "a new user has umask $m"{{else}}for u in {{if eq .who "new"}}@u1@ {{end}}@u2@; do
+          m=$(su - $u -c umask 2>&1 | tail -1)
+          [ "$m" = 0022 ] || fail "$u now has umask $m"
+        done{{end}}
+      why: |
+        {{if eq .who "everyone"}}Lines in the files of the users that exist today do not help the next one. The
+        setting has to be in a place that is read for everybody: /etc/login.defs or a file
+        in /etc/profile.d.{{else}}The change went into a file that is read for everybody: /etc/profile, /etc/bashrc,
+        /etc/profile.d or /etc/login.defs. {{if eq .who "user"}}One user's settings belong in that user's home
+        directory.{{else}}Only what is copied into new home directories should change.{{end}}{{end}}
   hints:
     - "The umask is the set of bits taken away: files start from 666 and directories from 777."
-    - "640 from 666 means taking away 027. Per-user shell settings go in ~/.bashrc or ~/.bash_profile."
+    - "{{if eq .who \"user\"}}@fm@ from 666 means taking away @mask@. Per-user shell settings go in ~/.bashrc or ~/.bash_profile.{{else if eq .who \"everyone\"}}@fm@ from 666 means taking away @mask@. A file in /etc/profile.d/ ending in .sh is read by every login shell; UMASK in /etc/login.defs works as well.{{else}}@fm@ from 666 means taking away @mask@. New home directories are copied from /etc/skel.{{end}}"
   solve:
     node1: |
-      echo "umask 027" >> /home/ursula/.bashrc
+      echo "umask @mask@" >> {{if eq .who "user"}}/home/@u1@/.bashrc{{else if eq .who "everyone"}}/etc/profile.d/umask.sh{{else}}/etc/skel/.bashrc{{end}}
   explain: |
-    umask 027: files 666-027 = 640, directories 777-027 = 750. `umask` alone
-    prints the current value, `umask -S` in symbolic form. System-wide
-    defaults come from /etc/login.defs (UMASK) and /etc/bashrc; a file in
-    /etc/profile.d/ is the place for a change that should apply to everyone.
+    umask @mask@: a new file gets @fm@, a new directory @dm@. `umask` alone
+    prints the current value, `umask -S` in symbolic form.
+      one user           ~/.bashrc or ~/.bash_profile
+      future accounts    the same files in /etc/skel
+      everybody          a file in /etc/profile.d, or UMASK in
+                         /etc/login.defs (applied by pam_umask at login)
+    A system-wide change also applies to root: files that root creates
+    afterwards may be unreadable for services and other users.
+  also:
+    - name: in ~/.bash_profile, or UMASK in /etc/login.defs
+      do:
+        node1: |
+          {{if eq .who "user"}}echo "umask u=$(echo @ds@ | cut -c1-3 | tr -d -),g=$(echo @ds@ | cut -c4-6 | tr -d -),o=$(echo @ds@ | cut -c7-9 | tr -d -)" >> /home/@u1@/.bash_profile
+          {{else if eq .who "everyone"}}sed -i 's/^UMASK.*/UMASK @mask@/' /etc/login.defs
+          {{else}}echo "umask @mask@" >> /etc/skel/.bash_profile
+          {{end}}
+  mistakes:
+    - name: the mode itself used as the umask
+      do:
+        node1: |
+          echo "umask @fm@" >> {{if eq .who "user"}}/home/@u1@/.bashrc{{else if eq .who "everyone"}}/etc/profile.d/umask.sh{{else}}/etc/skel/.bashrc{{end}}
+      fails: ["umask @mask@", new files are]
+    - name: set for everybody
+      when: who=user|new
+      do:
+        node1: |
+          echo "umask @mask@" > /etc/profile.d/umask.sh
+      fails: [the default]
+    - name: set in the home directories and in /etc/skel, root forgotten
+      when: who=everyone
+      do:
+        node1: |
+          for d in /home/* /etc/skel; do echo "umask @mask@" >> $d/.bash_profile; done
+      fails: [the login shells of root]
+    - name: set for the existing users only
+      when: who=everyone
+      do:
+        node1: |
+          for d in /root /home/@u1@ /home/@u2@; do echo "umask @mask@" >> $d/.bashrc; done
+      fails: [a user who is added later]

@@ -4,147 +4,391 @@
   domain: users
   title: Create users and a group
   minutes: 6
+  vars:
+    group: {pool: group}
+    gid: {int: [5000, 5900], unique: id}
+    u1: {pool: user}
+    uid: {int: [2000, 2900], unique: id}
+    u2: {pool: user}
+    u3: {pool: user}
+    pw: {pool: password}
+    how: [supplementary, primary]
   text: |
     On node1:
 
-    1. Create the group "sysmgrs" with GID 5000.
-    2. Create the user "harry" with UID 2001, with sysmgrs as a supplementary
+    1. Create the group "@group@" with GID @gid@.
+    2. Create the user "@u1@" with UID @uid@, with @group@ as a supplementary
        group.
-    3. Create the user "natasha", also with sysmgrs as a supplementary group.
-    4. Create the user "sarah", who has no interactive shell
-       (/sbin/nologin) and is not a member of sysmgrs.
-    5. All three have the password "trootent".
+    3. Create the user "@u2@", with @group@ as {{if eq .how "primary"}}their primary group{{else}}a supplementary group{{end}}.
+    4. Create the user "@u3@", who has no interactive shell
+       (/sbin/nologin) and is not a member of @group@.
+    5. All three have the password "@pw@".
   checks:
-    - name: group sysmgrs has GID 5000
+    - name: group @group@ has GID @gid@
       run: |
-        [ "$(getent group sysmgrs | cut -d: -f3)" = 5000 ] || fail "getent group sysmgrs: $(getent group sysmgrs || echo 'no such group')"
-    - name: harry has UID 2001 and sysmgrs as a supplementary group
+        [ "$(getent group @group@ | cut -d: -f3)" = @gid@ ] || fail "getent group @group@: $(getent group @group@ || echo 'no such group')"
+      why: |
+        The GID is chosen when the group is created; without an option the next
+        free number is used. `getent group @group@` shows name, GID and members.
+        A group that exists with the wrong GID can be changed: see groupmod(8).
+    - name: "@u1@ has UID @uid@ and @group@ as a supplementary group"
       run: |
-        [ "$(id -u harry 2>/dev/null)" = 2001 ] || fail "id harry: $(id harry 2>&1)"
-        id -nG harry | tr ' ' '\n' | grep -qx sysmgrs || fail "harry's groups: $(id -nG harry)"
-        [ "$(id -gn harry)" != sysmgrs ] || fail "sysmgrs is harry's primary group; it should be supplementary"
-    - name: natasha has sysmgrs as a supplementary group
+        [ "$(id -u @u1@ 2>/dev/null)" = @uid@ ] || fail "id @u1@: $(id @u1@ 2>&1)"
+        id -nG @u1@ | tr ' ' '\n' | grep -qx @group@ || fail "@u1@'s groups: $(id -nG @u1@)"
+        [ "$(id -gn @u1@)" != @group@ ] || fail "@group@ is @u1@'s primary group; it should be supplementary"
+      why: |
+        In the output of `id`, gid= is the primary group and groups= lists all of
+        them. useradd has separate options for the primary group and for the
+        supplementary groups, easily mixed up. Look both up in `man useradd`.
+    - name: "@u2@ has @group@ as {{if eq .how \"primary\"}}the primary group{{else}}a supplementary group{{end}}"
       run: |
-        id -nG natasha 2>/dev/null | tr ' ' '\n' | grep -qx sysmgrs || fail "id natasha: $(id natasha 2>&1)"
-    - name: sarah has shell /sbin/nologin and is not in sysmgrs
+        id @u2@ >/dev/null 2>&1 || fail "there is no user @u2@"
+        {{if eq .how "primary"}}
+        [ "$(id -gn @u2@)" = @group@ ] || fail "@u2@'s primary group is $(id -gn @u2@)"
+        {{else}}
+        id -nG @u2@ | tr ' ' '\n' | grep -qx @group@ || fail "@u2@'s groups: $(id -nG @u2@)"
+        [ "$(id -gn @u2@)" != @group@ ] || fail "@group@ is @u2@'s primary group; it should be supplementary"
+        {{end}}
+      why: |
+        Read the task again: primary or supplementary? A user has exactly one
+        primary group (the group of the files they create) and any number of
+        supplementary ones. `id @u2@` shows which is which.
+    - name: "@u3@ has shell /sbin/nologin and is not in @group@"
       run: |
-        sh=$(getent passwd sarah | cut -d: -f7)
-        [ "$sh" = /sbin/nologin ] || [ "$sh" = /usr/sbin/nologin ] || fail "sarah's shell: '${sh:-no such user}'"
-        ! id -nG sarah | tr ' ' '\n' | grep -qx sysmgrs || fail "sarah is in sysmgrs"
-    - name: all three have the password trootent
+        sh=$(getent passwd @u3@ | cut -d: -f7)
+        [ "$sh" = /sbin/nologin ] || [ "$sh" = /usr/sbin/nologin ] || fail "@u3@'s shell: '${sh:-no such user}'"
+        ! id -nG @u3@ | tr ' ' '\n' | grep -qx @group@ || fail "@u3@ is in @group@"
+      why: |
+        The login shell is the last field of the user's passwd line:
+        `getent passwd @u3@`. It is set with an option of useradd, or changed
+        later with the same option of usermod.
+    - name: all three have the password @pw@
       run: |
-        for u in harry natasha sarah; do pw_ok $u trootent || fail "$u does not have that password"; done
+        for u in @u1@ @u2@ @u3@; do pw_ok $u @pw@ || fail "$u does not have that password"; done
+      why: |
+        `passwd -S USER` shows the state: LK or L means no usable password is set
+        (a new account starts like that), PS or P means there is one. Beware of
+        `useradd -p`: it wants an already hashed password, not the text.
+    - name: "@u1@ and @u2@ can log in: shell, home directory, nothing expired"
+      run: |
+        today=$(( $(date +%s) / 86400 ))
+        for u in @u1@ @u2@; do
+          IFS=: read -r _ _ _ _ _ home shell < <(getent passwd $u) || fail "there is no user $u"
+          grep -qx "$shell" /etc/shells || fail "$u has the login shell $shell"
+          [ "$(stat -c %U "$home" 2>/dev/null)" = $u ] || fail "$u has no home directory of their own: $(ls -ld "$home" 2>&1)"
+          IFS=: read -r _ _ last _ _ _ _ exp _ < <(getent shadow $u)
+          [ "$last" != 0 ] || fail "$u has to change the password at the next login"
+          [ -z "$exp" ] || [ "$exp" -lt 0 ] || [ "$exp" -gt $today ] || fail "the account $u has expired"
+        done
+      why: |
+        Only one of the three users was to be special. An ordinary account has a real
+        shell and a home directory that belongs to the user (`getent passwd USER`,
+        `ls -ld /home/USER`), and has not expired (`chage -l USER`). useradd does all that
+        by default when no option says otherwise.
   hints:
-    - "groupadd -g sets the GID. useradd -u sets the UID, -G the supplementary groups, -s the shell."
-    - "passwd USER asks twice. `echo trootent | passwd --stdin USER` or `echo USER:trootent | chpasswd` is quicker."
+    - "groupadd -g sets the GID. useradd -u sets the UID, -g the primary group, -G the supplementary groups, -s the shell."
+    - "passwd USER asks twice. `echo @pw@ | passwd --stdin USER` or `echo USER:@pw@ | chpasswd` is quicker."
   solve:
     node1: |
-      groupadd -g 5000 sysmgrs
-      useradd -u 2001 -G sysmgrs harry
-      useradd -G sysmgrs natasha
-      useradd -s /sbin/nologin sarah
-      for u in harry natasha sarah; do echo "$u:trootent" | chpasswd; done
+      groupadd -g @gid@ @group@
+      useradd -u @uid@ -G @group@ @u1@
+      useradd {{if eq .how "primary"}}-g{{else}}-G{{end}} @group@ @u2@
+      useradd -s /sbin/nologin @u3@
+      # by hand: passwd @u1@, passwd @u2@, passwd @u3@
+      for u in @u1@ @u2@ @u3@; do echo "$u:@pw@" | chpasswd; done
   explain: |
-    -G on useradd sets supplementary groups; -g would set the primary group.
-    Verify with `id harry` and `getent passwd sarah`. A user without a password
-    is locked: `passwd -S harry` shows the state.
+    -G on useradd sets supplementary groups; -g sets the primary group.
+    Verify with `id @u1@` and `getent passwd @u3@`. A user without a password
+    is locked: `passwd -S @u1@` shows the state.
+  also:
+    - name: created plainly, then corrected with usermod and groupmod
+      do:
+        node1: |
+          groupadd @group@; groupmod -g @gid@ @group@
+          useradd @u1@; usermod -u @uid@ -aG @group@ @u1@
+          useradd @u2@; usermod {{if eq .how "primary"}}-g{{else}}-aG{{end}} @group@ @u2@
+          useradd @u3@; usermod -s /usr/sbin/nologin @u3@
+          for u in @u1@ @u2@ @u3@; do echo @pw@ | passwd --stdin $u; done
+  mistakes:
+    - name: plain-text password given to useradd -p, and -g where -G was asked
+      do:
+        node1: |
+          groupadd -g @gid@ @group@
+          useradd -u @uid@ -g @group@ -p @pw@ @u1@
+          useradd -G @group@ -p @pw@ @u2@
+          useradd -s /sbin/nologin -p @pw@ @u3@
+      fails: ["@u1@ has UID", all three have the password]
+    - name: primary and supplementary mixed up for the second user
+      when: how=primary
+      do:
+        node1: |
+          groupadd -g @gid@ @group@
+          useradd -u @uid@ -G @group@ @u1@; useradd -G @group@ @u2@; useradd -s /sbin/nologin @u3@
+          for u in @u1@ @u2@ @u3@; do echo "$u:@pw@" | chpasswd; done
+      fails: [as the primary group]
+    - name: no home directory for one, no shell for the other
+      do:
+        node1: |
+          groupadd -g @gid@ @group@
+          useradd -M -u @uid@ -G @group@ @u1@
+          useradd {{if eq .how "primary"}}-g{{else}}-G{{end}} @group@ -s /sbin/nologin @u2@
+          useradd -s /sbin/nologin @u3@
+          for u in @u1@ @u2@ @u3@; do echo "$u:@pw@" | chpasswd; done
+      fails: ["@u1@ and @u2@ can log in"]
 
 - id: users-aging
   domain: users
   title: Password ageing and account expiry
   minutes: 7
   watch: [chage]
+  uses: [logindefs]
+  vars:
+    u1: {pool: user}
+    u2: {pool: user}
+    u3: {pool: user}
+    default:
+      rows:
+        - {key: PASS_MAX_DAYS, val: "60", field: "5", ask: "a password that expires after 60 days"}
+        - {key: PASS_MAX_DAYS, val: "90", field: "5", ask: "a password that expires after 90 days"}
+        - {key: PASS_MIN_DAYS, val: "2", field: "4", ask: "a password that cannot be changed again for 2 days"}
+        - {key: PASS_WARN_AGE, val: "14", field: "6", ask: "a warning 14 days before their password expires"}
+    min: {int: [1, 5]}
+    max: {int: [20, 80, 5]}
+    third: [warn, inactive]
+    late: {int: [9, 16]}
+    by: [date, days]
+    date: ["2027-06-30", "2027-09-15", "2027-12-31", "2028-02-29", "2028-03-31"]
+    days: {int: [20, 90, 5]}
   text: |
-    On node1 the users bob, carol and dave exist.
+    On node1 the users @u1@, @u2@ and @u3@ exist.
 
-    1. Accounts created from now on get a password that expires after 90 days.
-    2. bob must change his password the next time he logs in.
-    3. carol's password: at most 30 days between changes, at least 2 days,
-       with a warning 7 days before it expires.
-    4. dave's account expires on 2027-06-30.
+    1. Accounts created from now on get @ask@.
+    2. @u1@ must change their password the next time they log in.
+    3. @u2@'s password: at least @min@ and at most @max@ days between changes,
+       {{if eq .third "warn"}}with a warning @late@ days before it expires.{{else}}and @late@ days after it has expired the account is disabled.{{end}}
+    4. @u3@'s account expires {{if eq .by "date"}}on @date@{{else}}@days@ days from today{{end}}.
   setup:
     node1: |
-      for u in bob carol dave; do id $u >/dev/null 2>&1 || useradd $u; echo "$u:flectrag" | chpasswd; done
+      for u in @u1@ @u2@ @u3@; do id $u >/dev/null 2>&1 || useradd $u; done
+      printf '%s:flectrag\n' @u1@ @u2@ @u3@ | chpasswd
+      date +%F > /etc/lab-agent/aging-start
   checks:
-    - name: new accounts get PASS_MAX_DAYS 90
+    - name: new accounts get @key@ @val@
       run: |
-        got=$(awk '$1=="PASS_MAX_DAYS"{v=$2} END{print v}' /etc/login.defs)
-        [ "$got" = 90 ] || fail "PASS_MAX_DAYS in /etc/login.defs is '$got'"
-    - name: bob must change his password at next login
+        # Create an account and look: of two lines for one keyword only the first counts.
+        userdel -rf labprobe >/dev/null 2>&1
+        useradd -M labprobe >/dev/null 2>&1; got=$(getent shadow labprobe | cut -d: -f@field@)
+        userdel -rf labprobe >/dev/null 2>&1
+        [ "$got" = @val@ ] || fail "an account created now gets '$got'; in /etc/login.defs: $(grep '^@key@' /etc/login.defs | xargs)"
+      why: |
+        chage changes accounts that exist. What useradd writes into the ageing fields
+        of a new one comes from a file of defaults, one keyword per line: /etc/login.defs.
+        `grep ^PASS /etc/login.defs` shows them; `man login.defs` explains each. If a
+        keyword is there twice, the first line wins: change the line, do not add one.
+    - name: "@u1@ must change their password at the next login"
       run: |
-        [ "$(getent shadow bob | cut -d: -f3)" = 0 ] || fail "last-change field is '$(getent shadow bob | cut -d: -f3)', expected 0"
-    - name: carol has min 2, max 30, warning 7
+        [ "$(getent shadow @u1@ | cut -d: -f3)" = 0 ] || fail "chage -l @u1@: $(chage -l @u1@ | head -1)"
+      why: |
+        The system compares the date of the last change with the allowed age. A last
+        change on day 0 counts as "must be changed now". `chage -l @u1@` says
+        "password must be changed" when it is right. Look for the last-day option in
+        `man chage`.
+    - name: "@u2@ has minimum @min@, maximum @max@ and {{if eq .third \"warn\"}}warning{{else}}inactive{{end}} @late@"
       run: |
-        got=$(getent shadow carol | cut -d: -f4-6)
-        [ "$got" = "2:30:7" ] || fail "min:max:warn is $got"
-    - name: dave's account expires on 2027-06-30
+        IFS=: read -r _ _ _ min max warn inact _ < <(getent shadow @u2@)
+        [ "$min" = @min@ ] || fail "minimum is '$min'"
+        [ "$max" = @max@ ] || fail "maximum is '$max'"
+        {{if eq .third "warn"}}
+        [ "$warn" = @late@ ] || fail "warning is '$warn'"
+        {{else}}
+        [ "$inact" = @late@ ] || fail "inactive is '$inact'"
+        {{end}}
+      why: |
+        Four numbers belong to a password: minimum and maximum age, the days of
+        warning before it expires, and the days after that until the account is
+        disabled (inactive). Compare `chage -l @u2@` with the task line by line.
+        `man chage` has an option for each; `man 5 shadow` the order of the fields.
+    - name: "@u3@'s account expires {{if eq .by \"date\"}}on @date@{{else}}@days@ days after the task was given{{end}}"
       run: |
-        want=$(( $(date -u -d 2027-06-30 +%s) / 86400 ))
-        got=$(getent shadow dave | cut -d: -f8)
-        [ "$got" = "$want" ] || fail "expiry field is '$got' ($(chage -l dave | grep 'Account expires'))"
+        got=$(getent shadow @u3@ | cut -d: -f8)
+        for day in {{if eq .by "date"}}@date@{{else}}"$(cat /etc/lab-agent/aging-start) + @days@ days" "$(date +%F) + @days@ days"{{end}}; do
+          [ "$got" != $(( $(date -u -d "$day" +%s) / 86400 )) ] || exit 0
+        done
+        fail "$(chage -l @u3@ | grep 'Account expires')"
+      why: |
+        The expiry of the account and the maximum age of its password are different
+        things: after the first, a new password does not help. `chage -l @u3@` has a
+        line for each. The option takes a date (YYYY-MM-DD); a bare number is counted
+        in days since 1970-01-01, not from today. `date -d` can work out a date.
   hints:
     - "Defaults for new accounts live in /etc/login.defs. Existing accounts are changed with chage."
-    - "chage -l USER lists everything. -d 0 forces a change at next login; -m, -M, -W set min, max and warning days; -E sets the account expiry date."
+    - "chage -l USER lists everything. -d 0 forces a change at next login; -m, -M, -W, -I set min, max, warning and inactive days; -E sets the account expiry date."
+    - "{{if eq .by \"days\"}}date -d '+@days@ days' +%F prints the date that chage -E wants.{{end}}"
   solve:
     node1: |
-      sed -i 's/^PASS_MAX_DAYS.*/PASS_MAX_DAYS\t90/' /etc/login.defs
-      chage -d 0 bob
-      chage -m 2 -M 30 -W 7 carol
-      chage -E 2027-06-30 dave
+      # by hand: vim /etc/login.defs, and change the line that starts with @key@
+      sed -i 's/^@key@.*/@key@\t@val@/' /etc/login.defs
+      chage -d 0 @u1@
+      chage -m @min@ -M @max@ {{if eq .third "warn"}}-W{{else}}-I{{end}} @late@ @u2@
+      chage -E {{if eq .by "date"}}@date@{{else}}$(date -d '+@days@ days' +%F){{end}} @u3@
   explain: |
     /etc/login.defs only affects accounts created afterwards. chage edits the
     fields of /etc/shadow: -d last change, -m min, -M max, -W warn,
     -I inactive, -E account expiry (a date, or -1 for never).
-    `usermod -e 2027-06-30 dave` does the same as chage -E. Running
+    `usermod -e DATE USER` does the same as chage -E, and
+    `chage -E $(date -d '+30 days' +%F) USER` counts from today. Running
     `chage USER` with no options asks for each value in turn. The date fields
     are stored as days since 1970-01-01, in UTC.
+  also:
+    - name: with passwd and usermod instead of chage
+      do:
+        node1: |
+          sed -i '1i @key@ @val@' /etc/login.defs
+          passwd -e @u1@
+          passwd -n @min@ -x @max@ {{if eq .third "warn"}}-w{{else}}-i{{end}} @late@ @u2@
+          usermod -e "{{if eq .by "date"}}@date@{{else}}$(date -d '@days@ days' +%F){{end}}" @u3@
+  mistakes:
+    - name: existing accounts changed instead of the defaults, and account expiry mixed up with password age
+      when: by=date
+      do:
+        node1: |
+          for u in @u1@ @u2@ @u3@; do chage {{if eq .key "PASS_MAX_DAYS"}}-M{{else if eq .key "PASS_MIN_DAYS"}}-m{{else}}-W{{end}} @val@ $u; done
+          chage -d 0 @u1@
+          chage -m @min@ -M @max@ {{if eq .third "warn"}}-W{{else}}-I{{end}} @late@ @u2@
+          chage -M $(( ($(date -d @date@ +%s) - $(date +%s)) / 86400 )) @u3@
+      fails: [new accounts get, account expires]
+    - name: default added below the old line, a number of days given to chage -E
+      when: by=days
+      do:
+        node1: |
+          echo "@key@ @val@" >> /etc/login.defs
+          chage -d $(date +%F) @u1@
+          chage -m @min@ -M @max@ {{if eq .third "warn"}}-W{{else}}-I{{end}} @late@ @u2@
+          chage -E @days@ @u3@
+      fails: [new accounts get, must change their password, account expires]
 
 - id: users-sudo
   domain: users
   title: Grant sudo access
   minutes: 6
+  vars:
+    group: {pool: group}
+    u1: {pool: user}
+    u2: {pool: user}
+    u3: {pool: user}
+    pw: {pool: password}
+    mode: [nopasswd, passwd]
+    rule:
+      rows:
+        - {cmd: /usr/bin/systemctl restart httpd, prog: /usr/bin/systemctl, not: /usr/bin/systemctl stop httpd, as: root, args: fixed}
+        - {cmd: /usr/bin/systemctl reload sshd, prog: /usr/bin/systemctl, not: /usr/bin/systemctl stop sshd, as: root, args: fixed}
+        - {cmd: /usr/bin/crontab -l, prog: /usr/bin/crontab, not: /usr/bin/crontab -r, as: "@u3@", args: fixed}
+        - {cmd: /usr/sbin/lvs, prog: /usr/sbin/lvs, not: /usr/sbin/vgs, as: root, args: any}
+        - {cmd: /usr/bin/du, prog: /usr/bin/du, not: /usr/bin/ls, as: "@u3@", args: any}
   text: |
-    On node1 the group "webadmins" (member: wendy) and the user "opsbot" exist.
+    On node1 the group "@group@" (member: @u1@) and the user{{if ne .as "root"}}s{{end}}
+    "@u2@"{{if ne .as "root"}} and "@u3@"{{end}} exist. All passwords are "@pw@".
 
-    1. Members of webadmins can run any command as any user with sudo,
-       without being asked for a password.
-    2. opsbot can run exactly one command as root with sudo:
-       /usr/bin/systemctl restart httpd
-       and nothing else.
+    1. Members of @group@ can run any command as any user with sudo,
+       {{if eq .mode "nopasswd"}}without being asked for a password{{else}}after entering their own password{{end}}.
+    2. @u2@ can run exactly one command as {{if eq .as "root"}}root{{else}}the user @u3@{{end}} with sudo:
+       @cmd@
+       {{if eq .args "any"}}(with any arguments) {{end}}and nothing else, after entering their own password.
 
-    Put the rules in a file under /etc/sudoers.d.
+    Nobody else gets any rights. Put the rules in a file under /etc/sudoers.d; /etc/sudoers itself stays
+    as it is.
   setup:
     node1: |
-      getent group webadmins >/dev/null || groupadd webadmins
-      id wendy >/dev/null 2>&1 || useradd -G webadmins wendy
-      id opsbot >/dev/null 2>&1 || useradd opsbot
-      echo wendy:flectrag | chpasswd; echo opsbot:flectrag | chpasswd
+      getent group @group@ >/dev/null || groupadd @group@
+      id @u1@ >/dev/null 2>&1 || useradd -G @group@ @u1@
+      id @u2@ >/dev/null 2>&1 || useradd @u2@
+      {{if ne .as "root"}}id @u3@ >/dev/null 2>&1 || useradd @u3@{{end}}
+      printf '%s:@pw@\n' @u1@ @u2@ {{if ne .as "root"}}@u3@{{end}} | chpasswd
+      sha256sum /etc/sudoers > /etc/lab-agent/sudoers.sum
   checks:
-    - name: the sudoers configuration is valid
+    - name: the sudoers configuration is valid and /etc/sudoers is unchanged
       run: |
-        visudo -c >/dev/null 2>&1 || fail "$(visudo -c 2>&1 | tail -3)"
-    - name: wendy (webadmins) can run everything without a password
+        # with -f it does not insist on mode 0440, which sudo itself does not need
+        visudo -cf /etc/sudoers >/dev/null 2>&1 || fail "$(visudo -cf /etc/sudoers 2>&1 | tail -3)"
+        sha256sum -c --status /etc/lab-agent/sudoers.sum || fail "/etc/sudoers was edited"
+      why: |
+        A syntax error in any of the files breaks sudo for everybody. visudo checks
+        before it saves, also for a file under /etc/sudoers.d (option -f), and
+        `visudo -c` names the line that is wrong.
+    - name: "@u1@ can run everything as any user, {{if eq .mode \"nopasswd\"}}without{{else}}with their{{end}} password"
       run: |
-        sudo -l -U wendy | grep -Eq '^\s*\(ALL( : ALL)?\) NOPASSWD: ALL$' || fail "sudo -l -U wendy: $(sudo -l -U wendy | tail -2)"
-        runuser -u wendy -- sudo -n true 2>/dev/null || fail "sudo -n true fails for wendy"
-    - name: the rule is for the group, not for wendy herself
+        for as in root nobody; do
+          sudo -l -U @u1@ -u $as /usr/bin/id >/dev/null 2>&1 || fail "@u1@ may not run commands as $as: $(sudo -l -U @u1@ | tail -1)"
+        done
+        {{if eq .mode "nopasswd"}}
+        runuser -u @u1@ -- sudo -kn -u nobody true 2>/dev/null || fail "sudo asks @u1@ for a password"
+        {{else}}
+        ! runuser -u @u1@ -- sudo -kn true 2>/dev/null || fail "sudo does not ask @u1@ for a password"
+        {{end}}
+      why: |
+        `sudo -l -U @u1@` shows the rules that apply to @u1@: in brackets the users
+        they may become, then tags such as NOPASSWD:, then the commands. If yours is not
+        there, is the file read at all? sudo skips names in /etc/sudoers.d that contain a
+        dot or end in ~. See SUDOERS FILE FORMAT in `man sudoers`.
+    - name: the rule holds for every member of @group@, not just @u1@
       run: |
-        grep -rEqs '^\s*%webadmins\s' /etc/sudoers /etc/sudoers.d || fail "no %webadmins rule found"
-    - name: opsbot may run only systemctl restart httpd
+        # Ask sudo about a member who only exists inside this mount namespace.
+        unshare -m bash -c '
+          t=$(mktemp -d); cp /etc/passwd /etc/group $t; chmod 755 $t; chmod 644 $t/*
+          echo "labprobe:x:59998:59998::/:/bin/bash" >> $t/passwd
+          sed -i -E "/^@group@:/{s/[^:]\$/&,/;s/\$/labprobe/}" $t/group
+          mount --bind $t/passwd /etc/passwd && mount --bind $t/group /etc/group
+          sudo -l -U labprobe -u nobody /usr/bin/id >/dev/null 2>&1; r=$?
+          umount /etc/passwd /etc/group; rm -r $t; exit $r
+        ' || fail "another member of @group@ would get no such rights"
+      why: |
+        People join and leave; the rule has to follow the group. The first word of a
+        rule is a user name unless it is marked as a group. `man sudoers` shows how
+        under User_List, and /etc/sudoers has an example with wheel.
+    - name: "@u2@ may run @cmd@ as @as@"
       run: |
-        out=$(sudo -l -U opsbot)
-        echo "$out" | grep -Eq '^\s*\((root|ALL)( : [A-Za-z]+)?\) (PASSWD: )?/usr/bin/systemctl restart httpd$' || fail "sudo -l -U opsbot: $(echo "$out" | tail -2)"
-        ! echo "$out" | grep -Eq '\) (NOPASSWD: |PASSWD: )?ALL$' || fail "opsbot can run ALL"
-        [ "$(echo "$out" | grep -c '^\s*(')" = 1 ] || fail "opsbot has more than one rule"
+        sudo -l -U @u2@ -u @as@ @cmd@{{if eq .args "any"}} --help{{end}} >/dev/null 2>&1 || fail "sudo -l -U @u2@: $(sudo -l -U @u2@ | tail -2)"
+      why: |
+        A rule reads: who, on which host, as whom, which command. The command is a full
+        path; arguments after it must match exactly, and without any all are allowed.
+        `sudo -l -U @u2@` shows what sudo made of your rule.
+    - name: "@u2@ may run nothing else"
+      run: |
+        ! sudo -l -U @u2@ -u @as@ @not@ >/dev/null 2>&1 || fail "@u2@ may also run: @not@"
+        {{if ne .as "root"}}
+        ! sudo -l -U @u2@ @cmd@ >/dev/null 2>&1 || fail "@u2@ may run it as root too"
+        ! sudo -l -U @u2@ -u @as@ -g root @cmd@ >/dev/null 2>&1 || fail "@u2@ may run it with the group root too"
+        {{end}}
+        set -- @cmd@; shift; want="$(readlink -f @prog@) $*"
+        while read -r prog args; do
+          {{if eq .args "any"}}[ "$args" != "*" ] || args={{end}}
+          [ -z "$prog" ] || [ "$(readlink -f "$prog") $args" = "$want" ] || fail "@u2@ may also run: $prog $args"
+        done < <(sudo -l -U @u2@ | sed '1,/may run the following/d' | sed -E 's/^\s*\([^)]*\)//; s/(NO)?PASSWD://g; s/, */\n/g' | sed -E 's/^\s+//')
+        ! sudo -l -U @u2@ | grep -q NOPASSWD: || fail "sudo does not ask @u2@ for a password"
+      why: |
+        Least privilege: `systemctl` without arguments in a rule would allow every
+        systemctl command, and (ALL) every user. Compare each word that
+        `sudo -l -U @u2@` prints with the task, tags such as NOPASSWD: included, and
+        look for a second rule that also applies, for example through a group.
+    - name: nobody else gets any rights
+      run: |
+        for u in nobody{{if ne .as "root"}} @u3@{{end}}; do
+          sudo -l -U $u 2>&1 | grep -q 'not allowed to run sudo' || fail "sudo -l -U $u: $(sudo -l -U $u 2>&1 | tail -1)"
+        done
+      why: |
+        The first word of a rule says who gets the right, the part in brackets as whom the
+        command runs. The user in the brackets needs no rule of their own, and ALL as the
+        first word means every user of the system.
   hints:
     - "A % in front of a name means a group. The form is: WHO HOST=(RUNAS) [NOPASSWD:] COMMANDS."
     - "Always edit with visudo (visudo -f /etc/sudoers.d/name): a syntax error in sudoers locks everyone out of sudo."
     - "Commands must be full paths. Arguments after the path restrict the rule to exactly those arguments."
   solve:
     node1: |
+      # by hand: visudo -f /etc/sudoers.d/lab, and write the two lines between the EOFs
       cat > /etc/sudoers.d/lab <<'EOF'
-      %webadmins ALL=(ALL) NOPASSWD: ALL
-      opsbot ALL=(root) /usr/bin/systemctl restart httpd
+      %@group@ ALL=(ALL) {{if eq .mode "nopasswd"}}NOPASSWD: {{end}}ALL
+      @u2@ ALL=(@as@) @cmd@
       EOF
       chmod 440 /etc/sudoers.d/lab
       visudo -c
@@ -153,54 +397,672 @@
     in ~. `sudo -l -U user` shows what a user may run. The wheel group already
     has `%wheel ALL=(ALL) ALL` in /etc/sudoers, so adding a user to wheel is
     the usual way to make someone an administrator.
+  also:
+    - name: two files, groups in the run-as part, no particular file mode
+      do:
+        node1: |
+          echo '%@group@ ALL=(ALL:ALL) {{if eq .mode "nopasswd"}}NOPASSWD:{{end}}ALL' > /etc/sudoers.d/90-@group@
+          echo '@u2@ ALL = (@as@) PASSWD: @cmd@{{if eq .args "any"}} *{{end}}' > /etc/sudoers.d/@u2@
+  mistakes:
+    - name: a dot in the name of the file
+      do:
+        node1: |
+          cat > /etc/sudoers.d/lab.conf <<'EOF'
+          %@group@ ALL=(ALL) {{if eq .mode "nopasswd"}}NOPASSWD: {{end}}ALL
+          @u2@ ALL=(@as@) @cmd@
+          EOF
+          chmod 440 /etc/sudoers.d/lab.conf
+      fails: ["@u1@ can run everything", "@u2@ may run @cmd@"]
+    - name: group rule without the % sign, command without its arguments
+      when: args=fixed
+      do:
+        node1: |
+          echo '@u1@ ALL=(ALL) {{if eq .mode "nopasswd"}}NOPASSWD: {{end}}ALL' > /etc/sudoers.d/lab
+          echo '@group@ ALL=(ALL) {{if eq .mode "nopasswd"}}NOPASSWD: {{end}}ALL' >> /etc/sudoers.d/lab
+          echo '@u2@ ALL=(@as@) @prog@' >> /etc/sudoers.d/lab
+      fails: [every member of @group@, may run nothing else]
+    - name: command allowed to everybody and with any group, full rights for the user it runs as
+      when: as!=root
+      do:
+        node1: |
+          echo '%@group@ ALL=(ALL) {{if eq .mode "nopasswd"}}NOPASSWD: {{end}}ALL' > /etc/sudoers.d/lab
+          echo 'ALL ALL=(@as@:ALL) @cmd@' >> /etc/sudoers.d/lab
+          echo '@as@ ALL=(ALL) ALL' >> /etc/sudoers.d/lab
+      fails: [may run nothing else, nobody else gets]
 
 - id: users-modify
   domain: users
   title: Change, lock and delete accounts
   minutes: 6
+  vars:
+    u1: {pool: user}
+    u2: {pool: user}
+    u3: {pool: user}
+    keep: {pool: group}
+    other: {pool: group}
+    add: [wheel, new]
+    grp: {text: "{{if eq .add \"wheel\"}}wheel{{else}}@other@{{end}}"}
+    change: [shell, comment, home]
+    word: {pool: word}
+    lock: [lock, unlock]
+    del: [all, account]
+    pw: {pool: password}
   text: |
-    On node1 the users frank, gina and hank exist.
+    On node1 the users @u1@, @u2@ and @u3@ exist.
 
-    1. frank: add him to the group "wheel", keeping the groups he already has,
-       and change his login shell to /bin/sh.
-    2. gina: lock her account so she cannot log in with her password. Do not
-       delete it.
-    3. hank: delete the account together with his home directory.
+    1. @u1@: add them to the group "@grp@", keeping the groups they already
+       have, and {{if eq .change "shell"}}change their login shell to /bin/sh.{{else if eq .change "comment"}}set the comment of the account to "Team @word@".{{else}}move their home directory, with everything in it and with the
+       same owner and permissions, to /home/@word@.{{end}}
+    {{if eq .lock "lock"}}2. @u2@: lock their password so they cannot log in with it. Do not
+       delete the account.{{else}}2. @u2@: their password has been locked. Unlock it, so that they can log
+       in with the password they had.{{end}}
+    3. @u3@: delete the account{{if eq .del "all"}} together with its home directory.{{else}}, but keep the home directory and its files.{{end}}
   setup:
     node1: |
-      getent group printers >/dev/null || groupadd printers
-      id frank >/dev/null 2>&1 || useradd -G printers frank
-      id gina >/dev/null 2>&1 || useradd gina
-      id hank >/dev/null 2>&1 || useradd hank
-      for u in frank gina hank; do echo "$u:flectrag" | chpasswd; done
-      echo "hank was here" > /home/hank/notes.txt
+      for g in @keep@ {{if eq .add "new"}}@other@{{end}}; do getent group $g >/dev/null || groupadd $g; done
+      id @u1@ >/dev/null 2>&1 || useradd -G @keep@ @u1@
+      for u in @u2@ @u3@; do id $u >/dev/null 2>&1 || useradd $u; done
+      printf '%s:@pw@\n' @u1@ @u2@ @u3@ | chpasswd
+      {{if eq .lock "unlock"}}usermod -L @u2@{{end}}
+      for u in @u1@ @u3@; do echo "$u was here @NONCE@" > /home/$u/notes.txt; chown $u: /home/$u/notes.txt; done
   checks:
-    - name: frank is in wheel and still in printers
+    - name: "@u1@ is in @grp@ and still in @keep@"
       run: |
-        g=$(id -nG frank)
-        echo "$g" | tr ' ' '\n' | grep -qx wheel || fail "frank's groups: $g"
-        echo "$g" | tr ' ' '\n' | grep -qx printers || fail "frank lost the printers group: $g"
-    - name: frank's shell is /bin/sh
+        g=$(id -nG @u1@ 2>&1)
+        echo "$g" | tr ' ' '\n' | grep -qx @grp@ || fail "@u1@'s groups: $g"
+        echo "$g" | tr ' ' '\n' | grep -qx @keep@ || fail "@u1@ lost the group @keep@: $g"
+        [ "$(id -gn @u1@)" = @u1@ ] || fail "@u1@'s primary group changed to $(id -gn @u1@)"
+      why: |
+        usermod takes the list of supplementary groups you give it as the whole list:
+        groups that are not on it are lost. Another option makes it add to the list
+        instead. Look at -G and the option next to it in `man usermod`, and compare
+        `id @u1@` before and after.
+    - name: "@u1@'s shell is /bin/sh"
+      when: change=shell
       run: |
-        [ "$(getent passwd frank | cut -d: -f7)" = /bin/sh ] || fail "shell is $(getent passwd frank | cut -d: -f7)"
-    - name: gina's password is locked, the account still exists
+        sh=$(getent passwd @u1@ | cut -d: -f7)
+        [ "$sh" = /bin/sh ] || [ "$sh" = /usr/bin/sh ] || fail "shell is '$sh'"
+      why: |
+        The login shell is the last field of `getent passwd @u1@`. useradd, usermod
+        and chsh can all set it.
+    - name: "@u1@'s comment is \"Team @word@\""
+      when: change=comment
       run: |
-        id gina >/dev/null 2>&1 || fail "gina was deleted"
-        getent shadow gina | cut -d: -f2 | grep -q '^!' || fail "the password hash is not locked (passwd -S gina: $(passwd -S gina))"
-    - name: hank and /home/hank are gone
+        c=$(getent passwd @u1@ | cut -d: -f5)
+        [ "$c" = "Team @word@" ] || fail "the comment is '$c'"
+      why: |
+        The comment (also called GECOS) is the fifth field of `getent passwd @u1@`.
+        Text with a space needs quotes on the command line. See `man usermod`.
+    - name: "@u1@'s home directory is /home/@word@ with the old files in it"
+      when: change=home
       run: |
-        ! id hank >/dev/null 2>&1 || fail "hank still exists"
-        [ ! -e /home/hank ] || fail "/home/hank still exists"
+        h=$(getent passwd @u1@ | cut -d: -f6)
+        [ "${h%/}" = /home/@word@ ] || fail "the home directory in the passwd entry is '$h'"
+        grep -qs '@NONCE@' /home/@word@/notes.txt || fail "the files are not in /home/@word@"
+        [ -f /home/@word@/.bash_profile ] || fail "the hidden files are not in /home/@word@"
+        bad=$(find /home/@word@ ! -user @u1@ -printf '%p belongs to %u; ')
+        [ -z "$bad" ] || fail "$bad"
+        [ "$(stat -c %a /home/@word@)" = 700 ] || fail "/home/@word@ has the permissions $(stat -c %a /home/@word@), it had 700"
+        [ ! -e /home/@u1@/notes.txt ] || fail "the files are still in /home/@u1@"
+      why: |
+        Two things have to change: the sixth field of `getent passwd @u1@` and the place
+        of the files. usermod changes only the entry unless a second option tells it to
+        move the contents too; `man usermod` describes both next to each other. If you
+        moved things by hand, check with `ls -la /home/@word@`: what root creates belongs
+        to root, and * leaves out hidden files.
+    - name: "@u2@'s password is locked, the account still exists"
+      when: lock=lock
+      run: |
+        id @u2@ >/dev/null 2>&1 || fail "@u2@ was deleted"
+        getent shadow @u2@ | cut -d: -f2 | grep -q '^!' || fail "the password is not locked (passwd -S @u2@: $(passwd -S @u2@))"
+      why: |
+        Locking puts a ! in front of the password hash, so that no password fits and
+        the old one can come back later. `passwd -S @u2@` shows L or LK for a locked
+        password, P or PS for a usable one. usermod and passwd both have an option.
+    - name: "@u2@ can use their old password again"
+      when: lock=unlock
+      run: |
+        pw_ok @u2@ @pw@ || fail "the old password does not work (passwd -S @u2@: $(passwd -S @u2@))"
+        IFS=: read -r _ _ last _ _ _ _ exp _ < <(getent shadow @u2@)
+        [ "$last" != 0 ] || fail "@u2@ has to change the password at the next login"
+        [ -z "$exp" ] || [ "$exp" -lt 0 ] || [ "$exp" -gt $(( $(date +%s) / 86400 )) ] || fail "$(chage -l @u2@ | grep 'Account expires')"
+      why: |
+        A locked password has a ! in front of its hash; the hash itself is still there.
+        Unlocking takes the ! away, so there is no need for a new password.
+        `passwd -S @u2@` shows the state: L or LK is locked, P or PS usable. An expired
+        account stays closed with any password: `chage -l @u2@`.
+    - name: "@u3@ and /home/@u3@ are gone"
+      when: del=all
+      run: |
+        ! id @u3@ >/dev/null 2>&1 || fail "@u3@ still exists"
+        left=$(grep -l '^@u3@:' /etc/passwd /etc/shadow)
+        [ -z "$left" ] || fail "@u3@ is still in $left"
+        [ ! -e /home/@u3@ ] || fail "/home/@u3@ still exists"
+      why: |
+        By default userdel removes the entries in /etc/passwd, /etc/shadow and
+        /etc/group and leaves the files. `man userdel` has an option for the home
+        directory and the mail spool.
+    - name: "@u3@ is gone, /home/@u3@ and its files are still there"
+      when: del=account
+      run: |
+        ! id @u3@ >/dev/null 2>&1 || fail "@u3@ still exists"
+        left=$(grep -l '^@u3@:' /etc/passwd /etc/shadow)
+        [ -z "$left" ] || fail "@u3@ is still in $left"
+        grep -qs '@NONCE@' /home/@u3@/notes.txt || fail "/home/@u3@/notes.txt is gone"
+      why: |
+        userdel only deletes the home directory when an option asks for it. Files that
+        are gone do not come back: on the exam, read the sentence to the end before
+        you press Enter. `rhcsa-lab restart` gives you clean nodes.
   hints:
     - "usermod -G replaces the whole list of supplementary groups. There is an option that appends instead."
-    - "usermod -L (or passwd -l) locks a password by putting ! in front of the hash. userdel has an option to remove the home directory."
+    - "usermod: -s shell, -c comment, -d home directory with -m to move the files, -L and -U to lock and unlock the password. userdel has an option to remove the home directory as well."
   solve:
     node1: |
-      usermod -aG wheel -s /bin/sh frank
-      usermod -L gina
-      userdel -r hank
+      usermod -aG @grp@ {{if eq .change "shell"}}-s /bin/sh{{else if eq .change "comment"}}-c "Team @word@"{{else}}-m -d /home/@word@{{end}} @u1@
+      usermod {{if eq .lock "lock"}}-L{{else}}-U{{end}} @u2@
+      userdel {{if eq .del "all"}}-r {{end}}@u3@
   explain: |
-    The classic mistake is `usermod -G wheel frank`: without -a it removes him
-    from every other supplementary group. Check with `id frank` before and
+    The classic mistake is `usermod -G @grp@ @u1@`: without -a it removes the
+    user from every other supplementary group. Check with `id @u1@` before and
     after. userdel without -r leaves the home directory and mail spool behind,
-    owned by a UID that no longer has a name.
+    owned by a UID that no longer has a name. Locking (usermod -L, passwd -l)
+    only stops the password: a user with an ssh key still gets in, unless the
+    account itself expires (chage -E 0).
+  also:
+    - name: with gpasswd, chsh or moving by hand, and passwd
+      do:
+        node1: |
+          gpasswd -a @u1@ @grp@
+          {{if eq .change "shell"}}chsh -s /bin/sh @u1@{{else if eq .change "comment"}}usermod --comment 'Team @word@' @u1@{{else}}mv /home/@u1@ /home/@word@; usermod -d /home/@word@ @u1@{{end}}
+          passwd {{if eq .lock "lock"}}-l{{else}}-u{{end}} @u2@
+          userdel @u3@{{if eq .del "all"}}; rm -rf /home/@u3@{{end}}
+  mistakes:
+    - name: usermod -G without -a, userdel {{if eq .del "all"}}without -r{{else}}with -r{{end}}
+      do:
+        node1: |
+          usermod -G @grp@ {{if eq .change "shell"}}-s /bin/sh{{else if eq .change "comment"}}-c "Team @word@"{{else}}-m -d /home/@word@{{end}} @u1@
+          usermod {{if eq .lock "lock"}}-L{{else}}-U{{end}} @u2@
+          userdel {{if eq .del "account"}}-r {{end}}@u3@
+      fails: [still in @keep@, "@u3@"]
+    - name: home directory changed without moving the files
+      when: change=home
+      do:
+        node1: |
+          usermod -aG @grp@ -d /home/@word@ @u1@
+          usermod {{if eq .lock "lock"}}-L{{else}}-U{{end}} @u2@
+          userdel {{if eq .del "all"}}-r {{end}}@u3@
+      fails: [with the old files in it]
+    - name: files moved by hand and opened to all, account expired, account deleted from one file only
+      when: change=home, lock=unlock
+      do:
+        node1: |
+          usermod -aG @grp@ -d /home/@word@ @u1@
+          mkdir /home/@word@; mv /home/@u1@/* /home/@word@/; chmod -R 777 /home/@word@
+          usermod -U -e "$(date -d yesterday +%F)" @u2@
+          sed -i '/^@u3@:/d' /etc/passwd
+      fails: [with the old files in it, can use their old password again, "@u3@"]
+
+- id: users-groups
+  domain: users
+  title: Rename, renumber and delete groups
+  minutes: 7
+  vars:
+    g1: {pool: group}
+    new: {pool: group}
+    g2: {pool: group}
+    g3: {pool: group}
+    u1: {pool: user}
+    u2: {pool: user}
+    u3: {pool: user}
+    u4: {pool: user}
+    gid1: {int: [6000, 6400], unique: id}
+    old2: {int: [6500, 6900], unique: id}
+    gid2: {int: [7000, 7900], unique: id}
+    files: ["yes", "no"]
+    dir: {pool: dir}
+    members: [remove, exact]
+    del: [plain, primary]
+  text: |
+    node1 has the groups @g1@, @g2@ and @g3@.
+
+    1. Rename the group @g1@ to "@new@". Its GID and its members stay the
+       same.
+    2. Change the GID of the group @g2@ to @gid2@.{{if eq .files "yes"}} The directory
+       /srv/@dir@ and the files in it belong to this group and must still
+       belong to it afterwards, with the same permissions.{{end}}
+    {{if eq .members "remove"}}3. Remove @u2@ from the group @g2@. Its other members stay, and @u2@
+       keeps their other groups.{{else}}3. The members of the group @g2@ are to be exactly @u1@ and @u3@.
+       Nobody loses any other group.{{end}}
+    4. Delete the group @g3@.{{if eq .del "primary"}} The user @u4@ stays, with @new@ as their
+       primary group.{{end}}
+  setup:
+    node1: |
+      groupadd -g @gid1@ @g1@
+      groupadd -g @old2@ @g2@
+      groupadd @g3@
+      useradd -G @g2@{{if eq .members "exact"}},@g3@{{end}} @u1@
+      useradd -G @g1@,@g2@ @u2@
+      useradd -G @g1@{{if eq .members "remove"}},@g2@{{end}} @u3@
+      {{if eq .del "primary"}}useradd -g @g3@ @u4@{{end}}
+      {{if eq .files "yes"}}
+      mkdir -p /srv/@dir@
+      echo "minutes of @g2@ @NONCE@" > /srv/@dir@/minutes.txt
+      echo "plan of @g2@" > /srv/@dir@/plan.txt
+      chgrp -R @g2@ /srv/@dir@; chmod 2770 /srv/@dir@
+      {{end}}
+  checks:
+    - name: group @g1@ is now called @new@, with GID @gid1@
+      run: |
+        ! getent group @g1@ >/dev/null || fail "there is still a group @g1@: $(getent group @g1@)"
+        [ "$(getent group @new@ | cut -d: -f3)" = @gid1@ ] || fail "getent group @new@: $(getent group @new@ || echo 'no such group')"
+      why: |
+        Files and processes know a group by its number; the name is only a label in
+        /etc/group. Renaming changes the label and nothing else. A new group with the
+        new name gets another number. See `man groupmod`.
+    - name: "@new@ still has the members @u2@ and @u3@"
+      run: |
+        for u in @u2@ @u3@; do id -nG $u | tr ' ' '\n' | grep -qx @new@ || fail "$u's groups: $(id -nG $u)"; done
+      why: |
+        The last field of `getent group @new@` lists the members. They stay when a group
+        is renamed; they are lost when it is deleted and made again, or when a user's
+        list of groups is replaced as a whole.
+    - name: group @g2@ has GID @gid2@
+      run: |
+        [ "$(getent group @g2@ | cut -d: -f3)" = @gid2@ ] || fail "getent group @g2@: $(getent group @g2@ || echo 'no such group')"
+      why: |
+        `getent group @g2@` shows the GID in the third field. The command that changes an
+        existing group is the counterpart of usermod; see its man page.
+    - name: the files in /srv/@dir@ belong to @g2@
+      when: files=yes
+      run: |
+        [ -f /srv/@dir@/minutes.txt ] || fail "/srv/@dir@/minutes.txt is gone"
+        bad=$(find /srv/@dir@ ! -group @g2@ -printf '%p (group %g) ')
+        [ -z "$bad" ] || fail "$bad"
+        [ "$(stat -c %a /srv/@dir@)" = 2770 ] || fail "/srv/@dir@ has the permissions $(stat -c %a /srv/@dir@), it had 2770"
+      why: |
+        A file stores the number of its group, not the name. Changing the number of the
+        group does not touch the files, so they now belong to a number without a name:
+        look at `ls -ln /srv/@dir@`. `find / -nogroup` finds such files anywhere.
+    - name: the members of @g2@ are @u1@ and @u3@
+      run: |
+        got=$(getent group @g2@ | cut -d: -f4 | tr , '\n' | sort | xargs)
+        [ "$got" = "$(printf '%s\n' @u1@ @u3@ | sort | xargs)" ] || fail "members: ${got:-none}"
+      why: |
+        The last field of `getent group @g2@` lists the members. usermod works on the
+        groups of one user, gpasswd on the members of one group; gpasswd can add one,
+        delete one, or set the whole list. `man gpasswd`.
+    - name: group @g3@ is gone
+      run: |
+        ! getent group @g3@ >/dev/null || fail "@g3@ still exists: $(getent group @g3@)"
+      why: |
+        {{if eq .del "primary"}}groupdel refuses while the group is the primary group of a user. `getent group
+        @g3@` shows the GID, and the fourth field of `getent passwd` who has it as
+        primary group; that user needs another one first.{{else}}`getent group @g3@` prints nothing once the group is gone. The command is the
+        counterpart of groupadd; `man groupadd` names it under SEE ALSO.{{end}}
+    - name: "@u4@ still exists, with @new@ as primary group"
+      when: del=primary
+      run: |
+        id @u4@ >/dev/null 2>&1 || fail "@u4@ was deleted"
+        [ "$(id -gn @u4@ 2>/dev/null)" = @new@ ] || fail "id @u4@: $(id @u4@ 2>&1)"
+      why: |
+        Every user has exactly one primary group: gid= in the output of `id @u4@`. If
+        only a number stands there, its group was deleted by force. `man usermod` has one
+        option for the primary group and another for the supplementary ones.
+  hints:
+    - "groupmod changes a group (-n name, -g GID), groupdel deletes one, gpasswd changes who is in it."
+    - "gpasswd -d USER GROUP removes one member; gpasswd -M USER,USER GROUP sets the whole list."
+    - "{{if eq .files \"yes\"}}Files keep the number of the old GID: chgrp -R.{{end}}"
+    - "{{if eq .del \"primary\"}}A group that is somebody's primary group cannot be deleted: usermod -g first.{{end}}"
+  solve:
+    node1: |
+      groupmod -n @new@ @g1@
+      groupmod -g @gid2@ @g2@
+      {{if eq .files "yes"}}chgrp -R @g2@ /srv/@dir@{{end}}
+      {{if eq .members "remove"}}gpasswd -d @u2@ @g2@{{else}}gpasswd -M @u1@,@u3@ @g2@{{end}}
+      {{if eq .del "primary"}}usermod -g @new@ @u4@{{end}}
+      groupdel @g3@
+  explain: |
+    groupmod changes the group, not the files: after a new GID, look for files
+    with `find / -xdev -gid OLDGID` (or -nogroup) and chgrp them. To take one
+    user out of one group, `gpasswd -d USER GROUP` is safe; with usermod -G you
+    would have to repeat every group the user is to keep. Check with
+    `getent group NAME` and `id USER`. Members who have it as their primary
+    group do not show up in the last field of getent group.
+  also:
+    - name: with usermod and find
+      do:
+        node1: |
+          {{if eq .del "primary"}}usermod -g @g1@ @u4@{{end}}
+          groupdel @g3@
+          groupmod --new-name @new@ @g1@
+          groupmod -g @gid2@ @g2@
+          {{if eq .files "yes"}}find /srv/@dir@ -gid @old2@ -exec chgrp @gid2@ {} +{{end}}
+          usermod -G @new@ @u2@
+          usermod -aG @g2@ @u3@
+  mistakes:
+    - name: a new group instead of a new name, usermod -G to leave a group
+      do:
+        node1: |
+          groupdel @g1@; groupadd @new@
+          groupmod -g @gid2@ @g2@
+          {{if eq .files "yes"}}chgrp -R @g2@ /srv/@dir@; chmod -R 777 /srv/@dir@{{end}}
+          usermod -G '' @u2@; usermod -aG @g2@ @u3@
+          {{if eq .del "primary"}}usermod -g @new@ @u4@{{end}}
+          groupdel @g3@
+      fails: [is now called @new@, still has the members]
+    - name: files left with the old number, group deleted by force
+      when: files=yes, del=primary
+      do:
+        node1: |
+          groupmod -n @new@ @g1@
+          groupmod -g @gid2@ @g2@
+          {{if eq .members "remove"}}gpasswd -d @u2@ @g2@{{else}}gpasswd -M @u1@,@u3@ @g2@{{end}}
+          groupdel -f @g3@
+      fails: ["the files in /srv/@dir@", "@u4@ still exists"]
+
+- id: users-defaults
+  domain: users
+  title: Defaults for new accounts
+  minutes: 6
+  uses: [logindefs]
+  vars:
+    skel: [file, dir]
+    file: [NOTICE, README, RULES, WELCOME.txt]
+    word: {pool: word}
+    dir: {pool: dir}
+    what: {text: "{{if eq .skel \"file\"}}@file@{{else}}@dir@{{end}}"}
+    default: [mode, shell, inactive]
+    mode: ["0750", "0711", "0710"]
+    days: {int: [5, 20]}
+    user: {pool: user}
+  text: |
+    On node1, accounts created with useradd from now on, without any special
+    options, are to get:
+
+      - in the home directory, and belonging to the user, {{if eq .skel "file"}}a file "@file@"
+        with the line: Property of team @word@{{else}}an empty directory
+        named "@dir@"{{end}}
+      - {{if eq .default "mode"}}a home directory with the permissions @mode@{{else if eq .default "shell"}}the login shell /bin/sh{{else}}an account that is disabled @days@ days after the password has
+        expired{{end}}
+
+    Then create the user "@user@", who has all this.
+  checks:
+    - name: new home directories get {{if eq .skel "file"}}the file{{else}}the directory{{end}} @what@
+      run: |
+        # Create an account and look at it.
+        userdel -rf labprobe >/dev/null 2>&1; useradd labprobe >/dev/null 2>&1
+        home=$(getent passwd labprobe | cut -d: -f6)
+        {{if eq .skel "file"}}
+        got=$(cat "$home/@file@" 2>&1)
+        {{else}}
+        got=$(ls -A "$home/@dir@" 2>&1)
+        {{end}}
+        userdel -rf labprobe >/dev/null 2>&1
+        {{if eq .skel "file"}}
+        echo "$got" | grep -Eq '^\s*Property of team @word@\s*$' || fail "@file@ of an account created now: $got"
+        {{else}}
+        [ -z "$got" ] || fail "@dir@ of an account created now is not an empty directory: $got"
+        {{end}}
+      why: |
+        useradd fills a new home directory with a copy of a template directory. Look at
+        what every new user gets (`ls -A /home/USER`), then at the SKEL line of
+        `useradd -D`. `man useradd`, option -k, names the place.
+    - name: new home directories get the permissions @mode@
+      when: default=mode
+      run: |
+        # Create an account and look at it.
+        userdel -rf labprobe >/dev/null 2>&1; useradd labprobe >/dev/null 2>&1
+        got=$(stat -c %a "$(getent passwd labprobe | cut -d: -f6)" 2>&1); userdel -rf labprobe >/dev/null 2>&1
+        [ "0$got" = @mode@ ] || fail "a home directory created now has the permissions $got; in /etc/login.defs: $(grep -E '^(HOME_MODE|UMASK)' /etc/login.defs | xargs)"
+      why: |
+        useradd takes the mode of a new home directory from /etc/login.defs. chmod
+        changes only directories that exist. Search `man login.defs` for "home". If a
+        keyword is there twice, the first line wins: change the line, do not add one.
+    - name: the default login shell is /bin/sh
+      when: default=shell
+      run: |
+        sh=$(useradd -D | sed -n 's/^SHELL=//p')
+        [ "$sh" = /bin/sh ] || [ "$sh" = /usr/bin/sh ] || fail "useradd -D says SHELL=$sh"
+      why: |
+        `useradd -D` prints the defaults that useradd uses when no option is given.
+        Together with an option it changes that default instead. The values are kept in
+        /etc/default/useradd. See "Changing the default values" in `man useradd`.
+    - name: new accounts are disabled @days@ days after the password has expired
+      when: default=inactive
+      run: |
+        [ "$(useradd -D | sed -n 's/^INACTIVE=//p')" = @days@ ] || fail "useradd -D says $(useradd -D | grep INACTIVE)"
+      why: |
+        `useradd -D` prints the defaults that useradd uses when no option is given;
+        INACTIVE is the time between the end of the password and the end of the account.
+        Together with an option it changes that default. See "Changing the default
+        values" in `man useradd`. login.defs has no keyword for this one.
+    - name: "@user@ has all of it"
+      run: |
+        home=$(getent passwd @user@ | cut -d: -f6)
+        [ -n "$home" ] || fail "there is no user @user@"
+        {{if eq .skel "file"}}
+        grep -Eqs '^\s*Property of team @word@\s*$' "$home/@file@" || fail "$home/@file@: $(head -3 "$home/@file@" 2>&1)"
+        {{else}}
+        [ -d "$home/@dir@" ] || fail "there is no directory $home/@dir@"
+        [ -z "$(ls -A "$home/@dir@")" ] || fail "$home/@dir@ is not empty: $(ls -A "$home/@dir@" | xargs)"
+        {{end}}
+        [ "$(stat -c %U "$home/@what@")" = @user@ ] || fail "$home/@what@ belongs to $(stat -c %U "$home/@what@")"
+        {{if eq .default "mode"}}
+        [ $((0$(stat -c %a "$home"))) = $((@mode@)) ] || fail "$home has the permissions $(stat -c %a "$home")"
+        {{else if eq .default "shell"}}
+        sh=$(getent passwd @user@ | cut -d: -f7)
+        [ "$sh" = /bin/sh ] || [ "$sh" = /usr/bin/sh ] || fail "@user@'s shell is $sh"
+        {{else}}
+        [ "$(getent shadow @user@ | cut -d: -f7)" = @days@ ] || fail "chage -l @user@: $(chage -l @user@ | grep inactive)"
+        {{end}}
+      why: |
+        Defaults are read once, when useradd creates the account. An account made before
+        you changed them keeps the old values: compare `ls -lA /home/@user@` and
+        `chage -l @user@` with the task. Delete it, with its home directory, and create
+        it again, or correct what is missing by hand. What root copies into a home
+        directory belongs to root.
+  hints:
+    - "Three places: /etc/skel is copied into every new home directory, /etc/default/useradd (shown and changed with useradd -D) and /etc/login.defs hold the values."
+    - "{{if eq .default \"mode\"}}HOME_MODE in /etc/login.defs{{else if eq .default \"shell\"}}useradd -D -s SHELL{{else}}useradd -D -f DAYS{{end}} sets the second default."
+    - "Create the user last: defaults do nothing for accounts that exist."
+  solve:
+    node1: |
+      {{if eq .skel "file"}}echo "Property of team @word@" > /etc/skel/@file@{{else}}mkdir /etc/skel/@dir@{{end}}
+      {{if eq .default "mode"}}# by hand: vim /etc/login.defs, and change the line that starts with HOME_MODE
+      sed -i 's/^HOME_MODE.*/HOME_MODE @mode@/' /etc/login.defs{{else if eq .default "shell"}}useradd -D -s /bin/sh{{else}}useradd -D -f @days@{{end}}
+      useradd @user@
+  explain: |
+    /etc/skel is the template of every home directory, hidden files included.
+    `useradd -D` alone shows the defaults in /etc/default/useradd, with an
+    option (-s, -f, -e, -b, -g) it changes them. /etc/login.defs has the rest:
+    UID ranges, password ageing, HOME_MODE, UMASK. None of this touches accounts
+    that exist already.
+  also:
+    - name: configuration files edited by hand, the user made first and corrected afterwards
+      do:
+        node1: |
+          useradd @user@
+          {{if eq .skel "file"}}printf 'Property of team @word@' > /etc/skel/@file@{{else}}install -d /etc/skel/@dir@{{end}}
+          cp -r /etc/skel/@what@ /home/@user@/; chown -R @user@: /home/@user@/@what@
+          {{if eq .default "mode"}}sed -i '1i HOME_MODE @mode@' /etc/login.defs; chmod @mode@ /home/@user@
+          {{else if eq .default "shell"}}sed -i 's|^SHELL=.*|SHELL=/usr/bin/sh|' /etc/default/useradd; usermod -s /bin/sh @user@
+          {{else}}sed -i 's/^INACTIVE=.*/INACTIVE=@days@/' /etc/default/useradd; chage -I @days@ @user@{{end}}
+  mistakes:
+    - name: something left in the template directory, copied to the user as root
+      when: skel=dir, default=mode
+      do:
+        node1: |
+          useradd @user@; chmod @mode@ /home/@user@
+          mkdir /etc/skel/@dir@; touch /etc/skel/@dir@/test
+          echo "HOME_MODE @mode@" >> /etc/login.defs
+          mkdir /home/@user@/@dir@
+      fails: [new home directories get the directory, get the permissions, "@user@ has all of it"]
+    - name: the user created before the defaults were changed
+      do:
+        node1: |
+          useradd @user@
+          {{if eq .skel "file"}}echo "Property of team @word@" > /etc/skel/@file@{{else}}mkdir /etc/skel/@dir@{{end}}
+          {{if eq .default "mode"}}sed -i 's/^HOME_MODE.*/HOME_MODE @mode@/' /etc/login.defs{{else if eq .default "shell"}}useradd -D -s /bin/sh{{else}}useradd -D -f @days@{{end}}
+      fails: ["@user@ has all of it"]
+    - name: only the one user made to measure
+      do:
+        node1: |
+          useradd {{if eq .default "shell"}}-s /bin/sh{{else if eq .default "inactive"}}-f @days@{{end}} @user@
+          {{if eq .default "mode"}}chmod @mode@ /home/@user@{{end}}
+          {{if eq .skel "file"}}echo "Property of team @word@" > /home/@user@/@file@{{else}}mkdir /home/@user@/@dir@{{end}}
+      fails:
+        - "@what@"
+        - '{{if eq .default "mode"}}get the permissions{{else if eq .default "shell"}}default login shell{{else}}new accounts are disabled{{end}}'
+
+- id: users-repair
+  domain: users
+  title: Find out why users cannot log in
+  minutes: 8
+  uses: [sshd]
+  vars:
+    u1: {pool: user}
+    u2: {pool: user}
+    pw: {pool: password}
+    fault: [expired, inactive, locked, shell]
+    home: [owner, mode, path]
+    word: {pool: word}
+  text: |
+    Two users of node1 need help. Both are supposed to have the password
+    "@pw@", the login shell /bin/bash and the home directory /home/NAME.
+
+    1. @u1@ cannot log in: `ssh @u1@@node1`
+       {{if eq .fault "locked"}}answers "Permission denied, please try again" to the right password.{{else if eq .fault "shell"}}says "This account is currently not available."{{else}}closes the connection after the right password.{{end}}
+    2. @u2@ can log in, but is told
+       {{if eq .home "path"}}"Could not chdir to home directory /home/@word@: No such file or
+       directory".{{else}}"Could not chdir to home directory /home/@u2@: Permission denied".{{end}}
+
+    Find the faults and repair them, so that both can log in with this
+    password, without having to change it, and arrive in their home directory.
+    A home directory belongs to its user, with everything in it, and has the
+    permissions 0700. The accounts have no expiry date. Keep the accounts
+    (UID, primary group) and all files.
+  setup:
+    node1: |
+      for u in @u1@ @u2@; do
+        useradd $u
+        echo "notes of $u @NONCE@" > /home/$u/notes.txt; chown $u: /home/$u/notes.txt
+      done
+      printf '%s:@pw@\n' @u1@ @u2@ | chpasswd
+      for u in @u1@ @u2@; do echo "$u $(id -u $u):$(id -g $u)"; done > /etc/lab-agent/repair-ids
+      find /home/@u1@ /home/@u2@ -type f > /etc/lab-agent/repair-files
+      {{if eq .fault "expired"}}chage -E "$(date -d '-12 days' +%F)" @u1@
+      {{else if eq .fault "inactive"}}chage -d "$(date -d '-90 days' +%F)" -M 60 -I 7 @u1@
+      {{else if eq .fault "locked"}}usermod -L @u1@
+      {{else}}usermod -s /sbin/nologin @u1@{{end}}
+      {{if eq .home "owner"}}chown -R root:root /home/@u2@
+      {{else if eq .home "mode"}}chmod 0600 /home/@u2@; chown root: /home/@u2@/notes.txt
+      {{else}}usermod -d /home/@word@ @u2@{{end}}
+  checks:
+    - name: "@u1@'s password works and the login is open"
+      run: |
+        IFS=: read -r _ _ last _ max _ _ exp _ < <(getent shadow @u1@)
+        today=$(( $(date +%s) / 86400 ))
+        pw_ok @u1@ @pw@ || fail "the password @pw@ does not work: passwd -S @u1@: $(passwd -S @u1@ 2>&1)"
+        [ -z "$exp" ] || [ "$exp" = -1 ] || fail "the account has an expiry date: $(chage -l @u1@ | grep 'Account expires')"
+        [ "$last" != 0 ] || fail "@u1@ would have to change the password at the next login"
+        [ -z "$max" ] || [ "$max" -lt 0 ] || [ $((last + max)) -ge $today ] || fail "$(chage -l @u1@ | grep 'Password expires')"
+        sh=$(getent passwd @u1@ | cut -d: -f7)
+        [ "$sh" = /bin/bash ] || [ "$sh" = /usr/bin/bash ] || fail "the login shell is $sh"
+      why: |
+        A login goes through several gates: is the password right and not locked
+        (`passwd -S @u1@`), have the password or the account expired (`chage -l @u1@`),
+        and is there a real shell to start (`getent passwd @u1@`)? `journalctl -t
+        sshd-session` tells which gate closed. A new password opens only the first.
+    - name: "@u2@'s home directory is theirs, with the permissions 0700"
+      run: |
+        h=$(getent passwd @u2@ | cut -d: -f6)
+        [ "${h%/}" = /home/@u2@ ] || fail "the home directory in the passwd entry is '$h'"
+        [ -d /home/@u2@ ] || fail "/home/@u2@ does not exist"
+        bad=$(find /home/@u2@ ! -user @u2@ -printf '%p belongs to %u; ')
+        [ -z "$bad" ] || fail "$bad"
+        [ "$(stat -c %a /home/@u2@)" = 700 ] || fail "/home/@u2@ has the permissions $(stat -c %a /home/@u2@)"
+      why: |
+        Compare three things: where the passwd entry says the home directory is
+        (`getent passwd @u2@`), what is really there (`ls -la /home`), and who may enter
+        it. A directory needs x to be entered. Opening it to everybody hides the fault
+        and shows the files to all users. Look at the files inside too.
+    - name: both are the same accounts with the same files
+      run: |
+        while read -r u ids; do
+          [ "$(id -u $u 2>/dev/null):$(id -g $u 2>/dev/null)" = "$ids" ] || fail "id $u: $(id $u 2>&1), it was $ids"
+          grep -qs '@NONCE@' /home/$u/notes.txt || fail "/home/$u/notes.txt is gone"
+        done < /etc/lab-agent/repair-ids
+        while read -r f; do [ -e "$f" ] || fail "$f is gone"; done < /etc/lab-agent/repair-files
+      why: |
+        Deleting an account and creating it again loses its files and may give it another
+        UID. Every fault of this kind can be repaired in place with usermod, chage,
+        chown and chmod.
+    - name: both can log in with ssh and arrive in their home directory
+      after_reboot: true
+      run: |
+        a=$(mktemp); printf '#!/bin/sh\necho @pw@\n' > $a; chmod 700 $a
+        for u in @u1@ @u2@; do
+          out=$(SSH_ASKPASS=$a SSH_ASKPASS_REQUIRE=force ssh -n -F /dev/null -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o PubkeyAuthentication=no \
+            -o NumberOfPasswordPrompts=1 $u@localhost 'cat notes.txt >/dev/null && pwd' 2>&1)
+          [ "$out" = /home/$u ] || { rm -f $a; fail "ssh $u@node1: ${out:-the connection is closed}"; }
+        done
+        rm -f $a
+      why: |
+        Always test a repair the way the user would: `ssh @u1@@node1`, with the
+        password. If it fails, `journalctl -t sshd-session -n 20` has the reason that the
+        user is not told.
+  hints:
+    - "Try it yourself with ssh from node1 or node2, then read journalctl -t sshd-session -n 20. passwd -S, chage -l and getent passwd show the state of an account."
+    - "chage -E -1 removes an expiry date, usermod -U unlocks a password, usermod -s sets the shell, chage -M or -d deals with an old password."
+    - "{{if eq .home \"path\"}}usermod -d changes the home directory in the passwd entry.{{else}}ls -lda /home/* and ls -la /home/@u2@ show who owns what.{{end}}"
+  solve:
+    node1: |
+      {{if eq .fault "expired"}}chage -E -1 @u1@
+      {{else if eq .fault "inactive"}}chage -M -1 -I -1 @u1@
+      {{else if eq .fault "locked"}}usermod -U @u1@
+      {{else}}usermod -s /bin/bash @u1@{{end}}
+      {{if eq .home "path"}}usermod -d /home/@u2@ @u2@
+      {{else}}chown -R @u2@:@u2@ /home/@u2@; chmod 700 /home/@u2@{{end}}
+  explain: |
+    Work through the gates in order:
+      passwd -S USER       locked (L) or usable (P)?
+      chage -l USER        account expired? password expired and inactive?
+      getent passwd USER   shell, home directory
+      ls -ld /home/USER    owner and permissions
+    Then try the login and read `journalctl -t sshd-session`. An expired account
+    and an expired password look the same to the user, but a new password cures
+    only the second. root sees none of this with `su - USER`: root skips the
+    password and expiry checks.
+  also:
+    - name: with other tools
+      do:
+        node1: |
+          {{if eq .fault "expired"}}usermod -e '' @u1@
+          {{else if eq .fault "inactive"}}chage -d "$(date +%F)" @u1@
+          {{else if eq .fault "locked"}}echo '@u1@:@pw@' | chpasswd
+          {{else}}chsh -s /usr/bin/bash @u1@{{end}}
+          {{if eq .home "path"}}sed -i 's|:/home/@word@:|:/home/@u2@:|' /etc/passwd
+          {{else}}find /home/@u2@ -exec chown @u2@ {} +; chmod u=rwx,go= /home/@u2@{{end}}
+  mistakes:
+    - name: a new password for an expired account, the home directory opened to everybody
+      when: fault=expired, home=owner|mode
+      do:
+        node1: |
+          passwd -u @u1@; echo '@u1@:@pw@' | chpasswd
+          chmod -R 777 /home/@u2@
+      fails: ["@u1@'s password works", "@u2@'s home directory is theirs", both can log in with ssh]
+    - name: account deleted and created again, only the directory itself given back
+      when: home=owner
+      do:
+        node1: |
+          userdel -r @u1@; useradd @u1@; echo '@u1@:@pw@' | chpasswd
+          chown @u2@: /home/@u2@
+      fails: [same accounts, "@u2@'s home directory is theirs"]
+    - name: a new home directory with only the visible files
+      when: home=mode|owner
+      do:
+        node1: |
+          cp /home/@u2@/notes.txt /root/@word@; rm -rf /home/@u2@
+          install -d -o @u2@ -g @u2@ -m 700 /home/@u2@; install -o @u2@ -g @u2@ -m 644 /root/@word@ /home/@u2@/notes.txt
+      fails: [same accounts]

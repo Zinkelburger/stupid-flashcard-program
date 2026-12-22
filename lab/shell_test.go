@@ -49,3 +49,28 @@ func TestSeqFilterStop(t *testing.T) {
 		t.Fatalf("output %q", out.String())
 	}
 }
+
+func TestSplitBatch(t *testing.T) {
+	got := splitBatch("one\ntwo\n\nm 0\n\nm 1\nlate\n\nm 124\ncut off", "m")
+	want := []scriptResult{{"one\ntwo", 0}, {"", 1}, {"late", 124}}
+	if len(got) != len(want) {
+		t.Fatalf("%q", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("%d: %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+// Several pasted lines are several commands, each read by a prompt of its own.
+func TestKeyboardOneLine(t *testing.T) {
+	k := &keyboard{pending: []byte("check\rwhy\rhi")}
+	for _, want := range []string{"check\r", "why\r", "hi"} {
+		buf := make([]byte, 100)
+		n, _ := k.Read(buf)
+		if got := string(buf[:n]); got != want {
+			t.Errorf("read %q, want %q", got, want)
+		}
+	}
+}

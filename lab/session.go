@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -11,30 +13,84 @@ import (
 // Session is the task (or mock exam) in progress. It is saved to disk so you
 // can quit and come back.
 type Session struct {
-	TaskID   string        `json:"task_id,omitempty"`
-	Reason   string        `json:"reason,omitempty"`
-	Nonce    string        `json:"nonce,omitempty"`
-	Started  time.Time     `json:"started,omitempty"`
-	Hints    int           `json:"hints,omitempty"`
-	Solution bool          `json:"solution,omitempty"`
-	Asked    int           `json:"asked,omitempty"`
-	Recorded bool          `json:"recorded,omitempty"`
-	Passed   bool          `json:"passed,omitempty"`
-	Last     []CheckResult `json:"last,omitempty"`
-	Dirty    []string      `json:"dirty,omitempty"` // nodes the last task changed
-	Exam     *ExamState    `json:"exam,omitempty"`
+	TaskID   string            `json:"task_id,omitempty"`
+	Reason   string            `json:"reason,omitempty"`
+	Nonce    string            `json:"nonce,omitempty"`
+	Vars     map[string]string `json:"vars,omitempty"` // this attempt's values
+	Started  time.Time         `json:"started,omitempty"`
+	Hints    int               `json:"hints,omitempty"`
+	Solution bool              `json:"solution,omitempty"`
+	Asked    int               `json:"asked,omitempty"`
+	Coached  bool              `json:"coached,omitempty"` // looked at `why`
+	Recorded bool              `json:"recorded,omitempty"`
+	Passed   bool              `json:"passed,omitempty"`
+	Last     []CheckResult     `json:"last,omitempty"`
+	Dirty    []string          `json:"dirty,omitempty"` // nodes the last task changed
+	Exam     *ExamState        `json:"exam,omitempty"`
+	Touched  time.Time         `json:"touched,omitempty"` // last saved
 }
 
 func loadSession() *Session {
 	s := &Session{}
-	readJSON(sessionPath(), s)
+	if err := readJSON(sessionPath(), s); err != nil && !errors.Is(err, os.ErrNotExist) {
+		die("the task in progress cannot be read: %v\nRemove %s to go on without it.", err, sessionPath())
+	}
 	return s
 }
 
+// errChanged: the lab is open twice, and the other one moved on.
+var errChanged = errors.New("the task was ended or replaced in another terminal")
+
+// same reports whether both are the same attempt.
+func (s *Session) same(o *Session) bool {
+	if (s.Exam == nil) != (o.Exam == nil) || s.Exam != nil && !s.Exam.Started.Equal(o.Exam.Started) {
+		return false
+	}
+	return s.TaskID == o.TaskID && s.Nonce == o.Nonce
+}
+
+// refresh takes over what another terminal did to this attempt (a hint, a
+// submit). It returns false when the attempt is over.
+func (s *Session) refresh() bool {
+	cur := loadSession()
+	if !s.same(cur) {
+		return false
+	}
+	*s = *cur
+	return true
+}
+
+// save updates the attempt in progress. When another terminal has replaced
+// it, there is nothing left to update.
 func (s *Session) save() {
+	if s.same(loadSession()) {
+		s.replace()
+	}
+}
+
+// replace makes s the session, whatever was there.
+func (s *Session) replace() {
+	s.Touched = time.Now()
 	if err := writeJSON(sessionPath(), s); err != nil {
 		die("saving session: %v", err)
 	}
+}
+
+// errStale: the task in progress was changed by an update of the lab, or its
+// setup never finished.
+var errStale = errors.New("the task in progress cannot be continued: an update changed it, or its setup was interrupted")
+
+// task returns the task in progress with this attempt's values filled in,
+// nil when there is none.
+func (s *Session) task() (*Task, error) {
+	if s.TaskID == "" {
+		return nil, nil
+	}
+	t := taskByID(s.TaskID)
+	if t == nil || t.ID != s.TaskID || !t.current(s.Vars) || s.Started.IsZero() {
+		return nil, errStale
+	}
+	return t.with(s.Vars, s.Nonce)
 }
 
 func requireBuilt() {
@@ -76,40 +132,100 @@ func prepareNodes(reset []string, dirty []string) error {
 
 // runSetup puts the nodes into the task's starting state. node2 goes first:
 // it is the server that node1's setup may rely on.
-func runSetup(t *Task, nonce string) error {
+func runSetup(t *Task) error {
 	var names []string
 	for n := range t.Setup {
 		names = append(names, n)
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(names)))
 	for _, name := range names {
-		out, code, err := runOn(mustNode(name), "set -e\n"+fill(t.Setup[name], nonce), 10*time.Minute)
+		out, code, err := runOn(mustNode(name), "set -e\n"+t.Setup[name], 10*time.Minute)
 		if err != nil {
 			return fmt.Errorf("preparing %s: %v", name, err)
 		}
 		if code != 0 {
-			return fmt.Errorf("preparing %s failed:\n%s", name, lastLines(out, 15))
+			return fmt.Errorf("preparing %s failed (exit status %d):\n%s", name, code, lastLines(out, 15))
 		}
+		// The learner may press the reset button next. The boot loader reads
+		// /boot without its journal, so it has to be complete on the disk.
+		runOn(mustNode(name), "sync; fsfreeze -f /boot && fsfreeze -u /boot", time.Minute)
 	}
 	return nil
 }
 
-func startTask(t *Task, reason string) (*Session, error) {
+// prepare puts fresh nodes into the starting state of the tasks, in their
+// order. A failure can be bad luck (a slow network, a busy computer), so it
+// gets a second try.
+func prepare(tasks []*Task) error {
+	try := func() error {
+		// Both nodes, whatever the tasks use: nothing of the last one stays.
+		if err := prepareNodes([]string{"node1", "node2"}, nil); err != nil {
+			return err
+		}
+		for _, t := range tasks {
+			if err := runSetup(t); err != nil {
+				return fmt.Errorf("task %s: %v", t.ID, err)
+			}
+		}
+		return nil
+	}
+	err := try()
+	if err != nil {
+		info("%v", err)
+		info("once more, from clean nodes")
+		err = try()
+	}
+	return err
+}
+
+// startTask prepares the nodes for a task and returns it with its values
+// filled in. vars is nil for new values.
+func startTask(raw *Task, reason string, vars map[string]string) (*Task, *Session, error) {
+	defer lockLab()()
 	old := loadSession()
 	if old.Exam != nil {
-		return nil, fmt.Errorf("a mock exam is in progress (`rhcsa-lab exam` shows it, `rhcsa-lab exam abort` drops it)")
+		return nil, nil, fmt.Errorf("a mock exam is in progress (`rhcsa-lab exam` shows it, `rhcsa-lab exam abort` drops it)")
 	}
-	if err := prepareNodes(append([]string{}, t.Nodes...), old.Dirty); err != nil {
-		return nil, err
+	if vars == nil {
+		p := loadProgress()
+		var err error
+		if vars, _, err = raw.drawFresh(p.Seen[raw.ID], nil); err != nil {
+			return nil, nil, err
+		}
+		p.Seen[raw.ID] = vars
+		p.save()
 	}
-	s := &Session{TaskID: t.ID, Reason: reason, Nonce: randomToken(5), Dirty: append([]string{}, t.Nodes...)}
-	s.save() // nodes are dirty from here on, even if setup fails
-	if err := runSetup(t, s.Nonce); err != nil {
-		return nil, err
+	s := &Session{TaskID: raw.ID, Reason: reason, Nonce: randomToken(5), Vars: vars}
+	t, err := raw.with(vars, s.Nonce)
+	if err != nil {
+		return nil, nil, err
+	}
+	// From here on the last task is gone and this one is not ready yet. If
+	// the setup is interrupted, nobody should work on what it left.
+	s.Dirty = []string{"node1", "node2"}
+	(&Session{Dirty: s.Dirty}).replace()
+	if err := prepare([]*Task{t}); err != nil {
+		return nil, nil, err
 	}
 	s.Started = time.Now()
-	s.save()
-	return s, nil
+	s.replace()
+	return t, s, nil
+}
+
+// bringUp starts the nodes with what is on their disks. One that does not
+// boot is the learner's to repair on the console.
+func bringUp() {
+	defer lockLab()()
+	err := prepareNodes(nil, nil)
+	if err == nil {
+		return
+	}
+	for _, n := range allNodes {
+		if !isRunning(n) {
+			die("%v", err)
+		}
+	}
+	fmt.Println(yellow(err.Error() + ". Its console shows why (`console`)."))
 }
 
 func printTask(t *Task, s *Session) {
@@ -128,7 +244,7 @@ func printTask(t *Task, s *Session) {
 	fmt.Println(cyan("━━ " + head + " ━━"))
 	fmt.Println(bold(t.Title))
 	fmt.Println()
-	fmt.Println(strings.TrimRight(fill(t.Text, s.Nonce), "\n"))
+	fmt.Println(strings.TrimRight(t.Text, "\n"))
 	fmt.Println()
 	if t.NeedsReboot() {
 		fmt.Println(dim("Graded after a reboot, like the exam."))
@@ -142,10 +258,12 @@ func printHelp(t *Task) {
 	fmt.Println(dim("  reboot [node]   press the VM's reset button and open its console"))
 	fmt.Println(dim("  check           grade now, no reboot, nothing recorded"))
 	fmt.Println(dim("  submit          reboot if the task needs it, grade, and schedule the next review"))
+	fmt.Println(dim("  why             what the failed checks are about and where to look"))
 	fmt.Println(dim("  hint            next hint        solution   show the commands and why"))
 	fmt.Println(dim("  ask <question>  ask the tutor about this task"))
 	fmt.Println(dim("  video           the review video that walks through this topic"))
-	fmt.Println(dim("  task  time  restart  skip  next  quit"))
+	fmt.Println(dim("  restart         clean nodes, same values     again   same task with new values"))
+	fmt.Println(dim("  task  time  skip  next  quit"))
 	fmt.Println(dim("  anything else   runs on " + node + " as a single command"))
 }
 
@@ -164,6 +282,9 @@ func quickCommand(t *Task, s *Session, cmd, arg string, confirm func() bool) boo
 		fmt.Println()
 		printResults(rs, len(t.CheckNodes()) > 1)
 		fmt.Println()
+		if len(failures(rs)) > 0 {
+			fmt.Println(dim("`why` explains the failed checks and where to look. Like `hint`, it counts as help."))
+		}
 		if t.NeedsReboot() {
 			fmt.Println(dim("Not recorded. `submit` reboots and grades for real."))
 		} else {
@@ -180,11 +301,9 @@ func quickCommand(t *Task, s *Session, cmd, arg string, confirm func() bool) boo
 			return true
 		}
 		showSolution(t, s)
-	case "ask", "why":
-		if !s.Recorded {
-			s.Asked++
-			s.save()
-		}
+	case "why":
+		showWhy(t, s)
+	case "ask":
 		askTutor(t, s, strings.TrimSpace(arg))
 	default:
 		return false
@@ -196,7 +315,15 @@ func quickCommand(t *Task, s *Session, cmd, arg string, confirm func() bool) boo
 // the task asks for it.
 func grade(t *Task, s *Session, final bool) []CheckResult {
 	down := map[string]string{}
+	var before []CheckResult
+	for _, name := range t.CheckNodes() {
+		if n := mustNode(name); !isRunning(n) {
+			info("%s is powered off: starting it...", name)
+			ensureUp(n) // if it does not boot, that shows below
+		}
+	}
 	if final && t.NeedsReboot() {
+		before = runChecks(t, false, nil)
 		info("rebooting %s...", strings.Join(t.Nodes, " and "))
 		type res struct {
 			name string
@@ -213,11 +340,22 @@ func grade(t *Task, s *Session, final bool) []CheckResult {
 		}
 	}
 	for _, name := range t.CheckNodes() {
-		if down[name] == "" && !agentUp(mustNode(name)) {
-			down[name] = name + " is not reachable (still booting, powered off, or stuck in emergency mode: `console " + name + "`)."
+		// A busy computer can be slow to answer. Only a node that stays away
+		// counts as down.
+		patience := 20 * time.Second
+		if final {
+			patience = 2 * time.Minute
+		}
+		if down[name] == "" {
+			if err := waitUp(mustNode(name), patience); err != nil {
+				down[name] = err.Error() + ". Look at it with `console " + name + "`."
+			}
 		}
 	}
-	rs := runChecks(t, s.Nonce, final || !t.NeedsReboot(), down)
+	rs := runChecks(t, final || !t.NeedsReboot(), down)
+	if len(down) == 0 {
+		markLost(before, rs)
+	}
 	s.Last = rs
 	s.save()
 	return rs
@@ -225,12 +363,25 @@ func grade(t *Task, s *Session, final bool) []CheckResult {
 
 // submit grades for real and, the first time, records the result.
 func submit(t *Task, s *Session) bool {
+	defer lockLab()()
+	if !s.refresh() {
+		fmt.Println(yellow("Not graded: " + errChanged.Error() + "."))
+		return false
+	}
 	took := time.Since(s.Started)
 	rs := grade(t, s, true)
 	pass := allPass(rs)
 	multi := len(t.CheckNodes()) > 1
 	fmt.Println()
-	printResults(rs, multi)
+	if pass || s.Recorded {
+		printResults(rs, multi)
+	} else {
+		// The attempt is about to be recorded: nothing is given away any more.
+		printReport(rs, multi)
+	}
+	if anyDown(rs) {
+		fmt.Println(dim("Repair it on the console and `submit` again, or `restart` with clean nodes."))
+	}
 	fmt.Println()
 	if s.Recorded {
 		if pass {
@@ -238,7 +389,7 @@ func submit(t *Task, s *Session) bool {
 			s.save()
 			fmt.Println(green("Passed.") + " The first attempt is what was scheduled, so this one still comes back soon.")
 		} else {
-			fmt.Println(red("Not yet."))
+			fmt.Println(red("Not yet.") + dim(" `why` explains the failed checks."))
 		}
 		return pass
 	}
@@ -246,10 +397,10 @@ func submit(t *Task, s *Session) bool {
 	note := ""
 	switch {
 	case !pass:
-		note = "It comes back in 10 minutes. Keep going (`submit` again), or `hint`, `solution`, `ask`."
+		note = "It comes back in 10 minutes, with other values. Keep going (`submit` again), or `hint`, `solution`, `ask`."
 	case s.Solution:
 		note = "You looked at the solution, so it comes back in 10 minutes to do from memory."
-	case s.Hints > 0 || s.Asked > 0:
+	case s.Hints > 0 || s.Asked > 0 || s.Coached:
 		g = gradeHard
 		note = "Passed with help."
 	case took > time.Duration(t.Minutes)*2*time.Minute:
@@ -273,6 +424,27 @@ func submit(t *Task, s *Session) bool {
 	return pass
 }
 
+// showWhy explains the failed checks of the last grading, or grades first.
+func showWhy(t *Task, s *Session) {
+	if len(failures(s.Last)) == 0 || !s.Recorded {
+		grade(t, s, false)
+	}
+	fmt.Println()
+	if len(failures(s.Last)) == 0 {
+		if t.NeedsReboot() && !s.Recorded {
+			fmt.Println("No check fails right now. `submit` reboots first, so ask yourself what of this is still there after that.")
+		} else {
+			fmt.Println("No check fails right now. `submit` grades for real.")
+		}
+		return
+	}
+	if !s.Recorded && !s.Coached {
+		s.Coached = true
+		s.save()
+	}
+	printWhy(s.Last)
+}
+
 func showHint(t *Task, s *Session) {
 	if len(t.Hints) == 0 {
 		fmt.Println("No hints for this task. Try `ask`, or `solution`.")
@@ -281,19 +453,23 @@ func showHint(t *Task, s *Session) {
 	if s.Hints >= len(t.Hints) {
 		fmt.Println(dim("That was the last hint. All of them:"))
 		for i, h := range t.Hints {
-			fmt.Printf("  %d. %s\n", i+1, strings.TrimSpace(fill(h, s.Nonce)))
+			fmt.Printf("  %d. %s\n", i+1, strings.TrimSpace(h))
 		}
 		return
 	}
 	h := t.Hints[s.Hints]
 	s.Hints++
 	s.save()
-	fmt.Printf("%s %s\n", yellow(fmt.Sprintf("Hint %d/%d:", s.Hints, len(t.Hints))), strings.TrimSpace(fill(h, s.Nonce)))
+	fmt.Printf("%s %s\n", yellow(fmt.Sprintf("Hint %d/%d:", s.Hints, len(t.Hints))), strings.TrimSpace(h))
 }
 
 func showSolution(t *Task, s *Session) {
 	s.Solution = true
 	s.save()
+	printSolution(t)
+}
+
+func printSolution(t *Task) {
 	fmt.Println()
 	if len(t.Solve) > 0 {
 		var names []string
@@ -303,12 +479,12 @@ func showSolution(t *Task, s *Session) {
 		sort.Strings(names)
 		for _, n := range names {
 			fmt.Println(bold("On " + n + ":"))
-			fmt.Println(indent(strings.TrimSpace(fill(t.Solve[n], s.Nonce)), "  "))
+			fmt.Println(indent(strings.TrimSpace(t.Solve[n]), "  "))
 			fmt.Println()
 		}
 	}
 	if e := strings.TrimSpace(t.Explain); e != "" {
-		fmt.Println(fill(e, s.Nonce))
+		fmt.Println(e)
 		fmt.Println()
 	}
 	if printVideos(t) {
@@ -318,19 +494,47 @@ func showSolution(t *Task, s *Session) {
 
 func cmdStart(args []string) {
 	requireBuilt()
+	seed, args := seedFlag(args)
 	if len(args) != 1 {
-		die("usage: rhcsa-lab start <task-id>   (`rhcsa-lab list` shows the ids)")
+		die("usage: rhcsa-lab start <task-id> [--seed N]   (`rhcsa-lab list` shows the ids)")
 	}
-	t := taskByID(args[0])
-	if t == nil {
+	raw := taskByID(args[0])
+	if raw == nil {
 		die("no task matches %q (`rhcsa-lab list`)", args[0])
 	}
-	s, err := startTask(t, "chosen")
+	var vars map[string]string
+	if seed != nil {
+		var err error
+		if vars, err = raw.Vars.draw(newRand(*seed), taken{}); err != nil {
+			die("%v", err)
+		}
+	}
+	t, s, err := startTask(raw, "chosen", vars)
 	if err != nil {
 		die("%v", err)
 	}
 	printTask(t, s)
-	fmt.Println(dim("Work with `rhcsa-lab ssh`, then `rhcsa-lab submit`; or run `rhcsa-lab` for the interactive prompt."))
+	fmt.Println(dim("Run `rhcsa-lab` to work on it in the lab shell. Or use `rhcsa-lab ssh`, then `rhcsa-lab submit`."))
+}
+
+// seedFlag takes "--seed N" out of the arguments: a seed always gives the
+// same values.
+func seedFlag(args []string) (*uint64, []string) {
+	var rest []string
+	var seed *uint64
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--seed" && i+1 < len(args) {
+			n, err := strconv.ParseUint(args[i+1], 10, 64)
+			if err != nil {
+				die("--seed needs a number")
+			}
+			seed = &n
+			i++
+			continue
+		}
+		rest = append(rest, args[i])
+	}
+	return seed, rest
 }
 
 // current returns the task in progress for the one-shot subcommands.
@@ -339,44 +543,71 @@ func current() (*Task, *Session) {
 	if s.Exam != nil {
 		die("a mock exam is in progress: use `rhcsa-lab exam` and `rhcsa-lab exam submit`")
 	}
-	if s.TaskID == "" {
-		die("no task in progress. Run `rhcsa-lab` to get one.")
+	t, err := s.task()
+	if err != nil {
+		die("%v. Run `rhcsa-lab` to start it again.", err)
 	}
-	t := taskByID(s.TaskID)
 	if t == nil {
-		die("the task in progress (%s) no longer exists. Run `rhcsa-lab` for a new one.", s.TaskID)
+		die("no task in progress. Run `rhcsa-lab` to get one.")
 	}
 	return t, s
 }
 
 func endTask(s *Session) {
-	next := &Session{Dirty: s.Dirty}
-	next.save()
+	if s.same(loadSession()) {
+		(&Session{Dirty: s.Dirty}).replace()
+	}
 }
 
 // cmdPractice is the interactive loop: pick what is due, work, grade, repeat.
-func cmdPractice() {
+// domains limits it to some of the objectives; empty means all.
+func cmdPractice(domains []string) {
 	requireBuilt()
 	if loadSession().Exam != nil {
 		die("a mock exam is in progress: `rhcsa-lab exam` shows it, `rhcsa-lab exam submit` grades it, `rhcsa-lab exam abort` drops it")
 	}
 	skip := map[string]bool{}
+	for _, d := range domains {
+		if domainNames[d] == "" {
+			die("no domain %q. They are: %s", d, strings.Join(domainOrder, ", "))
+		}
+	}
+	for _, t := range allTasks {
+		if len(domains) > 0 && !contains(domains, t.Domain) {
+			skip[t.ID] = true
+		}
+	}
 	for {
 		s := loadSession()
-		var t *Task
-		if s.TaskID != "" {
-			t = taskByID(s.TaskID)
-		}
-		if t != nil {
-			if err := prepareNodes(nil, nil); err != nil {
-				die("%v", err)
+		t, err := s.task()
+		var raw *Task
+		var reason string
+		switch {
+		case err != nil:
+			fmt.Println(yellow("The task you left was changed by an update of the lab, or its setup was interrupted. Starting it again."))
+			if raw = taskByID(s.TaskID); raw != nil && raw.ID != s.TaskID {
+				raw = nil
+			}
+			reason = s.Reason
+			endTask(s)
+		case t != nil && s.Passed:
+			endTask(s) // passed from another terminal
+			t = nil
+		case t != nil:
+			bringUp()
+			// The time away does not count.
+			if !s.Touched.IsZero() {
+				s.Started = s.Started.Add(time.Since(s.Touched))
+				s.save()
 			}
 			fmt.Println(dim("Resuming the task you left."))
-		} else {
+		}
+		if t == nil {
 			p := loadProgress()
-			var reason string
-			t, reason = p.next(skip)
-			if t == nil {
+			if raw == nil {
+				raw, reason = p.next(skip)
+			}
+			if raw == nil {
 				ahead := p.soonest(skip)
 				if ahead == nil {
 					fmt.Println("Nothing left to practise right now.")
@@ -388,13 +619,11 @@ func cmdPractice() {
 					fmt.Println("Come back then, or run a mock exam with `rhcsa-lab exam`.")
 					return
 				}
-				t, reason = ahead, "ahead"
+				raw, reason = ahead, "ahead"
 			}
 			newN, _, _, _, due := p.counts()
 			fmt.Printf(dim("%d due, %d not tried yet.")+"\n", due, newN)
-			var err error
-			s, err = startTask(t, reason)
-			if err != nil {
+			if t, s, err = startTask(raw, reason, nil); err != nil {
 				die("%v", err)
 			}
 		}
@@ -413,7 +642,7 @@ func taskLoop(t *Task, s *Session, skip map[string]bool) bool {
 	// Straight into the shell, unless the task is about getting in at all.
 	inShell := onTerminal() && !t.Console
 	if !inShell {
-		fmt.Println(dim("Commands: ssh · console · check · submit · hint · solution · ask · skip · quit   (`help` explains)"))
+		fmt.Println(dim("Commands: ssh · console · check · why · submit · hint · solution · ask · skip · quit   (`help` explains)"))
 	}
 	ranOnNode := false
 	for {
@@ -442,7 +671,17 @@ func taskLoop(t *Task, s *Session, skip map[string]bool) bool {
 		if len(fields) == 0 {
 			continue
 		}
+		if fields[0] == "lab" { // as it is typed in the shell
+			if fields = fields[1:]; len(fields) == 0 {
+				fields = []string{"help"}
+			}
+			line = strings.Join(fields, " ")
+		}
 		cmd, rest := strings.ToLower(fields[0]), fields[1:]
+		if !s.refresh() {
+			fmt.Println(yellow("The task here was ended or replaced in another terminal."))
+			return true
+		}
 		nodeArg := func(def Node) Node {
 			if len(rest) > 0 {
 				name := rest[0]
@@ -476,7 +715,11 @@ func taskLoop(t *Task, s *Session, skip map[string]bool) bool {
 			}
 		case "submit", "done", "grade":
 			if submit(t, s) {
-				ans, ok := prompt(dim("Enter for the next task, q to stop: "))
+				ans, ok := prompt(dim("Enter for the next task, s to compare with the solution, q to stop: "))
+				if ok && strings.HasPrefix(strings.ToLower(ans), "s") {
+					printSolution(t)
+					ans, ok = prompt(dim("Enter for the next task, q to stop: "))
+				}
 				endTask(s)
 				if !ok || strings.HasPrefix(strings.ToLower(ans), "q") {
 					leaving()
@@ -484,19 +727,31 @@ func taskLoop(t *Task, s *Session, skip map[string]bool) bool {
 				}
 				return true
 			}
-		case "restart":
-			ns, err := startTask(t, s.Reason)
+		case "restart", "again":
+			vars, spent := s.Vars, time.Since(s.Started)
+			if cmd == "again" {
+				vars = nil
+			}
+			nt, ns, err := startTask(taskByID(t.ID), s.Reason, vars)
 			if err != nil {
 				fmt.Println(red(err.Error()))
-				inShell = false
-				continue
+				fmt.Println("Run `rhcsa-lab` to try again.")
+				return false
 			}
+			ns.Started = ns.Started.Add(-spent) // still the same attempt
 			ns.Recorded, ns.Hints, ns.Solution, ns.Asked = s.Recorded, s.Hints, s.Solution, s.Asked
+			ns.Coached = s.Coached
 			ns.save()
-			*s = *ns
-			fmt.Println("Clean nodes, same task.")
+			*s, *t = *ns, *nt
+			if cmd == "again" {
+				printTask(t, s)
+			} else {
+				fmt.Println("Clean nodes, same task.")
+			}
 		case "skip":
-			skip[t.ID] = true
+			if !s.Recorded { // otherwise it has a date to come back
+				skip[t.ID] = true
+			}
 			endTask(s)
 			return true
 		case "next", "n":
@@ -504,10 +759,10 @@ func taskLoop(t *Task, s *Session, skip map[string]bool) bool {
 				fmt.Println("Not graded yet: `submit` first, or `skip` to leave it for later.")
 				continue
 			}
-			skip[t.ID] = true
 			endTask(s)
 			return true
 		case "quit", "q", "exit":
+			s.save() // the clock stops here
 			leaving()
 			return false
 		default:

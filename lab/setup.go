@@ -238,6 +238,7 @@ func buildBase(n Node) error {
 	}
 	os.Remove(baseOK(n))
 	os.Remove(basePath(n))
+	os.Remove(diskPath(n)) // it only fits the old base image
 	if err := qemuImg("create", "-q", "-f", "qcow2", "-b", imagePath(), "-F", "qcow2", basePath(n), "20G"); err != nil {
 		return err
 	}
